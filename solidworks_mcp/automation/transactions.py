@@ -669,7 +669,8 @@ class TransactionOperations:
             "shape_program": {
                 "version": 3, "modes": ["analyze", "create", "edit"],
                 "constructors": ["sectioned_solid", "tube", "variable_tube", "dome", "revolve",
-                                 "ellipsoid", "rounded_prism", "combine", "mirror", "surface_patch", "frame", "place", "anchored_extrude"],
+                                 "ellipsoid", "rounded_prism", "combine", "mirror", "surface_patch", "surface_panel",
+                                 "frame", "place", "anchored_extrude"],
                 "anchors": ["surface_point_declared_family", "path_point", "path_tangent", "face_anchor_native_ray_intersection"],
                 "surface_patch": "native_offset_thicken_clipped_by_explicit_mask; host preserved",
                 "boolean_operations": ["union", "difference", "intersection"],

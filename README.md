@@ -4,11 +4,12 @@
 
 [Watch the modeling comparison](https://www.youtube.com/watch?v=Kvxh_MFXEXc)
 
-## Major Update
+## Overview
 
-From a short description and reference images to **native, editable SOLIDWORKS
-models**. This update brings a new modeling workflow, **[a companion agent SKILL](skills/solidworks-mcp/SKILL.md)**,
-and measured checks from the first draft to the final delivery.
+From a short description, reference images or a reference 3D mesh to **native,
+editable SOLIDWORKS models**. The server gives an AI agent a modeling workflow,
+**[a companion agent SKILL](skills/solidworks-mcp/SKILL.md)** and measured checks
+from the first draft to the final delivery.
 
 ### 1. Build complete parametric models
 
@@ -24,9 +25,33 @@ operations report progress, and completed results survive an MCP reconnect.
 
 ### 3. Deliver a result you can check
 
-Compare the built model with reference images, measure fits and inspect native
-body health. Export SLDPRT, STEP and per-body STL with validation results and
-file hashes. See exactly what passed and what still needs checking.
+Compare the built model with reference images or a scanned mesh, measure fits
+and inspect native body health. Export SLDPRT, STEP and per-body STL with
+validation results and file hashes. See exactly what passed and what still needs
+checking.
+
+## New in 6.31-6.33
+
+- **Reverse engineering from a mesh.** Compare the built bodies with an STL, OBJ or
+  PLY reference in 3D: distances both ways, clusters tied to the program components,
+  and the findings distances hide, such as turned faces, moved or missing edges and
+  surfaces uniformly off below the tolerance. Study the reference itself without
+  SOLIDWORKS: sections, height maps, crease lines and primitive fits.
+- **Faster on large parts.** Edits, inspections and exports of parts with hundreds
+  of components run several times faster; delivery checks are cached per revision,
+  and after an edit only the changed bodies are checked again.
+- **Printable multi-part models.** Fit checks for coaxial pins and holes, local
+  gaps, stability on the build plate and the thinnest walls, with intended relief
+  accepted explicitly.
+- **Colours.** Colour components in the shape program or any open part by rule, and
+  export a coloured STEP and a 3MF with body names.
+- **Works with more MCP clients.** Flat schemas, a portable profile for strict
+  function-calling APIs, repair of arguments sent as text and compact answers.
+  Claude Code waits for a whole build or export in one call.
+- **Turntable for a video.** `present_model` frames the model for the whole turn,
+  adds a 3D look and turns it in small even steps for a screen recording.
+
+[Full release notes](CHANGELOG.md)
 
 ## Why the companion skill matters
 
@@ -55,7 +80,10 @@ or [follow the installation steps](docs/setup.md#install-the-companion-skill).
 - [`execute_model_code`](docs/tools.md#execute_model_code) — Preview, build, edit or revert a native parametric model.
 - [`observe_model`](docs/tools.md#observe_model) — Capture native views, custom camera angles and close-ups.
 - [`measure_reference`](docs/tools.md#measure_reference) — Measure dimensions and selected details in a reference image.
-- [`compare_reference`](docs/tools.md#compare_reference) — Compare model proportions with a reference image and highlight deviations.
+- [`compare_reference`](docs/tools.md#compare_reference) — Compare model proportions with a reference image or mesh and highlight deviations.
+- [`compare_mesh`](docs/tools.md#compare_mesh) — Compare the built bodies with a reference 3D mesh: distances, clusters and shape findings.
+- [`probe_reference`](docs/tools.md#probe_reference) — Measure a reference mesh: renders, sections, height maps, crease lines and fits.
+- [`section_reference`](docs/tools.md#section_reference) — Compare one plane section of the bodies and the reference mesh.
 - [`inspect_model`](docs/tools.md#inspect_model) — Check native geometry, dimensions, fits and printability.
 - [`export_model`](docs/tools.md#export_model) — Export validated SLDPRT, STEP and per-body STL with a results manifest.
 
@@ -89,8 +117,10 @@ Discover and call these operations through [`expert_tools`](docs/tools.md#expert
 - [`probe_section`](docs/tools.md#probe_section) — Sample a section of visible geometry with a radial set of rays.
 - [`probe_rays`](docs/tools.md#probe_rays) — Locate the first visible surface hit along each ray in a batch.
 - [`set_body_color`](docs/tools.md#set_body_color) — Change body color while preserving other material properties.
+- [`set_face_colors`](docs/tools.md#set_face_colors) — Colour faces by component, body, feature, surface kind or region in one call.
 - [`set_body_transparency`](docs/tools.md#set_body_transparency) — Adjust body transparency and verify the applied value.
 - [`zoom_to`](docs/tools.md#zoom_to) — Focus the working view on selected bodies, a feature or a region.
+- [`present_model`](docs/tools.md#present_model) — Turn the model in front of the camera for a screen recording, framed for the whole turn.
 - [`open_document`](docs/tools.md#open_document) — Open an existing SOLIDWORKS document.
 - [`save_document`](docs/tools.md#save_document) — Save the active document to its current or a specified path.
 - [`run_transaction`](docs/tools.md#run_transaction) — Execute supported operations with checkpoints, checks and rollback.

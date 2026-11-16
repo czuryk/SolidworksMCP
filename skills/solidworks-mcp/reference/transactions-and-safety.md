@@ -298,8 +298,9 @@ unknown, wrong-text or untracked dialog is never automatically accepted.
 Do not use process_isolated=false. Native dimension preference guards remain
 the preferred route; the monitor does not add another CAD writer.
 
-**Long operations (6.25.0).** A call waits at most `SOLIDWORKS_MCP_SYNC_WAIT_SEC`
-(default 45 s); `execution_timeout_sec` only shortens that wait. A longer
+**Long operations (6.25.0, 6.32.0).** A call waits at most `SOLIDWORKS_MCP_SYNC_WAIT_SEC`
+(default 45 s) through the desktop app bridge and up to `SOLIDWORKS_MCP_LONG_WAIT_SEC`
+(600 s) with Claude Code as the client; `execution_timeout_sec` only shortens that wait. A longer
 operation returns `status: RUNNING` with `operation_id`; `wait_operation`
 collects the original result. Expiry or client cancellation of the wait no
 longer records `OUTCOME_UNKNOWN`, and a finished operation never needs

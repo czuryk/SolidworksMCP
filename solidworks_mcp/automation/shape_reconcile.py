@@ -20,7 +20,8 @@ def prepare_reconcile(record,program):
     block='ShapeParameters_'+added[0] if added else None
     dims.update({k:f'D{i+1}@{block}' for i,k in enumerate(added)})
     before=plan_recipes(record['program'],dims);after=plan_recipes(program,dims)
-    plan=reconcile_plan(before,after)
+    # Native slots are rebuilt rather than resized in place; that needs the ownership map of compiler v3.
+    plan=reconcile_plan(before,after,rebuild_native_shapes=bool(native.get('ownership') and native.get('feature_inventory')))
     plan.update(added_parameters=added,parameter_block=block)
     if plan['remove'] or plan['build'] or added:
         if not native.get('ownership') or not native.get('feature_inventory'):
@@ -135,8 +136,10 @@ def reconcile_native(automation,doc,record,program,timer=None):
                           ('scale_features','scale_features'),('placement_features','placement_features'),('ownership','ownership')]:
         setattr(compiler,attribute,native[key])
     compiler.spec_index={spec['id']:spec for spec in after}
-    for spec in after:
-        if spec['id'] in plan['build']:compiler.build(spec)
+    compiler.program=program
+    compiler.progress_phase='native_update'
+    building=[spec for spec in after if spec['id'] in plan['build']]
+    for index in range(len(building)):compiler.build_counted(building,index,len(building))
     updated=compiler.finish(program,after,timer=timer)
     for key in ('document','program_hash'):updated[key]=native.get(key)
     record['native']=updated
@@ -146,7 +149,8 @@ def reconcile_native(automation,doc,record,program,timer=None):
         if persist(doc,automation._find_feature(doc,name))!=reference:
             raise ProgramError('NATIVE_MAPPING_STALE','Preserved feature identity changed: '+name)
     edits.pop('rebuild_mode',None)
-    return {**edits,'native_feature_ids_preserved':not plan['remove'],
+    return {**edits,'component_timings':dict(compiler.component_timings),
+            'native_feature_ids_preserved':not plan['remove'],
             'preserved_components':plan['preserve'],'rebuilt_components':plan['build'],
             'removed_components':plan['deleted'],'added_components':plan['added'],
             'added_parameters':plan['added_parameters'],

@@ -211,7 +211,7 @@ class BoundaryTests(unittest.TestCase):
         self.assertTrue(compact['success'])
         self.assertNotIn('nodes', compact['data'])
         # 1.6k for the summary itself plus about 0.6k of predicted extents.
-        self.assertLessEqual(size(compact), 2850)   # Includes warnings and three numerical budget fields.
+        self.assertLessEqual(size(compact), 3100)   # Includes warnings (with warning_id), source_sha256 and three numerical budget fields.
         verbose = dispatch_new_tool(server.sw_automation, 'execute_model_code', {'code': code, 'verbose': True})
         self.assertEqual(len(verbose['data']['nodes']), 88)
         self.assertGreater(size(verbose), 20000)
@@ -230,8 +230,13 @@ class BoundaryTests(unittest.TestCase):
         with patch.dict(os.environ, {'SOLIDWORKS_MCP_DEBUG': '1'}):
             debug = dispatch_new_tool(server.sw_automation, 'execute_model_code', {'code': bad})
         self.assertIn('traceback', debug['data']['error']['details'])
+        # A Python error in the program names its line and is fixed in the code: no server traceback.
         unexpected = dispatch_new_tool(server.sw_automation, 'execute_model_code', {'code': 'model.dome(1)'})
-        self.assertIn('traceback', unexpected['data']['error']['details'])
+        error = unexpected['data']['error']
+        self.assertEqual(error['code'], 'PROGRAM_EXCEPTION')
+        self.assertEqual((error['details']['line'], error['details']['exception']), (1, 'TypeError'))
+        self.assertEqual((error['fix'], error['recoverable']), ('code', True))
+        self.assertEqual(unexpected['error_name'], 'PROGRAM_EXCEPTION')
 
     def test_executor_status_carries_a_summary_not_the_result(self):
         with tempfile.TemporaryDirectory() as folder:

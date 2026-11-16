@@ -10,6 +10,12 @@ Section View API are typed-only (FirstOffset/FirstReverseDirection,
 CreateSectionView/RemoveSectionView).
 Author: Samsaam Ali Baig
 
+New in v6.32.0: compare_mesh findings beyond distances (turned faces,
+moved creases, sub-tolerance offsets, accept, baseline), probe_reference for the reference mesh,
+long waits for Claude Code as the client, short RUNNING and compact inspection answers, flat
+schemas with argument repair, face colours (model.appearance, set_face_colors, coloured export,
+guarded MaterialPropertyValues writes), draft predictions (disconnected unions, oversized
+fillets), body-pair fit checks, STL retessellation, model.copy/split, while and more math.
 New in v6.22.0: valid trace geometry, shared native endpoints, verified raster rollback and preloaded verification runtime.
 Previous: conditioned native curve expressions and persistent path-direction recovery.
 Prior v6.14.0: compact tools, native inspection and validated model delivery.
@@ -408,9 +414,11 @@ from .tool_registry import (NEW_TOOLS, NEW_TOOL_NAMES, MUTATING_TOOLS,
                             dispatch_new_tool)
 from .automation.runtime import enrich_legacy_error
 from .shape_tools import SHAPE_TOOL_NAMES
+from .schema_portability import portable_tool, schema_profile
 from .automation.shape_service import SHAPE_INSTRUCTIONS
 from .automation.session_lease import SessionLease, SessionBusy, SessionQuarantined
-from .automation.sta_executor import StaExecutor, failure, sync_wait_limit
+from .automation.sta_executor import (StaExecutor, failure, sync_wait_limit, max_wait_limit,
+                                     long_wait_default)
 from .automation.request_execution import execute_request, request_spec
 from .automation.request_journal import RequestConflict, RequestJournal
 from .automation.sta_watchdog import StaWatchdog, validate_policy
@@ -462,6 +470,24 @@ job_manager = JobManager()  # Legacy diagnostic helpers only; MCP jobs use the S
 cad_executor = StaExecutor()
 # One tool call never blocks longer than this; the operation itself keeps running.
 SYNC_WAIT_SEC = sync_wait_limit()
+# Clients known to keep a tool call open for minutes wait this long by default (wait_operation and
+# the first call of a long operation); any client may ask for up to MAX_WAIT_SEC with wait_sec.
+MAX_WAIT_SEC = max(SYNC_WAIT_SEC, max_wait_limit())
+LONG_WAIT_SEC = min(MAX_WAIT_SEC, long_wait_default())
+# Clients that keep a tool call open for minutes, by clientInfo.name (get_executor_status shows it).
+# claude-code (the Claude Code CLI, also inside the desktop app's Code tab when the server is
+# registered in Claude Code's own MCP config) holds a call up to MCP_TOOL_TIMEOUT or the per-server
+# "timeout" (default 1e8 ms) and aborts a silent stdio call after 30 min; progress notifications,
+# sent here every 10 s, reset that idle timer (checked in Claude Code 2.1.321). The desktop app's
+# MCP bridge (clientInfo local-agent-mode-<server>) cuts every call at 60 s whatever the progress
+# and restarts the server (measured): it keeps SYNC_WAIT_SEC. SOLIDWORKS_MCP_LONG_WAIT_CLIENTS adds
+# names; SOLIDWORKS_MCP_LONG_WAIT=0 turns long waits off for every client.
+DEFAULT_LONG_WAIT_CLIENTS = {'claude-code'}
+LONG_WAIT_CLIENTS = DEFAULT_LONG_WAIT_CLIENTS | {
+    name.strip().lower() for name in os.environ.get('SOLIDWORKS_MCP_LONG_WAIT_CLIENTS', '').split(',')
+    if name.strip()}
+# Clients known to cut a call at about a minute, whatever the progress.
+SHORT_CALL_CLIENT_PREFIXES = ('local-agent-mode',)
 # Long operations publish their phase for RUNNING answers; resolved late for test patching.
 sw_automation._runtime.progress_sink = lambda stage: cad_executor.report_stage(stage)
 # One JSON line per tool call (sizes and outcomes only); SOLIDWORKS_MCP_TRACE=0 keeps it in memory.
@@ -1097,17 +1123,41 @@ def _all_tools() -> list[Tool]:
         ),
         Tool(
             name="set_body_color",
-            description='Set body colour, optionally transparency, preserving other material properties. rgb accepts 0-255 or 0-1 when all values are at most 1.',
+            description='Appearance: colour whole bodies, optionally with transparency, preserving other material properties; one body (name, rgb) or many in one call (colors: {body: rgb}). rgb accepts 0-255, 0-1 when all values are at most 1, or "#rrggbb". Writes are VT_R8 arrays and read back. Face-level colours: set_face_colors; colours in the program: model.appearance.',
             inputSchema={
                 "type": "object",
                 "properties": {
                     "name": {"type": "string"},
-                    "rgb": {"type": "array", "items": {"type": "number"},
-                            "description": "[r,g,b] 0-255 (or 0-1)"},
+                    "rgb": {"description": "[r,g,b] 0-255 (or 0-1) or \"#rrggbb\""},
+                    "colors": {"type": "object", "additionalProperties": {"description": "[r,g,b] or \"#rrggbb\""},
+                               "description": "Several bodies at once: {\"Torso\": [46,48,52], \"ChestPlate\": \"#4e7db6\"}"},
                     "transparency": {"type": "number",
                                      "description": "Optional 0.0-1.0 (unchanged if omitted)"}
                 },
-                "required": ["name", "rgb"]
+                "required": []
+            }
+        ),
+        Tool(
+            name="set_face_colors",
+            description='Appearance / colour / paint faces of the active part by rules, one call for the whole model: [{rgb, component | body | feature, surface_kind, bbox, transparency, label}]. component covers the faces made by that program component and by the components it consumed; later rules win; mirrored bodies copy the colour of the mirror-image face (propagate_mirror). Every write is a VT_R8 array read back; the answer counts faces per colour and body. Does not save: save_document keeps the colours. In a shape program, model.appearance does the same after every build.',
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "rules": {"type": "array", "minItems": 1, "maxItems": 256,
+                              "items": {"type": "object", "additionalProperties": False, "required": ["rgb"],
+                                        "properties": {
+                                            "rgb": {"description": "[r,g,b] 0-255 or \"#rrggbb\""},
+                                            "component": {"type": "string"}, "body": {"type": "string"},
+                                            "feature": {"type": "string"},
+                                            "surface_kind": {"type": "string", "enum": ["plane", "cylinder", "cone", "sphere", "torus", "bspline", "other"]},
+                                            "bbox": {"type": "array", "items": {"type": "array", "items": {"type": "number"}},
+                                                     "description": "[[min x,y,z],[max x,y,z]] mm: face centre inside"},
+                                            "transparency": {"type": "number", "minimum": 0, "maximum": 1},
+                                            "label": {"type": "string"}}}},
+                    "propagate_mirror": {"type": "boolean", "default": True},
+                    "document_path": {"type": "string", "description": "Saved part to colour; default the active document"}
+                },
+                "required": ["rules"]
             }
         ),
         Tool(
@@ -1359,7 +1409,7 @@ def _all_tools() -> list[Tool]:
         ),
         Tool(
             name="execute_python",
-            description='Run Python on the shared STA with sw, doc, automation and typed COM helpers; print returns output. Raw API units are metres. Prefer shape programs for supported geometry. A run longer than one call answers status RUNNING: collect it with wait_operation; waiting or a caller timeout never cancels COM.',
+            description='Run Python on the shared STA with sw, doc, automation and typed COM helpers; print returns output. Raw API units are metres. Helpers in mm: closest_point(face, xyz), extreme_point(body, direction), face_owner(face), body_by_name(name), surface_kind(face), doc_title(doc), robust_bbox(body), faces(body) (typed IFace2 list), set_rgb(face | body | feature, rgb), save_as_copy(path, prefs={"swStepAP": 214}), swconst.<name> (any SolidWorks enum), array_r8(values), VARIANT. MaterialPropertyValues assignments become verified VT_R8 writes (a plain list stores garbage on SW2026). Traps: a COM property is not called (doc.GetTitle, not doc.GetTitle()); ByRef out-parameters come back in a tuple (typed) or as VARIANT(VT_BYREF | VT_I4, 0) (dynamic); arrays of doubles go in as array_r8. A failed call carries details.call_hint. Prefer shape programs for supported geometry. A long run answers RUNNING: collect it with wait_operation; a timeout never cancels COM.',
             inputSchema={
                 "type": "object",
                 "properties": {"code": {"type": "string"}},
@@ -1397,25 +1447,25 @@ def _all_tools() -> list[Tool]:
     tools.extend([
         Tool(name="get_request_status", description="COM-free durable receipt lookup by idempotency_key (request_receipt.key of a mutation answer). Historical evidence only; never executes or retries CAD.",
              inputSchema={"type":"object", "properties":{"idempotency_key":{"type":"string","minLength":1,"maxLength":256}}, "required":["idempotency_key"], "additionalProperties":False}),
-        Tool(name="wait_operation", description="Collect a long operation: COM-free bounded wait by operation_id. While it runs returns status RUNNING with elapsed_sec and stage; once it finishes returns exactly the result of the original tool, including views. Never cancels, repeats or alters the operation.",
+        Tool(name="wait_operation", description="Collect a long operation: COM-free bounded wait by operation_id. While it runs returns a short status RUNNING (elapsed_sec, stage, progress); once it finishes returns exactly the result of the original tool, including views. Never cancels, repeats or alters the operation. Sends MCP progress notifications while it waits.",
              inputSchema={"type":"object", "properties":{
                  "operation_id":{"type":"string", "minLength":1},
-                 "wait_sec":{"type":"number", "minimum":0, "maximum":SYNC_WAIT_SEC, "default":SYNC_WAIT_SEC,
-                             "description":"How long this call waits; call again while status is RUNNING"}},
+                 "wait_sec":{"type":"number", "minimum":0, "maximum":MAX_WAIT_SEC,
+                             "description":f"Seconds this call waits: at most {SYNC_WAIT_SEC:g} for most clients, up to {MAX_WAIT_SEC:g} (default {LONG_WAIT_SEC:g}) for clients known to hold long calls (get_executor_status: client). Call again while RUNNING"}},
                  "required":["operation_id"], "additionalProperties":False}),
         Tool(name="get_session_report", description="COM-free counters of this MCP session from its local call trace: calls and seconds by tool, mutations and how many answered RUNNING, recovery calls, errors by code, answer and input sizes, slowest operations. Program text is never stored. Use it to review a modeling run.",
              inputSchema={"type":"object", "properties":{}, "additionalProperties":False}),
-        Tool(name="get_executor_status", description="COM-free executor and durable quarantine status. Safe while SolidWorks is busy. busy=true is ordinary running work (use wait_operation); quarantined=true is an unknown outcome. Also reports server.version, server.code_changed_since_start (true: reconnect the MCP server to load the code on disk) and SolidWorks memory. With operation_id adds its status and result_summary; the full result comes from wait_operation.",
+        Tool(name="get_executor_status", description="COM-free executor status, safe while SolidWorks is busy: busy=true is running work (use wait_operation), quarantined=true an unknown outcome. Reports server.version, code_changed_since_start (true: reconnect to load new code), the client and its wait limit, and SolidWorks memory. With operation_id adds its status and result_summary.",
              inputSchema={"type":"object", "properties":{"operation_id":{"type":"string"},
                  "verbose":{"type":"boolean", "default":False, "description":"Include the complete retained result of operation_id"}}, "additionalProperties":False}),
-        Tool(name="reconcile_session", description="Only for an unknown outcome (quarantined session): inspect native state by the exact journal operation_id. Not needed after a long operation that finished. Never replays the original command; an orphaned or killed COM worker requires a verified SolidWorks restart.",
+        Tool(name="reconcile_session", description="Only for an unknown outcome (quarantined session): inspect native state by the journal operation_id; not needed after a finished long operation. Never replays the command; an orphaned COM worker needs a verified SolidWorks restart.",
              inputSchema={"type":"object", "properties":{"operation_id":{"type":"string"}}, "required":["operation_id"], "additionalProperties":False}),
     ])
     result = augment_tool_schemas(tools + NEW_TOOLS)
     for tool in result:
         if tool.name not in {"model_api_lookup", "measure_reference", "get_executor_status", "get_request_status", "get_job_result", "list_jobs", "wait_operation", "get_session_report"}:
             tool.inputSchema.setdefault("properties", {})["execution_timeout_sec"] = {
-                "type":"number", "exclusiveMinimum":0, "maximum":SYNC_WAIT_SEC,
+                "type":"number", "exclusiveMinimum":0, "maximum":MAX_WAIT_SEC,
                 "description":"How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result."}
         if tool.name in MUTATING_TOOLS and tool.name not in {"observe_model", "export_model"}:
             props = tool.inputSchema.setdefault("properties", {})
@@ -1432,7 +1482,7 @@ CORE_SESSION_TOOLS = {'get_executor_status','get_request_status','reconcile_sess
 
 
 def _expert_tool():
-    return Tool(name='expert_tools',description='Discover expert operations: list with optional query, describe one schema, then call with nested arguments. Covers document management (open_document, close_document), session care (restart_solidworks, get_session_report), custom features, tracing and raw API (execute_python). DEPRECATED entries include replacements; calls remain compatible.',
+    return Tool(name='expert_tools',description='Discover expert operations: list with optional query (a word or a category: export, appearance, session, document, raw_api, measure, presentation), describe one schema, then call with nested arguments. Covers colours (set_face_colors, set_body_color), export_file, open/close_document, restart_solidworks, get_session_report, a turntable of the model for screen recording (present_model), custom features and raw API (execute_python). DEPRECATED entries name replacements.',
         inputSchema={'type':'object','properties':{
             'action':{'type':'string','enum':['list','describe','call'],'default':'list'},
             'query':{'type':'string','description':'Case-insensitive literal substring of the tool name or description. Use one keyword or a tool name.'},'name':{'type':'string'},
@@ -1443,8 +1493,51 @@ def _expert_tool():
 async def list_tools() -> list[Tool]:
     catalog = _all_tools()
     if os.environ.get('SOLIDWORKS_MCP_TOOL_PROFILE','shape').lower() == 'expert':
-        return catalog + [_expert_tool()]
-    return [tool for tool in catalog if tool.name in SHAPE_TOOL_NAMES | CORE_SESSION_TOOLS] + [_expert_tool()]
+        tools = catalog + [_expert_tool()]
+    else:
+        tools = [tool for tool in catalog if tool.name in SHAPE_TOOL_NAMES | CORE_SESSION_TOOLS] + [_expert_tool()]
+    # Clients with a strict function-schema subset get portable copies; calls are still validated
+    # against the full schema (_full_tool).
+    if schema_profile(_client_name()) == 'portable':
+        tools = [portable_tool(tool) for tool in tools]
+    return tools
+
+
+def _full_tool(name):
+    """The tool with its full schema, whatever copy the client was shown."""
+    if name == 'expert_tools':
+        return _expert_tool()
+    return next((tool for tool in _all_tools() if tool.name == name), None)
+
+
+def _inline_images():
+    """Views travel as inline PNG unless SOLIDWORKS_MCP_INLINE_IMAGES=0 (clients without image input)."""
+    return os.environ.get('SOLIDWORKS_MCP_INLINE_IMAGES', '1') != '0'
+
+
+EXPERT_CATEGORIES = {
+    'export': {'export_file', 'export_bundle', 'save_document', 'render_sketch_svg', 'export_sketch_geometry'},
+    'appearance': {'set_body_color', 'set_face_colors', 'set_body_transparency', 'show_body', 'hide_body'},
+    'session': {'restart_solidworks', 'get_session_report', 'get_session_metrics', 'recover_environment',
+                'get_environment_status', 'connect_solidworks', 'get_capabilities', 'list_jobs', 'get_job_result'},
+    'document': {'open_document', 'close_document', 'create_new_part', 'create_new_assembly', 'save_document',
+                 'get_document_info'},
+    'raw_api': {'execute_python', 'execute_python_async'},
+    'measure': {'body_volume', 'check_clearance', 'probe_section', 'list_bodies', 'list_features'},
+    'presentation': {'present_model'},
+}
+# Words people search for that the tool names do not contain.
+EXPERT_SYNONYMS = {'save': 'export', 'saveas': 'export', 'step': 'export', 'stl': 'export', '3mf': 'export',
+                   'colour': 'appearance', 'color': 'appearance', 'paint': 'appearance', 'material': 'appearance',
+                   'restart': 'session', 'memory': 'session', 'python': 'raw_api', 'com': 'raw_api',
+                   'open': 'document', 'close': 'document', 'measure': 'measure', 'distance': 'measure',
+                   'turntable': 'presentation', 'video': 'presentation', 'record': 'presentation',
+                   'recording': 'presentation', 'spin': 'presentation', 'rotate': 'presentation',
+                   'showcase': 'presentation', 'demo': 'presentation'}
+
+
+def _expert_category(name):
+    return next((category for category, names in EXPERT_CATEGORIES.items() if name in names), None)
 
 
 def _resolve_expert(arguments):
@@ -1454,10 +1547,18 @@ def _resolve_expert(arguments):
     action=arguments.get('action','list'); name=arguments.get('name')
     if action=='list':
         if name is not None or 'arguments' in arguments:raise ValueError('list accepts only query')
-        query=arguments.get('query','').lower()
+        query=arguments.get('query','').lower().strip()
+        category=EXPERT_SYNONYMS.get(query, query if query in EXPERT_CATEGORIES else None)
         from .tool_lifecycle import catalog_summary
-        data={'tools':[catalog_summary(t) for t in catalog.values()
-                       if query in t.name.lower() or query in t.description.lower()]}
+        tools=[]
+        for t in catalog.values():
+            own=_expert_category(t.name)
+            if (query in t.name.lower() or query in t.description.lower() or
+                    (category is not None and own == category)):
+                tools.append({**catalog_summary(t), **({'category': own} if own else {})})
+        data={'tools':tools, 'categories':sorted(EXPERT_CATEGORIES)}
+        if not tools:
+            data['hint']='query matches a tool name, its description or a category: '+', '.join(sorted(EXPERT_CATEGORIES))
     else:
         if 'query' in arguments:raise ValueError('query is only supported by list')
         if name not in catalog:raise ValueError('Unknown expert tool; use list or a core tool directly')
@@ -1466,6 +1567,8 @@ def _resolve_expert(arguments):
             data={'tool':catalog[name].model_dump(exclude_none=True)}
         else:
             native_args=arguments.get('arguments',{})
+            # Nested arguments sent as JSON text by some clients are decoded like top-level ones.
+            native_args,_=_coerce_arguments(name,catalog[name].inputSchema,native_args)
             jsonschema.validate(native_args,catalog[name].inputSchema)
             return name,native_args
     return {'success':True,'message':'Expert tool catalog','error_code':0,'error_name':'swSuccess','data':data}
@@ -1481,7 +1584,12 @@ def format_result(r: Dict) -> str:
     lines = [f"[{status}] {r['message']}"]
 
     if not r["success"]:
-        lines.append(f"Error Code: {r['error_code']} ({r['error_name']})")
+        name = r.get('error_name')
+        if r.get('error_code') == -1 or (isinstance(name, str) and not name.startswith('sw')):
+            # A domain code (SECTION_ORDER, STALE_REVISION) is the error itself.
+            lines.append(f"Error Code: {name}")
+        else:
+            lines.append(f"Error Code: {r['error_code']} ({name})")
 
     if r.get("data"):
         # Compact separators: the reader is a model, and whitespace is context.
@@ -1506,13 +1614,20 @@ def _is_com_free(name: str, arguments: dict) -> bool:
     if name == 'compare_reference':
         # The native silhouette reads the bodies of the open part.
         return (arguments or {}).get('source', 'draft') != 'native'
+    if name == 'probe_reference':
+        # Only a render with the model beside the reference reads native bodies.
+        return not (arguments or {}).get('document_path')
+    if name == 'present_model':
+        # stop only flags the running turn, which holds the STA until it sees the flag.
+        return (arguments or {}).get('action') == 'stop'
     return (name in {'model_api_lookup', 'measure_reference', 'get_session_metrics'} or
             (name == 'execute_model_code' and not _is_effectively_mutating(name, arguments)))
 
 
 def _is_effectively_mutating(name: str, arguments: dict) -> bool:
     if name == "execute_model_code":
-        return (arguments or {}).get("mode", "analyze") in {"create", "edit", "revert"}
+        # preview builds in a temporary part: it needs the CAD owner like a mutation, but saves nothing.
+        return (arguments or {}).get("mode", "analyze") in {"create", "edit", "revert", "preview"}
     if name == "image_to_sketch":
         commit_mode = ((arguments or {}).get("commit") or {}).get(
             "mode", "commit_if_confident")
@@ -2200,6 +2315,9 @@ def tool_result_content(name, result):
     if name in {"take_screenshot", "section_screenshot"} and result.get("success"):
         if not data.get("frame_unreadable"):
             paths.append(data.get("path"))
+    if not _inline_images():
+        # Clients without image input read the files named in the text (images[].path).
+        paths = []
     for path in dict.fromkeys(p for p in paths if p):
         try:
             from PIL import Image
@@ -2299,14 +2417,127 @@ def _reconcile_native(restarted):
     return result
 
 
+def _client_info():
+    """{'name', 'version'} of the MCP client of the current request; empty outside a request."""
+    try:
+        info = server.request_context.session.client_params.clientInfo
+        return {'name': str(getattr(info, 'name', '') or ''), 'version': str(getattr(info, 'version', '') or '')}
+    except Exception:
+        return {}
+
+
+def _client_name():
+    """clientInfo.name of the MCP client of the current request, lower case; '' outside a request."""
+    return (_client_info().get('name') or '').lower()
+
+
+def _long_waits():
+    """Whether the current client keeps a tool call open for minutes.
+
+    Measured on the Claude desktop app: its MCP bridge (local-agent-mode-*) ends a call held past
+    about 60 s with 'Request timed out', progress or not, and restarts the MCP server, orphaning
+    the running CAD operation. Claude Code as the direct MCP client (claude-code) holds calls for
+    hours and resets its 30-minute idle timer on every progress notification. Long waits are for
+    the clients in LONG_WAIT_CLIENTS, or for every client with SOLIDWORKS_MCP_LONG_WAIT=1;
+    SOLIDWORKS_MCP_LONG_WAIT=0 turns them off.
+    """
+    switch = os.environ.get('SOLIDWORKS_MCP_LONG_WAIT')
+    if switch == '0':
+        return False
+    return switch == '1' or _client_name() in LONG_WAIT_CLIENTS
+
+
+def _client_transport():
+    """What the current client allows for one call and how to get longer waits."""
+    name = _client_name()
+    if _long_waits():
+        return {'call_limit': 'minutes', 'progress_extends_idle_timeout': True,
+                'note': 'long operations are collected in one call (default wait %g s)' % _default_wait()}
+    if name.startswith(SHORT_CALL_CLIENT_PREFIXES):
+        return {'call_limit_sec': 60, 'progress_extends_call': False,
+                'note': ('the Claude desktop app MCP bridge cuts every call at 60 s, so long operations are collected '
+                         'with several wait_operation calls. Registering this server in Claude Code itself '
+                         '(user scope in ~/.claude.json, or "claude mcp add") makes the client claude-code, which '
+                         'waits for a whole build or export in one call; remove the desktop-app entry to avoid two '
+                         'servers.')}
+    return {'call_limit_sec': None, 'note': 'unknown client: calls wait at most %g s; set '
+                                            'SOLIDWORKS_MCP_LONG_WAIT_CLIENTS after checking its timeout' % SYNC_WAIT_SEC}
+
+
+def _wait_limit():
+    """The longest wait this client may get: MAX_WAIT_SEC for long-wait clients, else SYNC_WAIT_SEC."""
+    return MAX_WAIT_SEC if _long_waits() else SYNC_WAIT_SEC
+
+
+def _default_wait():
+    """How long a call waits when it does not say: minutes for clients that keep calls open.
+
+    Every RUNNING answer costs the caller a round trip and context; a client that holds a call
+    open for minutes collects a long export in one call. Other clients keep
+    SOLIDWORKS_MCP_SYNC_WAIT_SEC, below their request limit.
+    """
+    return LONG_WAIT_SEC if _long_waits() else SYNC_WAIT_SEC
+
+
 def _sync_wait(requested):
-    """How long this call may block. It bounds the wait, never the operation."""
+    """How long this call may block. It bounds the wait, never the operation.
+
+    A longer wait than the client allows is shortened, never refused: the operation keeps
+    running and wait_operation collects it.
+    """
     if requested is None:
-        return SYNC_WAIT_SEC
+        return _default_wait()
     requested = float(requested)
     if not requested > 0:
         raise ValueError('execution_timeout_sec must be positive')
-    return min(requested, SYNC_WAIT_SEC)
+    return min(requested, _wait_limit())
+
+
+# The last live answer of get_model_context per argument set; served while the STA is busy.
+_LAST_CONTEXT = {}
+
+
+def _context_key(arguments):
+    return json.dumps({k: v for k, v in (arguments or {}).items() if k != 'execution_timeout_sec'},
+                      sort_keys=True, default=str)
+
+
+def _remember_context(arguments, result):
+    data = result.get('data') if isinstance(result, dict) else None
+    # Only a live context answer: not RUNNING, not an error, not itself from the cache.
+    if (isinstance(data, dict) and result.get('success') and data.get('status') != 'RUNNING'
+            and 'mcp_version' in data and not data.get('cache')):
+        _LAST_CONTEXT[_context_key(arguments)] = {'result': copy.deepcopy(result), 'at': time.time()}
+        while len(_LAST_CONTEXT) > 8:
+            del _LAST_CONTEXT[next(iter(_LAST_CONTEXT))]
+
+
+def _cached_context(arguments):
+    """get_model_context from its last live answer while another CAD operation runs; None otherwise.
+
+    COM-free: a long export or edit no longer turns a context read into a queue wait. The answer
+    says it came from the cache, how old it is and which operation holds SolidWorks; a running
+    mutation may change the revision it reports.
+    """
+    status = cad_executor.status()
+    active = status.get('active')
+    stored = _LAST_CONTEXT.get(_context_key(arguments))
+    if not active or stored is None:
+        return None
+    op = cad_executor.find(active.get('operation_id'))
+    # Exports and observations write files or images, never the part itself.
+    mutating = bool(op is not None and op.name not in {'export_model', 'observe_model'}
+                    and _is_effectively_mutating(op.name, op.arguments))
+    result = copy.deepcopy(stored['result'])
+    result['message'] = 'Shape modeling context from cache: SolidWorks is busy with ' + str(active.get('tool'))
+    result['data']['cache'] = {
+        'from_cache': True, 'reason': 'CAD_BUSY', 'captured_at': stored['at'],
+        'age_sec': round(time.time() - stored['at'], 1),
+        'busy_operation': {key: active.get(key) for key in ('operation_id', 'tool', 'stage', 'elapsed_sec')},
+        'revision_may_change': mutating,
+        'note': ('a running mutation can change the document; read the context again after wait_operation'
+                 if mutating else 'the running operation does not change the document')}
+    return result
 
 
 def _quarantine_facts():
@@ -2319,33 +2550,46 @@ def _quarantine_facts():
     return facts
 
 
+HEARTBEAT_SEC = 10.     # A progress notification at least this often keeps a waiting call alive.
+
+
 async def _report_stages(session, token, op):
-    """Optional progress notifications; correctness never depends on them."""
-    sent, last = 0, None
+    """Optional progress notifications; correctness never depends on them.
+
+    A new phase or counter is sent at once; a long native call that reports nothing still sends
+    a heartbeat with the elapsed time, so a client that resets its timeout on progress waits on.
+    """
+    sent, last, last_sent = 0, None, 0.
     try:
         while True:
             state = cad_executor.operation_snapshot(op)
             progress = state.get('progress') or {}
             signature = (state['stage'], progress.get('completed'), progress.get('updated_at'))
-            if signature != last:
-                last, sent = signature, sent + 1
+            now = time.monotonic()
+            if signature != last or now - last_sent >= HEARTBEAT_SEC:
+                last, sent, last_sent = signature, sent + 1, now
                 # MCP progress remains monotonic across phases; counters describe this phase only.
                 await session.send_progress_notification(
-                    token, sent, None, message=json.dumps({'stage': state['stage'], 'progress': progress}))
+                    token, sent, None, message=json.dumps({'stage': state['stage'], 'progress': progress,
+                                                           'elapsed_sec': state.get('elapsed_sec')}))
             await asyncio.sleep(1)
     except Exception:
         return
 
 
-async def _await_operation(op, wait_sec):
-    reporter = None
+def _start_reporter(op):
     try:
         context = server.request_context
         token = getattr(context.meta, 'progressToken', None) if context.meta else None
         if token is not None:
-            reporter = asyncio.create_task(_report_stages(context.session, token, op))
+            return asyncio.create_task(_report_stages(context.session, token, op))
     except Exception:
-        reporter = None  # No request context, e.g. a direct in-process call.
+        pass  # No request context, e.g. a direct in-process call.
+    return None
+
+
+async def _await_operation(op, wait_sec):
+    reporter = _start_reporter(op)
     try:
         return await cad_executor.wait(op, wait_sec)
     finally:
@@ -2357,12 +2601,19 @@ async def _wait_operation(operation_id, wait_sec):
     """Return (tool name for content rendering, result) without touching COM."""
     if not isinstance(operation_id, str) or not operation_id:
         raise ValueError('operation_id is required')
-    wait_sec = float(SYNC_WAIT_SEC if wait_sec is None else wait_sec)
-    if not 0 <= wait_sec <= SYNC_WAIT_SEC:
-        raise ValueError(f'wait_sec must be in [0, {SYNC_WAIT_SEC:g}]')
+    wait_sec = float(_default_wait() if wait_sec is None else wait_sec)
+    if not 0 <= wait_sec <= MAX_WAIT_SEC:
+        raise ValueError(f'wait_sec must be in [0, {MAX_WAIT_SEC:g}]')
+    # A client that cuts calls at about a minute restarts the server when it does: never wait longer.
+    wait_sec = min(wait_sec, _wait_limit())
     op = cad_executor.find(operation_id)
     if op is not None:
-        result = await cad_executor.wait(op, wait_sec, withdraw_queued=False)
+        reporter = _start_reporter(op) if wait_sec > 0 else None
+        try:
+            result = await cad_executor.wait(op, wait_sec, withdraw_queued=False)
+        finally:
+            if reporter is not None:
+                reporter.cancel()
         # A finished operation is rendered as its original tool, images included.
         return (op.name if op.response.done() else 'wait_operation'), result
     from .automation.operation_results import OperationResultError
@@ -2396,7 +2647,103 @@ async def _wait_operation(operation_id, wait_sec):
         'data': known}
 
 
-@server.call_tool()
+def _schema_types(spec):
+    kinds = spec.get('type') if isinstance(spec, dict) else None
+    return set(kinds if isinstance(kinds, list) else [kinds] if kinds else [])
+
+
+def _legacy_shapes(name, arguments):
+    """Older call shapes mapped onto the flat schemas (no nested unions) the tools now advertise."""
+    arguments = dict(arguments)
+    if name == 'execute_model_code' and isinstance(arguments.get('observe'), list):
+        views = arguments.pop('observe')
+        arguments['observe'] = True
+        names = [v for v in views if isinstance(v, str)]
+        cameras = [v for v in views if isinstance(v, dict)]
+        if names:
+            arguments.setdefault('observe_views', names)
+        if cameras:
+            arguments.setdefault('observe_cameras', cameras)
+    if name == 'observe_model' and isinstance(arguments.get('views'), list):
+        cameras = [v for v in arguments['views'] if isinstance(v, dict)]
+        if cameras:
+            arguments['views'] = [v for v in arguments['views'] if not isinstance(v, dict)] or None
+            if arguments['views'] is None:
+                del arguments['views']
+            arguments['cameras'] = list(arguments.get('cameras') or []) + cameras
+    if name == 'inspect_model' and arguments.get('printability') is True:
+        arguments['printability'] = {}
+    if name == 'inspect_model' and arguments.get('printability') is False:
+        del arguments['printability']
+    if name == 'execute_model_code' and isinstance(arguments.get('accept_warnings'), list):
+        arguments['accept_warnings'] = [{'warning_id': item} if isinstance(item, str) else item
+                                        for item in arguments['accept_warnings']]
+    if name == 'compare_mesh':
+        for key in ('include', 'exclude', 'accept'):
+            if isinstance(arguments.get(key), list):
+                arguments[key] = [{'bbox': item} if isinstance(item, list) else item for item in arguments[key]]
+    placement = arguments.get('placement')
+    if name == 'image_to_sketch' and isinstance(placement, dict) and isinstance(placement.get('image_anchor'), list):
+        # image_anchor [x, y] is image_anchor "pixel_point" with that pixel_point.
+        arguments['placement'] = {**placement, 'image_anchor': 'pixel_point', 'pixel_point': placement['image_anchor']}
+    return arguments
+
+
+def _coerce_arguments(name, schema, arguments):
+    """Arguments with JSON text turned back into the declared arrays, objects, booleans and numbers.
+
+    Some MCP clients drop the type of a parameter whose schema they cannot convert and then send
+    an array as its JSON text; the call should still work. Returns (arguments, coerced names).
+    """
+    properties = (schema or {}).get('properties') or {}
+    coerced = []
+    fixed = dict(arguments or {})
+    for key, value in list(fixed.items()):
+        spec = properties.get(key)
+        if not isinstance(spec, dict) or not isinstance(value, str):
+            continue
+        kinds = _schema_types(spec)
+        if 'string' in kinds:
+            continue
+        text = value.strip()
+        if text[:1] in '[{' and (kinds & {'array', 'object'} or not kinds):
+            try:
+                fixed[key] = json.loads(text)
+                coerced.append(key)
+            except ValueError:
+                pass
+        elif 'boolean' in kinds and text.lower() in {'true', 'false'}:
+            fixed[key] = text.lower() == 'true'
+            coerced.append(key)
+        elif kinds & {'number', 'integer'}:
+            try:
+                number = float(text)
+            except ValueError:
+                continue
+            fixed[key] = int(number) if 'integer' in kinds and number.is_integer() else number
+            coerced.append(key)
+    return _legacy_shapes(name, fixed), coerced
+
+
+@server.call_tool(validate_input=False)
+async def _mcp_call_tool(name: str, arguments: dict):
+    """MCP entry: repair client-side argument encodings, validate against the schema, dispatch."""
+    import jsonschema
+    tool = _full_tool(name) or await server._get_cached_tool_definition(name)
+    arguments = arguments or {}
+    if tool is not None:
+        arguments, coerced = _coerce_arguments(name, tool.inputSchema, arguments)
+        try:
+            jsonschema.validate(instance=arguments, schema=tool.inputSchema)
+        except jsonschema.ValidationError as exc:
+            where = '.'.join(str(p) for p in exc.absolute_path) or '(arguments)'
+            return _executor_content(name, failure(
+                'INVALID_ARGUMENT', f'Input validation error at {where}: {exc.message}',
+                parameter=where, **({'coerced_from_text': coerced} if coerced else {}),
+                hint='expert_tools(action="describe", name=...) or the tool schema shows the expected shape'))
+    return await call_tool(name, arguments)
+
+
 async def call_tool(name: str, arguments: dict):
     """Dispatch one MCP call and leave a trace line: tool, duration, answer size, outcome."""
     started = time.perf_counter()
@@ -2431,7 +2778,12 @@ async def _dispatch_tool(name: str, arguments: dict):
             try:
                 resolved = _resolve_expert(arguments)
             except Exception as exc:
-                return _executor_content(name,failure('INVALID_ARGUMENT',str(exc)))
+                # A schema error names the argument instead of printing the whole schema.
+                where = '.'.join(str(part) for part in getattr(exc, 'absolute_path', None) or [])
+                text = getattr(exc, 'message', None) or str(exc)
+                return _executor_content(name,failure('INVALID_ARGUMENT', f'{where}: {text}' if where else text,
+                    **({'hint': 'expert_tools(action="describe", name=...) shows the expected arguments'}
+                       if hasattr(exc, 'absolute_path') else {})))
             if isinstance(resolved,tuple):
                 return await _dispatch_tool(*resolved)
             return _executor_content(name,resolved)
@@ -2446,12 +2798,23 @@ async def _dispatch_tool(name: str, arguments: dict):
         if name in {'execute_python', 'execute_python_async'} and (arguments.get('ui_guard') or {}):
             validate_policy(arguments['ui_guard'])
         if name == 'get_executor_status':
+            status = cad_executor.status(arguments.get('operation_id'),
+                                         include_result=bool(arguments.get('verbose')))
+            reader = sw_automation._runtime.reader_snapshot()
+            if not status.get('busy') and reader.get('progress'):
+                # Progress of a finished operation: its age is not a stall.
+                reader['progress'].pop('warning', None)
+                reader['progress']['finished'] = True
             result = {'success': True, 'message': 'Executor status', 'error_code': 0,
-                      'error_name': 'swSuccess', 'data': {**cad_executor.status(
-                          arguments.get('operation_id'), include_result=bool(arguments.get('verbose'))),
+                      'error_name': 'swSuccess', 'data': {**status,
                           'server': server_state(), 'memory': solidworks_memory(),
+                          'client': {**_client_info(), 'long_waits': _long_waits(),
+                                     'default_wait_sec': _default_wait(), 'max_wait_sec': _wait_limit(),
+                                     'schema_profile': schema_profile(_client_name()),
+                                     'inline_images': _inline_images(),
+                                     'transport': _client_transport()},
                           'processes': process_snapshot(),
-                          'reader': sw_automation._runtime.reader_snapshot()}}
+                          'reader': reader}}
         elif name == 'get_session_report':
             result = {'success': True, 'message': 'Session report from the local call trace', 'error_code': 0,
                       'error_name': 'swSuccess',
@@ -2494,6 +2857,8 @@ async def _dispatch_tool(name: str, arguments: dict):
                       'error_code': 0, 'error_name': 'swSuccess', 'data': {'receipt': receipt}}
         elif _is_com_free(name, arguments):
             result = await asyncio.to_thread(dispatch_new_tool, sw_automation, name, arguments)
+        elif name == 'get_model_context' and _cached_context(arguments) is not None:
+            result = _cached_context(arguments)
         elif name == 'image_to_sketch' and not _is_effectively_mutating(name, arguments):
             result = await asyncio.to_thread(_dispatch_offline_worker, sw_automation, name, arguments)
         else:
@@ -2532,6 +2897,8 @@ async def _dispatch_tool(name: str, arguments: dict):
                 result = await _await_operation(op, wait_sec)
         if isinstance(result, dict) and result.get('error_name') == 'SESSION_QUARANTINED':
             result.setdefault('data', {}).update(_quarantine_facts())
+        if name == 'get_model_context' and not ((result or {}).get('data') or {}).get('cache'):
+            _remember_context(arguments, result)
         attach_recovery(name, arguments, result)
         return await asyncio.to_thread(_executor_content, name, result)
     except (ValueError, SessionBusy, RequestConflict) as exc:
@@ -2569,7 +2936,7 @@ def _call_tool_direct(name: str, arguments: dict):
             return dispatch_new_tool(sw_automation, name, arguments)
         if name != "execute_python_async" and (
                 mutating or name in {"take_screenshot", "section_screenshot",
-                                     "set_view_orientation"}):
+                                     "set_view_orientation", "present_model"}):
             lease = SessionLease().acquire()
         offline_analysis = (name == "image_to_sketch" and not mutating)
         isolated_native_body = (
@@ -2889,9 +3256,26 @@ def _call_tool_direct(name: str, arguments: dict):
                 arguments.get("name", ""), arguments.get("transparency", 0.5))
 
         elif name == "set_body_color":
-            result = sw_automation.set_body_color(
-                arguments.get("name", ""), arguments.get("rgb"),
-                arguments.get("transparency"))
+            colors = arguments.get("colors")
+            if colors:
+                result = _set_body_colors(colors, arguments.get("transparency"))
+            else:
+                rgb = arguments.get("rgb")
+                if isinstance(rgb, str):
+                    from .automation.appearance import rgb_unit
+                    rgb = list(rgb_unit(rgb))
+                result = sw_automation.set_body_color(
+                    arguments.get("name", ""), rgb, arguments.get("transparency"))
+                if isinstance(result, dict) and result.get('success') and rgb is not None:
+                    try:
+                        result.setdefault('data', {})['faces_coloured'] = _paint_body_faces_by_name(
+                            arguments.get("name", ""), rgb, arguments.get("transparency"))
+                    except Exception as exc:
+                        result.setdefault('data', {})['faces_not_coloured'] = str(exc)
+
+        elif name == "set_face_colors":
+            result = _set_face_colors(arguments.get("rules"), arguments.get("propagate_mirror", True),
+                                      arguments.get("document_path"))
 
         elif name == "body_volume":
             result = sw_automation.body_volume(
@@ -3187,10 +3571,126 @@ def _build_exec_context(sw_app, doc):
         'get_modeler': get_modeler,
         'get_typed_module': get_typed_module,
         'detect_modal_dialog': detect_modal_dialog,
+        # mm helpers for the common traps: closest_point, extreme_point, face_owner, body_by_name,
+        # surface_kind, doc_title; robust_bbox for exact extents.
+        **_com_helpers(),
 
         # Result placeholder
         'result': None,
     }
+
+
+class _SwConstants:
+    """swconst.<name>: a SolidWorks enum by name from swconst.tlb (swconst.swStepAP == 75).
+
+    The type library is loaded on first use, also after an executor restart, so
+    win32com.client.constants and this object agree.
+    """
+
+    def __getattr__(self, name):
+        if name.startswith('__'):
+            raise AttributeError(name)
+        from .automation.com_utils import resolve_solidworks_constant
+        try:
+            return resolve_solidworks_constant(name)
+        except LookupError as exc:
+            raise AttributeError(f'{exc}: check the spelling (sw... prefix) in the SolidWorks API help') from None
+
+    def __repr__(self):
+        return '<SolidWorks constants (swconst.tlb)>'
+
+
+def _faces(body):
+    """Faces of a body as typed IFace2 objects (GetFaces through the right interface)."""
+    body = typed(body, 'IBody2') or body
+    return [typed(face, 'IFace2') or face for face in list(com_get(body, 'GetFaces') or [])]
+
+
+def _save_as_copy(path, prefs=None):
+    """Save the active document as a copy in the format of path's extension; prefs are system
+    options set for this save and restored afterwards, e.g. {'swStepAP': 214, 'swStepExportAppearances': True}."""
+    from .automation.export_options import save_as_copy
+    return save_as_copy(sw_automation, path, prefs)
+
+
+def _com_helpers():
+    from .automation.com_helpers import HELPERS
+    from .automation.model_inspection import robust_bbox
+    from .automation.appearance import set_material_values, set_rgb
+    from .automation.com_utils import array_r8, get_constants_module
+    from win32com.client import VARIANT
+    import win32com.client
+    get_constants_module()       # Populates win32com.client.constants as well.
+    return {**HELPERS, 'robust_bbox': robust_bbox, 'set_material_values': set_material_values,
+            'set_rgb': lambda target, rgb, transparency=None: set_rgb(target, rgb, transparency, sw_automation),
+            'faces': _faces, 'save_as_copy': _save_as_copy, 'swconst': _SwConstants(),
+            'constants': win32com.client.constants, 'VARIANT': VARIANT, 'array_r8': array_r8}
+
+
+def _paint_body_faces_by_name(body, rgb, transparency=None):
+    """Write the body colour onto every face of the named body of the active part; face count."""
+    from .automation.appearance import material_values, paint_body_faces
+    doc, _ = sw_automation.get_active_doc()
+    target = next((item for item in sw_automation._get_solid_bodies(doc) or []
+                   if str(com_get(item, 'Name')) == body), None)
+    return 0 if target is None else paint_body_faces(target, material_values(rgb, transparency))
+
+
+def _set_body_colors(colors, transparency=None):
+    """set_body_color for many bodies in one call: {body: rgb}; every write verified.
+
+    The faces of each body take the colour too: a face colour from model.appearance or
+    set_face_colors would otherwise still show over the new body colour.
+    """
+    from .automation.appearance import rgb_unit
+    if not isinstance(colors, dict) or not colors:
+        return failure('INVALID_ARGUMENT', 'colors is {body name: [r, g, b] or "#rrggbb"}')
+    done, failed, faces = {}, {}, {}
+    for body, rgb in colors.items():
+        try:
+            value = list(rgb_unit(rgb))
+        except Exception as exc:
+            failed[body] = str(exc)
+            continue
+        answer = sw_automation.set_body_color(body, value, transparency)
+        if answer.get('success'):
+            done[body] = '#' + ''.join(f'{int(round(v * 255)):02x}' for v in value)
+            try:
+                faces[body] = _paint_body_faces_by_name(body, value, transparency)
+            except Exception as exc:
+                failed[body] = f'body coloured, faces not: {exc}'
+        else:
+            failed[body] = answer.get('message')
+    return {'success': not failed, 'error_code': 0 if not failed else -1,
+            'error_name': 'swSuccess' if not failed else 'BODY_COLOR_FAILED',
+            'message': f'{len(done)} bodies coloured' + (f', {len(failed)} failed' if failed else ''),
+            'data': {'colored': done, 'faces_coloured': faces, **({'failed': failed} if failed else {})}}
+
+
+def _set_face_colors(rules, propagate_mirror=True, document_path=None):
+    """Face colour rules on the active (or named) part; see automation.appearance.paint_faces."""
+    from .automation.appearance import paint_faces
+    from .automation.shape_observation import activate_target
+    from .automation.shape_parametric import read_record
+    from .automation.com_utils import read_scope
+    from .shape_program import ProgramError
+    try:
+        if document_path:
+            activate_target(sw_automation, document_path)
+        doc, error = sw_automation.get_active_doc()
+        if error:
+            return error
+        record = read_record(doc)
+        with read_scope(sw_automation):
+            report = paint_faces(sw_automation, doc, record, rules, bool(propagate_mirror))
+        ok = not report['write_failed_count']
+        return {'success': ok, 'error_code': 0 if ok else -1,
+                'error_name': 'swSuccess' if ok else 'FACE_COLOR_UNVERIFIED',
+                'message': f"{report['faces_painted']} of {report['faces_total']} faces coloured; "
+                           'save_document keeps the colours',
+                'data': report}
+    except ProgramError as exc:
+        return failure(exc.code, str(exc), **exc.details)
 
 
 def _execute_python_fixed(code: str, ui_guard=None) -> Dict:
@@ -3211,7 +3711,10 @@ def _execute_python_fixed(code: str, ui_guard=None) -> Dict:
             return {'cleanup_error': f'{type(exc).__name__}: {exc}'}
 
     try:
-        compiled = compile(code, '<mcp-execute-python>', 'exec')
+        # obj.MaterialPropertyValues = [...] becomes a VT_R8 array write with read-back: a plain
+        # list or tuple silently stores garbage on SW2026.
+        from .automation.appearance import guard_material_writes
+        compiled, material_writes = guard_material_writes(code)
         stage = 'preflight'
         if ui_guard and ui_guard.get('enabled', True):
             guard = StaWatchdog(cad_executor.current_operation(), ui_guard, cad_executor.abandon)
@@ -3266,7 +3769,8 @@ def _execute_python_fixed(code: str, ui_guard=None) -> Dict:
             "error_code": 0, "error_name": "swSuccess",
             "data": {"stdout": stdout_text, "stderr": stderr_text,
                      "result": str(result_val) if result_val is not None else None,
-                     "watchdog": watchdog_result}
+                     "watchdog": watchdog_result,
+                     **({"material_writes_guarded": material_writes} if material_writes else {})}
         }
 
     except (Exception, SystemExit, KeyboardInterrupt) as e:

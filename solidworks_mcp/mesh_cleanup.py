@@ -7,7 +7,7 @@ from .mesh_acceptance import inspect_mesh
 from .shape_program import ProgramError
 
 MAX_DISPLACEMENT_MM = 0.00006
-MAX_REMOVED_FACETS = 10
+MAX_REMOVED_FACETS = 32
 MAX_REORIENTED_FACETS = 64
 
 
@@ -45,6 +45,36 @@ def mesh_diagnostics(triangles, limit=20):
                              'winding_balance':int(balance[i])} for i in bad_edges]}
 
 
+def duplicate_facets(faces, candidates):
+    """Facets to drop among exact duplicates (same three vertices).
+
+    A pair of opposite orientation is a zero-thickness fin: both go. Copies of one orientation:
+    all but one go. Mixed groups of three or more stay and the cleanup refuses them later.
+    """
+    drop = np.zeros(len(faces), bool)
+    index = np.flatnonzero(candidates)
+    if not len(index):
+        return drop
+    ordered = np.sort(faces[index], axis=1)
+    _, inverse, counts = np.unique(ordered, axis=0, return_inverse=True, return_counts=True)
+    inverse = inverse.reshape(-1)
+    for group in np.flatnonzero(counts > 1):
+        members = index[inverse == group]
+        # Orientation: the parity of the rotation that brings the facet to its sorted order.
+        parity = []
+        for face in faces[members]:
+            k = int(np.argmin(face))
+            rolled = np.roll(face, -k)
+            parity.append(rolled[1] < rolled[2])
+        positive = [m for m, p in zip(members, parity) if p]
+        negative = [m for m, p in zip(members, parity) if not p]
+        if len(positive) == len(negative) == 1:
+            drop[members] = True
+        elif not positive or not negative:
+            drop[members[1:]] = True
+    return drop
+
+
 def bounded_cleanup(triangles, expected_volume, native_bbox, deviation_mm):
     """Return candidate bytes' triangles plus an audit, or refuse explicitly.
 
@@ -56,18 +86,24 @@ def bounded_cleanup(triangles, expected_volume, native_bbox, deviation_mm):
     if displacement > MAX_DISPLACEMENT_MM:
         raise ProgramError('MESH_CLEANUP_REFUSED', 'Seam displacement exceeds the fixed limit',
                            maximum_vertex_displacement_mm=displacement, limit_mm=MAX_DISPLACEMENT_MM)
-    keep = (faces[:, 0] != faces[:, 1]) & (faces[:, 1] != faces[:, 2]) & (faces[:, 2] != faces[:, 0])
+    collapsed = (faces[:, 0] == faces[:, 1]) | (faces[:, 1] == faces[:, 2]) | (faces[:, 2] == faces[:, 0])
+    # Zero-area facets with three distinct vertices (a sliver on a seam of two tangent fillets).
+    area2 = np.linalg.norm(np.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0]), axis=1)
+    flat = ~collapsed & (area2 <= 1e-14)
+    duplicate = duplicate_facets(faces, ~collapsed & ~flat)
+    keep = ~collapsed & ~flat & ~duplicate
     removed_ids = np.flatnonzero(~keep)
-    removed_limit = min(MAX_REMOVED_FACETS, max(1, len(tri)//10000))
+    removed_limit = min(MAX_REMOVED_FACETS, max(1, len(tri) // 2000))
     if len(removed_ids) > removed_limit or not keep.any():
-        raise ProgramError('MESH_CLEANUP_REFUSED', 'Too many collapsed facets',
+        raise ProgramError('MESH_CLEANUP_REFUSED', 'Too many collapsed, zero-area or duplicate facets',
                            removed_facets=int(len(removed_ids)), limit=removed_limit)
     faces = faces[keep].copy()
     if len(np.unique(np.sort(faces, axis=1), axis=0)) != len(faces):
-        raise ProgramError('MESH_CLEANUP_REFUSED', 'Duplicate facets require separate investigation')
+        raise ProgramError('MESH_CLEANUP_REFUSED', 'Duplicate facets of mixed orientation require separate investigation')
     _, mapping, counts, directions, _ = edge_graph(faces)
     if np.any(counts != 2):
-        raise ProgramError('MESH_CLEANUP_REFUSED', 'Open or nonmanifold edges remain; no hole filling is permitted')
+        raise ProgramError('MESH_CLEANUP_REFUSED', 'Open or nonmanifold edges remain after removing collapsed, '
+                           'zero-area and duplicate facets; no hole filling is permitted')
     pairs = np.argsort(mapping, kind='stable').reshape(-1, 2)
     a, b = pairs[:, 0], pairs[:, 1]
     n = len(faces)
@@ -106,9 +142,11 @@ def bounded_cleanup(triangles, expected_volume, native_bbox, deviation_mm):
     if not accepted['passed']:
         raise ProgramError('MESH_CLEANUP_REFUSED', 'Bounded cleanup still fails the unchanged validator', inspection=accepted)
     retained_ids = np.flatnonzero(keep)
-    audit = {'policy':'bounded_seams_v1', 'repair_performed':bool(displacement or len(removed_ids) or flip_count),
+    audit = {'policy':'bounded_seams_v2', 'repair_performed':bool(displacement or len(removed_ids) or flip_count),
              'source_triangles':len(tri), 'output_triangles':len(output),
-             'removed_collapsed_facet_indices':removed_ids.tolist(),
+             'removed_collapsed_facet_indices':np.flatnonzero(collapsed).tolist(),
+             'removed_zero_area_facet_indices':np.flatnonzero(flat).tolist(),
+             'removed_duplicate_facet_indices':np.flatnonzero(duplicate).tolist(),
              'reoriented_facet_indices':retained_ids[selected].tolist(),
              'maximum_vertex_displacement_mm':displacement,
              'maximum_allowed_displacement_mm':MAX_DISPLACEMENT_MM,

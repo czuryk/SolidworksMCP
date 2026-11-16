@@ -315,10 +315,19 @@ class CompactAnswerTests(unittest.TestCase):
     def test_observe_argument_selects_views_after_a_mutation(self):
         properties = next(t for t in asyncio.run(server.list_tools())
                           if t.name == 'execute_model_code').inputSchema['properties']
-        self.assertEqual(len(properties['observe']['oneOf']), 2)
+        # Flat schema (some clients drop nested unions): observe is a boolean, views and cameras are separate.
+        self.assertEqual(properties['observe']['type'], 'boolean')
+        self.assertIn('observe_views', properties)
+        self.assertIn('observe_cameras', properties)
         import jsonschema
-        for value in (True, False, ['front'], [{'name': 'q', 'direction': [0, 0, -1]}]):
-            jsonschema.validate({'observe': value}, {'type': 'object', 'properties': {'observe': properties['observe']}})
+        schema = {'type': 'object', 'properties': properties}
+        for value in (True, False):
+            jsonschema.validate({'observe': value}, schema)
+        # The older list form still works: the server maps it onto the flat arguments before validation.
+        camera = {'name': 'q', 'direction': [0, 0, -1]}
+        mapped = server._legacy_shapes('execute_model_code', {'observe': ['front', camera]})
+        self.assertEqual(mapped, {'observe': True, 'observe_views': ['front'], 'observe_cameras': [camera]})
+        jsonschema.validate(mapped, schema)
 
 
 if __name__ == '__main__':

@@ -5,6 +5,20 @@ import math
 from .com_utils import array_r8, com_get, typed
 
 
+def changed_components(before, after):
+    """Components whose evaluated definition changed, and every component built from them.
+
+    Nodes are in program order, so one pass carries a change to patterns, mirrors, placements
+    and Booleans downstream: moving ArchWindow changes ArchWindows, ArchWindowsL and CenterLeg.
+    """
+    old = {node['id']: node for node in before.get('nodes', [])}
+    changed = []
+    for node in after.get('nodes', []):
+        if node != old.get(node['id']) or set(node.get('geometry', {}).get('seeds') or []) & set(changed):
+            changed.append(node['id'])
+    return changed
+
+
 def changed_body_names(before, after, components):
     """Follow changed evaluated nodes through consumption to live output bodies."""
     old = {node['id']: node for node in before.get('nodes', [])}

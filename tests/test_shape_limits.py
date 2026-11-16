@@ -34,7 +34,12 @@ class ShapeLimitTests(unittest.TestCase):
         with self.assertRaises(ProgramError) as caught:
             run_program(rods(513))
         self.assertEqual(caught.exception.code, 'PROGRAM_LIMIT')
-        self.assertEqual(caught.exception.details, {
+        details = dict(caught.exception.details)
+        # The error also names the program line of the rejected component.
+        self.assertIn('line', details)
+        for key in ('line', 'call_line', 'source_line'):
+            details.pop(key, None)
+        self.assertEqual(details, {
             'limit_kind': 'shape_components', 'existing_components': 512,
             'attempted_components': 513, 'max_components': 512,
             'component': 'Rod512', 'component_kind': 'tube'})
@@ -50,7 +55,10 @@ class ShapeLimitTests(unittest.TestCase):
 
     def test_documentation_matches_active_limits(self):
         root=Path(__file__).resolve().parents[1]
-        self.assertIn(f'**{ShapeProgram.MAX_COMPONENTS} components**',(root/'README.md').read_text(encoding='utf-8'))
+        # A server checkout states the limit in its README, the repository in its modeling guide.
+        documents=[root/'README.md',root/'docs'/'modeling-guide.md']
+        texts=[path.read_text(encoding='utf-8') for path in documents if path.is_file()]
+        self.assertTrue(any(f'**{ShapeProgram.MAX_COMPONENTS} components**' in text for text in texts))
         skill=Path.home()/'.codex/skills/solidworks-mcp'
         if skill.is_dir():
             for name in ('SKILL.md','reference/shape-programs.md','reference/troubleshooting.md'):

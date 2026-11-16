@@ -280,7 +280,7 @@ class CompactToolsTests(unittest.IsolatedAsyncioTestCase):
         with patch.dict(os.environ,{'SOLIDWORKS_MCP_TOOL_PROFILE':'shape'}):compact=await list_tools()
         with patch.dict(os.environ,{'SOLIDWORKS_MCP_TOOL_PROFILE':'expert'}):full=await list_tools()
         names={t.name for t in compact}
-        self.assertLessEqual(len(names),14)
+        self.assertLessEqual(len(names),16)   # compare_mesh and section_reference joined the main tools
         self.assertTrue({'execute_model_code','inspect_model','export_model','expert_tools'}<=names)
         self.assertNotIn('draw_line',names);self.assertIn('draw_line',{t.name for t in full})
         self.assertLess(len(json.dumps([t.model_dump() for t in compact])),len(json.dumps([t.model_dump() for t in full]))*.2)

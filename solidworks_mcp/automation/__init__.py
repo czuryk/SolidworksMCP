@@ -19,6 +19,7 @@ from .vectorization import ImageSketchOperations
 from .high_level import HighLevelOperations
 from .shape_service import ShapeProgramOperations
 from .session_restart import SessionRecoveryOperations
+from .presentation import PresentationOperations
 
 
 # MoreFeatureOperations precedes FeatureOperations so its improved
@@ -30,7 +31,7 @@ class SolidWorksAutomation(_BaseAutomation, DocumentOperations,
                            SketchOperations, MoreFeatureOperations,
                            FeatureOperations, AdvancedFeatureOperations,
                            BodyOperations, GeometryProbeOperations,
-                           ViewOperations):
+                           ViewOperations, PresentationOperations):
     """
     Complete SolidWorks automation class
 
@@ -43,6 +44,7 @@ class SolidWorksAutomation(_BaseAutomation, DocumentOperations,
     - Bodies: list/show/hide/rename/transparency
     - GeometryProbe: probe_ray(s), select_face_by_ray, sketch_contour
     - View: take_screenshot, set_view_orientation
+    - Presentation: present_model (turntable for screen recording)
 
     Example:
         sw = SolidWorksAutomation()
@@ -71,4 +73,5 @@ __all__ = [
     "ImageSketchOperations",
     "HighLevelOperations",
     "ShapeProgramOperations",
+    "PresentationOperations",
 ]

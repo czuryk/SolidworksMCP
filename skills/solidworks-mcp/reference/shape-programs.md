@@ -35,6 +35,7 @@ Difference inputs are never reordered: the first component is the target.
 | Round member following a curved path | `tube`; changing radius: `variable_tube` | `tube_path` |
 | Spherical cap / flattened round volume | `dome` / `ellipsoid` | `ellipsoid` |
 | Axial profile made of straight spans | `revolve` | `model.revolve` |
+| Stepped shaft or boss (flat shoulder) | `revolve` with two stations at one height: `[(0, 5), (10, 5), (10, 8), (20, 8)]` | `model.revolve` |
 | Straight pin, socket, cuff | `tube` through two points: an analytic cylinder | `model.tube` |
 | Tapered elliptical body with straight sides | `sectioned_solid(..., spans="linear")` | `pitfalls` |
 | Rounded planar panel, solid mask | `rounded_prism` (radius 0: plain box) | `model.rounded_prism` |
@@ -52,6 +53,7 @@ Difference inputs are never reordered: the first component is the target.
 | Repeated element in a row or around an axis | `pattern(count=, step=)` / `pattern(count=, axis=, center=)`: one native feature | `model.pattern` |
 | Peg and socket, flush insert, hinge, collar, jointed limb, hollow cup | Start from a template | `templates` |
 | Inlay that wraps round a cylinder (mouth, label) | Ring intersected with a sector: template `curved_inlay`, not a wide `surface_patch` mask | `pitfalls` |
+| Panel, recess or panel outline (groove frame) on a cylinder or sphere | `surface_panel(name, radius=, angles=(a0, a1), heights=(h0, h1), depth=, outline='rect'/'frame', line_width=, mode='cut'/'raise')`, then a difference (cut) or union (raise) | `model.surface_panel` |
 
 Use rounded sections for rounded members. A flat polygon extruded in depth will
 keep its slab-like character even if its Front outline matches. Choose the
@@ -118,6 +120,26 @@ native definition.
 - A mask almost as wide as its curved host makes a bad `surface_patch`
   (`SURFACE_PATCH_WIDE_MASK`): build a wrapped inlay as a ring intersected with
   a sector, template `curved_inlay`.
+- `surface_panel` replaces hand-written ring/sector helpers: one line and one
+  component (one of the 512) per panel or outline. Natively it is one sweep of
+  its section along the arc (a frame: two sweeps and a cut inside the component)
+  with no equation-manager entry; an edit of its angles, heights or radius
+  rewrites the curves in place. Against ring/sector intersections a part with
+  three panels had 6 components instead of 16 and built in 4.0 s instead of 6.2 s;
+  its curved faces are B-splines (`surface_types`), exact to 1e-6 mm in
+  extents. Angles are degrees about the axis (Y: 0 = +Z
+  toward +X), at most 180 per panel; on a sphere the heights run from the centre
+  (`origin`) and stay inside the inner radius; a frame line is centred on the
+  panel edge; `corner_radius` must be 0.
+- `revolve` heights may repeat once for a step; they must not decrease. An outline
+  that turns back (a ring, a collar) needs `closed=True`.
+- A cutter that stops short of a parallel face leaves a skin: analyze warns with
+  `NEAR_COINCIDENT_CUT` (cutter, body, gap, line). Let cutters pass through the
+  surface they open (a window cutter reaching past a sloped side), never end
+  0.05-0.3 mm inside it.
+- A validation error names its place: `component`, `line`, `source_line`; for
+  `SECTION_ORDER` the station and its height, for a crossed outline the two
+  segments and the crossing point in model coordinates. Fix that line.
 - Exact ellipsoid mode requires constant `rz/rx`. Independent radii need explicit
   `approximate=True`; declared extents do not certify the whole fitted surface.
 - `surface_patch` needs a direct, unconsumed supported host with one body.
@@ -133,7 +155,8 @@ native definition.
 ## Edit, view, finish
 
 For a parameter change, obtain current context and call edit with
-`parameters={"H": 120}` and no code. For a shape change, send
+`parameters={"H": 120}` and no code. Pass `observe=false` unless the views are
+needed: on a 300-component part they and the camera framing cost 30-60 s. For a shape change, send
 `patch=[{"old": "17.8*u, 12.0*u", "new": "17.8*u, 11.0*u"}]`: every `old` must
 match the embedded program exactly once, and the answer shows what was rebuilt.
 A complete revised program in `code` remains available for large rewrites. Do
@@ -141,6 +164,10 @@ not create a new part for every refinement. `mode="revert"` undoes the last edit
 without a rebuild. Every edit costs a full native
 rebuild, so put related changes into one patch. Read `edit` if
 topology/ownership changes fail.
+
+The answer names `updated_components` (the changed components and everything
+built from them) and `changed_bodies` (face count, volume and extent deltas):
+check them against the intent of the patch.
 
 A failed edit restores the saved part; `NATIVE_REBUILD_FAILED` lists the failing
 native features in tree order with their component, and `likely_causes` holds

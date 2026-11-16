@@ -2,6 +2,121 @@
 
 [Project overview](README.md) · [Current tool reference](docs/tools.md)
 
+## 6.33.0rc1: turntable presentation for screen recording
+
+- New expert tool [`present_model`](docs/tools.md#present_model) (category
+  `presentation`) turns the open part or assembly in front of the camera so a screen
+  recorder can capture it. Only the view changes; geometry, display mode and the file
+  stay as they are.
+- `prepare` frames the whole turn and shows the first frame; `start` holds, turns and
+  holds again, reusing a prepared frame while camera, window and model are unchanged,
+  so a running recording does not jump. `stop` answers without COM while the turn runs,
+  as does Esc pressed in SOLIDWORKS; `restore` returns the view saved before the first
+  presentation of the document.
+- Framing projects the box corners of the visible bodies through the whole turn with
+  `IModelView.Transform` and, in perspective, the eye point and view-plane distance,
+  which reproduces the pixels SOLIDWORKS draws. The largest extent takes `fill` (0.9)
+  of the visible graphics area, centred; the camera does not turn while framing.
+- Camera `elevation_deg` (12) above the model and SOLIDWORKS perspective at three
+  object sizes; planes, sketches and origins are hidden. The turn steps with
+  `RotateAboutAxis`, a fraction of the cost of an `Orientation3` assignment per frame,
+  on a beat of `delay_ms`: by default 0.5 degrees every 33 ms (30 frames per second),
+  one turn in about 24 s. `pivot_mm` puts the axis through any point when parts stick
+  out to one side of the main body.
+- An expert call with an invalid argument names the argument instead of printing the
+  whole schema.
+
+## 6.32.0rc1: shape-aware mesh comparison, reference probing and colours
+
+- `compare_mesh` reports what distances hide: `ORIENTATION` (a face turned against the
+  reference, with its turn axis), `DETAIL_MISMATCH`, `SUBTOL_SYSTEMATIC` (a face
+  uniformly 0.3-1 tolerance off) and `CREASE_SHIFT`/`CREASE_MISSING`/`CREASE_EXTRA`
+  from sections along X, Y and Z, with profile rows; normal statistics, heat maps tinted
+  below the tolerance, a `sections` station table and a compact answer with
+  `details_path`.
+- `accept=[{zone, max_mm, reason}]` keeps intended differences out of the maximum,
+  clusters and findings and checks them on their own; `baseline="last"` reports the
+  regions that improved or got worse since the previous run.
+- New COM-free `probe_reference` measures the reference mesh itself: `render` (any
+  camera, zone close-ups, the model beside it), `sections` (creases, slopes,
+  crossings), `height_map` (recesses and bumps with extent and depth),
+  `feature_lines`, `fit` (plane, sphere, cylinder, cone, torus), `components` and
+  `symmetry`.
+- Claude Code as the MCP client (`claude-code`) waits up to 600 s per call by default
+  (maximum 1200 s) and receives progress notifications every 10 s; the Claude desktop
+  app bridge keeps 45 s. `get_executor_status.client.transport` says which applies.
+- Smaller answers: short `RUNNING` answers, `inspect_model` returns only the requested
+  checks, compact edit and analyze answers, `model_api_lookup("cheatsheet")`.
+- Schemas without `oneOf`/`anyOf`; arguments sent as JSON text are decoded and legacy
+  shapes mapped before validation. `SOLIDWORKS_MCP_SCHEMA_PROFILE=portable` serves
+  strict function-schema copies (automatic for Gemini clients);
+  `SOLIDWORKS_MCP_INLINE_IMAGES=0` returns view files instead of images.
+- Colours: `model.appearance` (re-applied after every create and edit, mirrored bodies
+  follow), `set_face_colors` rules, `set_body_color(colors={...})` and
+  `export_model(appearance=true)` (STEP AP214 with colours, 3MF with body names).
+  `execute_python` writes `MaterialPropertyValues` as verified arrays and adds the
+  helpers `set_rgb`, `faces`, `save_as_copy` and `swconst`.
+- Draft warnings `UNION_DISCONNECTED_PREDICTED`, `FILLET_EXCEEDS_GEOMETRY` and
+  `FILLET_ROOM_TIGHT`; `preview_hint` names bodies the draft only bounds;
+  `inspect_model(precision="tessellation")` finds STL defects before export;
+  `validation="fast"` for edits checks only the changed bodies.
+- Fits: `body_pairs` with `fit_check` (coaxial pins and holes: radial clearance,
+  coaxiality, end gaps), `zone` and `local_minima`; clearance slack 0.001 mm with
+  `raw_mm`.
+- SOLIDWORKS is restarted between builds above 10 GB of memory
+  (`SOLIDWORKS_MCP_AUTO_RESTART_ABOVE_GB`, `0` disables).
+- Export tessellates a rejected body twice more before refusing it; bounded cleanup
+  removes exact duplicate and zero-area facets when the result stays closed and
+  manifold. A slot or circle whose sizes change is rebuilt instead of resized in place.
+- Language: `model.copy`, `model.split`, bounded `while` loops, `sorted`, `reversed`,
+  `any`, `all`, `set`, `isinstance`, `map`, `filter`, symbolic `tan`, `hypot`,
+  `radians`, `degrees` and numeric `atan2`, `asin`, `acos`, `floor`, `ceil`, `exp`,
+  `log`. Expert catalog categories and synonyms; `observe_model` `fit="content"`,
+  `color_by="body"` and `highlight`.
+
+## 6.31.0rc1: faster large parts and reference meshes
+
+- COM reads of the delivery check, request receipts, edit preflight and read-back and
+  the context read run in one command scope; outside it every call cost 0.1-0.4 s on a
+  large part. The embedded program record is cached by its checksum and recipe
+  planning memoises its symbolic emission.
+- The delivery check is stored beside the part under revision, program hash and
+  configuration. `export_model` reuses an `inspect_model(precision="delivery")` of the
+  same revision; after an edit only bodies whose fingerprint changed are checked again
+  (`preflight_cache`: hit, partial or miss).
+- Edits: `observe: false` also skips the camera framing, validation covers the changed
+  components and their dependents, and the answer lists `updated_components` and
+  `changed_bodies` with face count, volume and extent deltas.
+- The revision describes the content: program revision, parameters, feature count,
+  configuration and a fingerprint of every solid. View, display and appearance changes
+  keep it. An edit of a part with only unsaved display changes saves it first
+  (`auto_saved`); a feature changed by hand blocks with one `STALE_REVISION`
+  (`document_dirty`).
+- Errors: the domain code is the top-level error; program errors carry `fix: "code"`,
+  the component, program line (`call_line` inside a helper) and the place, such as the
+  station values or the crossing segments of an outline. Python errors in a program
+  answer `PROGRAM_EXCEPTION` or `PROGRAM_SYNTAX` with their line.
+- Draft: primitives are closed meshes and every combine, mirror, pattern and placement
+  is evaluated with manifold3d, so drafted extents match the native ones.
+  `NEAR_COINCIDENT_CUT` names a cutter face that stops less than 0.3 mm short of a
+  parallel body face.
+- Reference meshes: new `compare_mesh` (deviation both ways, clusters
+  `MODEL_OUTSIDE_REFERENCE`/`REFERENCE_NOT_COVERED` with the program components on and
+  near their faces, heat maps, include and exclude zones, optional translation fit) and
+  `section_reference`; `compare_reference` accepts a mesh as the reference.
+- Printability: walls use the B-rep normals and skip samples next to face edges, so a
+  sharp wedge is no longer reported as a thin wall; `accept` lists intended relief,
+  `contact_tolerance_mm` and `near_resting_bodies` describe the build plate.
+- Constructors: `revolve` accepts two stations at one height; `surface_panel` makes a
+  panel, recess or outline on a cylinder or sphere in one component, built natively as
+  one sweep along equation curves and edited in place.
+- A call waits at most 45 s by default and then answers `RUNNING`; clients that keep
+  calls open can be named in `SOLIDWORKS_MCP_LONG_WAIT_CLIENTS`. Progress notifications
+  go out at least every 10 s; `get_model_context` answers from its last live answer
+  while an operation runs.
+- New dependencies: `manifold3d` (draft Booleans), `trimesh` and `rtree` (reference
+  meshes).
+
 ## Post-candidate update: optional vectorization weights
 
 - Move the verified DexiNed/TEED exports to

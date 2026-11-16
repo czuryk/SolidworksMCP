@@ -33,6 +33,40 @@ def process_created_at(pid):
         kernel.CloseHandle(handle)
 
 
+def process_cpu_seconds(pid):
+    """Kernel plus user CPU time of a process in seconds, or None; no COM."""
+    kernel = ctypes.WinDLL('kernel32', use_last_error=True)
+    kernel.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    kernel.OpenProcess.restype = wintypes.HANDLE
+    kernel.GetProcessTimes.argtypes = [wintypes.HANDLE] + [ctypes.POINTER(wintypes.FILETIME)] * 4
+    kernel.CloseHandle.argtypes = [wintypes.HANDLE]
+    try:
+        handle = kernel.OpenProcess(0x1000, False, int(pid))
+    except (TypeError, ValueError, OverflowError, ctypes.ArgumentError):
+        return None
+    if not handle:
+        return None
+    try:
+        times = [wintypes.FILETIME() for _ in range(4)]
+        if not kernel.GetProcessTimes(handle, *(ctypes.byref(t) for t in times)):
+            return None
+        busy = sum((t.dwHighDateTime << 32) | t.dwLowDateTime for t in times[2:])
+        return busy / 1e7
+    finally:
+        kernel.CloseHandle(handle)
+
+
+def solidworks_cpu_seconds():
+    """CPU seconds of all running SolidWorks processes, or None: a native build that advances no
+    counter still burns CPU, so a stall is only reported when this stops growing too."""
+    try:
+        values = [process_cpu_seconds(p['pid']) for p in solidworks_processes()]
+    except OSError:
+        return None
+    values = [v for v in values if v is not None]
+    return sum(values) if values else None
+
+
 def process_alive(pid, created_at):
     """True only for the same process instance; a reused PID has another creation time."""
     if pid is None or created_at is None:
@@ -85,13 +119,55 @@ def commit_memory():
     return int(status.ullAvailPageFile), int(status.ullTotalPageFile)
 
 
+def physical_memory():
+    """Installed physical memory in bytes, or None."""
+    class Status(ctypes.Structure):
+        _fields_ = [('dwLength', wintypes.DWORD), ('dwMemoryLoad', wintypes.DWORD)] + [
+            (name, ctypes.c_ulonglong) for name in (
+                'ullTotalPhys', 'ullAvailPhys', 'ullTotalPageFile', 'ullAvailPageFile',
+                'ullTotalVirtual', 'ullAvailVirtual', 'ullAvailExtendedVirtual')]
+    status = Status()
+    status.dwLength = ctypes.sizeof(status)
+    if not ctypes.WinDLL('kernel32', use_last_error=True).GlobalMemoryStatusEx(ctypes.byref(status)):
+        return None
+    return int(status.ullTotalPhys)
+
+
+def _setting(name, default):
+    try:
+        return float(os.environ.get(name, default))
+    except ValueError:
+        return float(default)
+
+
 # SolidWorks grows with every rebuild of a long session and warns, then fails, near the commit limit.
 MEMORY_WARNING_SHARE = .15      # Warn when less than this share of the commit limit is still available.
-MEMORY_WARNING_GB = 24.         # ...or when SolidWorks alone holds more than this.
+MEMORY_WARNING_GB = 24.         # ...or when SolidWorks alone holds more than this,
+MEMORY_RAM_SHARE = .40          # ...or more than this share of the physical memory,
+MEMORY_GROWTH_GB = 6.           # ...or grew this much since this MCP process first saw it,
+MEMORY_REBUILD_GROWTH_MB = 4096.  # ...or this much during one build (a new 300-component car took 2.3 GB).
+_baseline = {}                  # SolidWorks pid -> private bytes first seen by this process.
+_mark = {}                      # 'bytes', 'at': private bytes at the start of the current build.
+
+
+def mark_memory():
+    """Private bytes of SolidWorks at the start of a build; the next state reports the growth."""
+    try:
+        total = sum(process_private_bytes(p['pid']) or 0 for p in solidworks_processes())
+    except OSError:
+        return None
+    _mark.update(bytes=total)
+    return total
 
 
 def solidworks_memory():
-    """Memory pressure of the running SolidWorks; a COM-free health signal."""
+    """Memory pressure of the running SolidWorks; a COM-free health signal.
+
+    Thresholds: commit headroom, an absolute size, a share of the physical memory, the growth since
+    this MCP process first saw the SolidWorks process and the growth during the current build
+    (after mark_memory). SOLIDWORKS_MCP_MEMORY_RAM_SHARE, SOLIDWORKS_MCP_MEMORY_GROWTH_GB and
+    SOLIDWORKS_MCP_MEMORY_REBUILD_GROWTH_MB override the defaults.
+    """
     try:
         processes = solidworks_processes()
     except OSError:
@@ -99,15 +175,39 @@ def solidworks_memory():
     if not processes:
         return None
     private = [process_private_bytes(p['pid']) or 0 for p in processes]
-    state = {'solidworks_private_gb': round(sum(private) / 2**30, 2)}
+    total = sum(private)
+    for process, value in zip(processes, private):
+        _baseline.setdefault(process['pid'], value)
+    growth = total - sum(_baseline.get(p['pid'], v) for p, v in zip(processes, private))
+    state = {'solidworks_private_gb': round(total / 2**30, 2),
+             'growth_since_start_gb': round(growth / 2**30, 2)}
+    if _mark.get('bytes') is not None:
+        state['growth_this_build_mb'] = round((total - _mark['bytes']) / 2**20)
+    ram = physical_memory()
+    if ram:
+        state['physical_memory_gb'] = round(ram / 2**30, 1)
+        state['share_of_physical'] = round(total / ram, 3)
     commit = commit_memory()
     if commit:
         state.update(commit_available_gb=round(commit[0] / 2**30, 2), commit_limit_gb=round(commit[1] / 2**30, 2))
-    low = bool(commit and commit[0] < MEMORY_WARNING_SHARE * commit[1])
-    if low or state['solidworks_private_gb'] > MEMORY_WARNING_GB:
+    reasons = []
+    if commit and commit[0] < MEMORY_WARNING_SHARE * commit[1]:
+        reasons.append('commit_headroom')
+    if state['solidworks_private_gb'] > MEMORY_WARNING_GB:
+        reasons.append('absolute')
+    if ram and total > _setting('SOLIDWORKS_MCP_MEMORY_RAM_SHARE', MEMORY_RAM_SHARE) * ram:
+        reasons.append('share_of_physical')
+    if growth > _setting('SOLIDWORKS_MCP_MEMORY_GROWTH_GB', MEMORY_GROWTH_GB) * 2**30:
+        reasons.append('growth_since_start')
+    if state.get('growth_this_build_mb', 0) > _setting('SOLIDWORKS_MCP_MEMORY_REBUILD_GROWTH_MB',
+                                                        MEMORY_REBUILD_GROWTH_MB):
+        reasons.append('growth_this_build')
+    if reasons:
         state['warning'] = 'SOLIDWORKS_MEMORY_HIGH'
+        state['reasons'] = reasons
         state['action'] = ('SolidWorks holds a lot of committed memory after many rebuilds and will soon show a '
-                           'low-memory dialog. Save, then run expert_tools restart_solidworks before more builds.')
+                           'low-memory dialog. Save, then run expert_tools restart_solidworks before more builds '
+                           '(SOLIDWORKS_MCP_AUTO_RESTART_ABOVE_GB restarts it between builds automatically).')
     return state
 
 

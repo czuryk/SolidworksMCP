@@ -44,6 +44,7 @@ schema for local/model coordinates, angles and scope.
 | Calibrated geometry comparison | `compare_sketches`, `compare_sketch_to_reference`, `compare_body_silhouette_to_image` (a subset of bodies, line drawings, an explicit affine transform). The ordinary likeness check of a whole model is the main tool `compare_reference(source="native")` |
 | A ray-selected entity | `probe_ray`, `probe_rays`, `select_face_by_ray`; visible bodies only |
 | Live focus / internal view | `zoom_to`, `section_screenshot`; [working-view.md](working-view.md) |
+| Turntable of the model for a screen recording | `present_model`: `prepare`, `start`, `stop` (COM-free, also while turning), `restore` |
 | Additional export formats / selected bodies | `export_file`, `export_bundle` |
 | Bounded expert operation sequence or DAG | `run_transaction`, `execute_cad_plan`, `sync_model_graph` |
 | Unsupported native API / failure diagnosis | `execute_python`; a long run answers `RUNNING` and `wait_operation` collects it. [transactions-and-safety.md](transactions-and-safety.md) |

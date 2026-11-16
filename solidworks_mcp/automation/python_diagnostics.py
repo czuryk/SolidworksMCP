@@ -32,6 +32,11 @@ def execution_failure(exc, stage, traceback_text, stdout, stderr, watchdog=None)
                'script_execution_started': executed,
                'script_state': 'PARTIAL_EFFECTS_POSSIBLE' if executed else 'NOT_EXECUTED',
                'automatic_retry': False}
+    from .com_helpers import call_hint
+    hint = call_hint(message)
+    if hint:
+        # The usual COM trap behind this error and the call form that works.
+        details['call_hint'] = hint
     if isinstance(exc, ProgramError):
         details['native_details'] = exc.details
         if exc.details.get('native_outcome_unknown'):

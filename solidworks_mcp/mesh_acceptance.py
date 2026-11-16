@@ -2,7 +2,57 @@
 import numpy as np
 
 
-def inspect_mesh(triangles, expected_volume, native_bbox, deviation_mm):
+AXES = 'XYZ'
+
+
+def bbox_deltas(points, native_bbox, native_points=None):
+    """Where the STL box and the native box differ: every axis and side, and the worst side.
+
+    delta = STL value - native value, so on a max side a positive delta is STL beyond the native
+    extent and on a min side a negative one is. 'outward' is that signed so positive is always
+    beyond. The worst side carries the extreme STL vertex and, when known, the native point.
+    """
+    points = np.asarray(points, dtype=np.float64).reshape(-1, 3)
+    lo, hi = points.min(axis=0), points.max(axis=0)
+    deltas, worst = {}, None
+    for i, axis in enumerate(AXES):
+        deltas[axis] = {}
+        for side, value, sign in (('min', lo[i], -1.), ('max', hi[i], 1.)):
+            native = float(native_bbox[side][i])
+            delta = float(value) - native
+            deltas[axis][side] = round(delta, 6)
+            if worst is None or abs(delta) > abs(worst['delta_mm']):
+                index = int(np.argmax(points[:, i] * sign))
+                worst = {'axis': axis, 'side': side, 'delta_mm': round(delta, 6),
+                         'outward_mm': round(delta * sign, 6), 'stl_value': round(float(value), 6),
+                         'native_value': round(native, 6),
+                         'stl_point': [round(float(v), 5) for v in points[index]]}
+                if native_points and native_points.get(side):
+                    worst['native_point'] = [round(float(v), 5) for v in native_points[side][i]]
+    return deltas, worst
+
+
+def classify_bbox_failure(worst, tolerance, on_body_mm=None):
+    """Likely cause of a bbox rejection.
+
+    on_body_mm: distance of the worst STL vertex from the native body, when the caller measured it.
+    """
+    if worst is None:
+        return None
+    if worst['outward_mm'] > 0:
+        if on_body_mm is not None and on_body_mm <= max(tolerance, .005):
+            return {'cause': 'NATIVE_EXTENT_SUSPECT',
+                    'explanation': 'the STL vertex beyond the native extent lies on the native body: the native '
+                                   'extreme missed it (see NATIVE_EXTENT_DISAGREES); the geometry is fine'}
+        return {'cause': 'STL_BEYOND_NATIVE_EXTENT',
+                'explanation': 'the STL reaches beyond the native extent: a thin fragment or sliver of the body, '
+                               'or a facet off the surface; look at the STL point and the component there'}
+    return {'cause': 'STL_SHORT_OF_NATIVE_EXTENT',
+            'explanation': 'the native extent reaches beyond every STL vertex: a thin fragment the tessellation '
+                           'dropped, or a native extreme on a tiny face; look at the native point'}
+
+
+def inspect_mesh(triangles, expected_volume, native_bbox, deviation_mm, native_points=None):
     triangles = np.asarray(triangles, dtype=np.float64)
     if triangles.ndim != 3 or triangles.shape[1:] != (3,3) or not len(triangles) or not np.isfinite(triangles).all():
         raise ValueError('Invalid exported triangles')
@@ -48,7 +98,7 @@ def inspect_mesh(triangles, expected_volume, native_bbox, deviation_mm):
     bbox_tolerance = max(2*deviation_mm, 4*tolerance)
     topology_ok = not (degenerate or boundary or nonmanifold or winding or duplicate or bad_vertices)
     passed = topology_ok and volume>0 and volume_error<=.01 and bbox_delta<=bbox_tolerance
-    return {'passed':bool(passed), 'triangles':len(faces), 'vertices':len(vertices),
+    result = {'passed':bool(passed), 'triangles':len(faces), 'vertices':len(vertices),
             'adjacency_tolerance_mm':tolerance, 'boundary_edges':boundary,'nonmanifold_edges':nonmanifold,
             'inconsistent_edges':winding,'nonmanifold_vertices':bad_vertices,
             'degenerate_triangles':degenerate,'duplicate_triangles':int(duplicate),
@@ -56,3 +106,9 @@ def inspect_mesh(triangles, expected_volume, native_bbox, deviation_mm):
             'relative_volume_error':volume_error,'relative_volume_tolerance':.01,
             'bbox_max_delta_mm':bbox_delta,'bbox_tolerance_mm':bbox_tolerance,
             'self_intersections':'NOT_CHECKED', 'repair_performed':False}
+    if bbox_delta > bbox_tolerance:
+        # Where, not only how much: every axis and side, the worst side and its likely cause.
+        deltas, worst = bbox_deltas(triangles, native_bbox, native_points)
+        result.update(bbox_deltas_mm=deltas, bbox_worst=worst,
+                      bbox_failure=classify_bbox_failure(worst, bbox_tolerance))
+    return result

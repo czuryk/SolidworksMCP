@@ -145,10 +145,82 @@ class NativeComparisonTests(unittest.TestCase):
     def test_printability_request_forms(self):
         self.assertIsNone(printability_options(None))
         self.assertIsNone(printability_options(False))
-        self.assertEqual(printability_options(True), {'min_wall_mm': 1.2, 'up': 'Y'})
-        self.assertEqual(printability_options({'min_wall_mm': .8}), {'min_wall_mm': .8, 'up': 'Y'})
+        defaults = {'min_wall_mm': 1.2, 'up': 'Y', 'contact_tolerance_mm': 0., 'accept': []}
+        self.assertEqual(printability_options(True), defaults)
+        self.assertEqual(printability_options({'min_wall_mm': .8}), {**defaults, 'min_wall_mm': .8})
+        accept = [{'body': 'MainBody', 'min_mm': .3}]
+        self.assertEqual(printability_options({'contact_tolerance_mm': .25, 'accept': accept}),
+                         {**defaults, 'contact_tolerance_mm': .25, 'accept': accept})
+        for bad in ({'wall': 1}, {'accept': [{'min_mm': .3}]}, {'accept': [{'body': 'A', 'bbox': [[0] * 3, [1] * 3],
+                                                                           'min_mm': .3}]},
+                    {'accept': [{'bbox': [[1, 1, 1], [0, 0, 0]], 'min_mm': .3}]}):
+            with self.assertRaises(ProgramError):
+                printability_options(bad)
+
+
+def native(triangles, faces=None):
+    """A native-style body mesh: triangles, their facet normals at the corners and a face per triangle."""
+    normals = np.cross(triangles[:, 1] - triangles[:, 0], triangles[:, 2] - triangles[:, 0])
+    normals = normals / np.linalg.norm(normals, axis=1)[:, None]
+    return {'triangles': triangles, 'normals': np.repeat(normals[:, None, :], 3, axis=1),
+            'faces': np.arange(len(triangles)) // 2 if faces is None else faces}
+
+
+class ContactToleranceTests(unittest.TestCase):
+    def test_a_body_just_above_the_plate_is_near_and_joins_with_a_tolerance(self):
+        # Two feet on the plate carry a beam; the third foot hangs 0.2 mm above it.
+        bodies = {'LegA': box((0, 0, 0), (2, 10, 2)), 'LegB': box((10, 0, 0), (12, 10, 2)),
+                  'Beam': box((0, 10, 0), (12, 12, 20)), 'LegC': box((5, .2, 18), (7, 10, 20))}
+        plain = support(bodies)
+        self.assertNotIn('LegC', plain['resting_bodies'])
+        self.assertEqual(plain['near_resting_bodies'], [{'body': 'LegC', 'gap_mm': .2}])
+        self.assertFalse(plain['stable'])
+        tolerant = support(bodies, contact_tolerance_mm=.25)
+        self.assertIn('LegC', tolerant['resting_bodies'])
+        self.assertEqual(tolerant['resting_within_tolerance'], [{'body': 'LegC', 'gap_mm': .2}])
+        self.assertTrue(tolerant['stable'])
         with self.assertRaises(ProgramError):
-            printability_options({'wall': 1})
+            support(bodies, contact_tolerance_mm=-1)
+
+    def test_an_edge_on_the_plate_counts_with_a_tolerance(self):
+        # A wedge that touches the plate only along an edge, beside a block that stands on a face.
+        wedge = np.array([[[0, 0, 0], [0, 4, -4], [0, 4, 4]], [[4, 0, 0], [4, 4, 4], [4, 4, -4]],
+                          [[0, 0, 0], [4, 0, 0], [4, 4, -4]], [[0, 0, 0], [4, 4, -4], [0, 4, -4]],
+                          [[0, 0, 0], [0, 4, 4], [4, 4, 4]], [[0, 0, 0], [4, 4, 4], [4, 0, 0]],
+                          [[0, 4, -4], [4, 4, -4], [4, 4, 4]], [[0, 4, -4], [4, 4, 4], [0, 4, 4]]], float)
+        bodies = {'Block': box((20, 0, -2), (24, 4, 2)), 'Wedge': wedge}
+        self.assertEqual(support(bodies)['resting_bodies'], ['Block'])
+        self.assertIn('Wedge', support(bodies, contact_tolerance_mm=.01)['resting_bodies'])
+
+
+class AcceptAndEdgeTests(unittest.TestCase):
+    def test_accepted_relief_is_listed_and_does_not_fail(self):
+        fin = box((-10, 5, -.2), (10, 25, .2))                       # A 0.4 mm decorative fin.
+        failed = wall_thickness(fin, min_wall_mm=1.2)
+        self.assertFalse(failed['passed'])
+        accepted = wall_thickness(fin, min_wall_mm=1.2, accept=[{'bbox': None, 'min_mm': .3, 'label': 'relief'}])
+        self.assertTrue(accepted['passed'])
+        self.assertEqual(accepted['accepted_spots'][0]['accepted_by'], 'relief')
+        self.assertNotIn('thin_spots', accepted)
+        # Thinner than the accepted minimum: still a failure.
+        strict = wall_thickness(fin, min_wall_mm=1.2, accept=[{'bbox': None, 'min_mm': .5}])
+        self.assertFalse(strict['passed'])
+
+    def test_printability_resolves_accept_by_body(self):
+        bodies = {'Base': box((-10, 0, -10), (10, 5, 10)), 'Fin': box((-10, 5, -.2), (10, 25, .2))}
+        result = printability(bodies, accept=[{'body': 'Fin', 'min_mm': .3}])
+        fin = next(w for w in result['walls'] if w['body'] == 'Fin')
+        self.assertTrue(fin['passed'])
+        self.assertTrue(result['walls_passed'])
+        with self.assertRaises(ProgramError):
+            printability(bodies, accept=[{'component': 'Missing', 'min_mm': .3}])
+
+    def test_native_normals_keep_a_wall_and_samples_at_an_edge_are_skipped(self):
+        fin = box((-10, 5, -.4), (10, 25, .4))
+        result = wall_thickness(native(fin), min_wall_mm=1.2)
+        self.assertFalse(result['passed'])
+        self.assertEqual(result['min_thickness_mm'], .8)
+        self.assertEqual(result['edge_margin_mm'], .1)
 
 
 if __name__ == '__main__':

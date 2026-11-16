@@ -70,6 +70,25 @@ class ProgressTests(unittest.TestCase):
             finally:
                 release.set(); executor.close()
 
+    def test_idle_status_marks_old_progress_finished(self):
+        with tempfile.TemporaryDirectory() as directory:
+            executor=StaExecutor(Path(directory)/'session.lock',identity_provider=lambda:[],
+                                 initialize=lambda:None,finalize=lambda:None,pump=lambda:None)
+            runtime=RuntimeState()
+            runtime.progress=update_progress(None,{'stage':'atomic_publish'},time.time()-600)
+            try:
+                with patch.object(server,'cad_executor',executor), \
+                     patch.object(server.sw_automation,'_runtime',runtime):
+                    status=asyncio.run(server._dispatch_tool('get_executor_status',{})).structuredContent
+            finally:
+                executor.close()
+        self.assertFalse(status['data']['busy'])
+        progress=status['data']['reader']['progress']
+        self.assertTrue(progress['finished'])
+        self.assertNotIn('warning',progress)
+        # A running operation still reports the stall.
+        self.assertEqual(progress_snapshot(runtime.progress)['warning'],'NO_PROGRESS_OBSERVED')
+
     def test_notifications_include_counters_without_phase_change(self):
         class Session:
             def __init__(self): self.messages=[]

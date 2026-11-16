@@ -340,19 +340,73 @@ class ExecutorTests(unittest.TestCase):
         self.assertNotIn('OUTCOME_UNKNOWN', json.dumps(self.executor.status()))
 
     def test_no_call_waits_longer_than_the_sync_limit(self):
+        # A client that cuts calls at about a minute restarts the server when it does (measured on the
+        # Claude desktop app bridge, local-agent-mode-*): such clients never wait longer than SYNC_WAIT_SEC.
         self.assertEqual(server._sync_wait(None), server.SYNC_WAIT_SEC)
         self.assertEqual(server._sync_wait(900), server.SYNC_WAIT_SEC)
         self.assertEqual(server._sync_wait(5), 5)
         with self.assertRaises(ValueError):
             server._sync_wait(0)
         self.assertLessEqual(server.SYNC_WAIT_SEC, 55)
+        self.assertGreaterEqual(server.MAX_WAIT_SEC, 600)
+        with patch.object(server, '_client_name', return_value='local-agent-mode-solidworks'):
+            self.assertEqual(server._default_wait(), server.SYNC_WAIT_SEC)
+            self.assertEqual(server._sync_wait(900), server.SYNC_WAIT_SEC)
+            self.assertEqual(server._client_transport()['call_limit_sec'], 60)
+        # Claude Code as the direct client holds calls for hours and resets its idle timer on progress.
+        self.assertIn('claude-code', server.LONG_WAIT_CLIENTS)
+        with patch.object(server, '_client_name', return_value='claude-code'):
+            self.assertEqual(server._default_wait(), server.LONG_WAIT_SEC)
+            self.assertEqual(server._sync_wait(900), 900)
+            with patch.dict('os.environ', {'SOLIDWORKS_MCP_LONG_WAIT': '0'}):
+                self.assertEqual(server._default_wait(), server.SYNC_WAIT_SEC)
+        # A client named in SOLIDWORKS_MCP_LONG_WAIT_CLIENTS collects a long operation in one call.
+        with patch.object(server, 'LONG_WAIT_CLIENTS', {'tested-client'}), \
+             patch.object(server, '_client_name', return_value='tested-client'):
+            self.assertEqual(server._sync_wait(None), server.LONG_WAIT_SEC)
+            self.assertEqual(server._sync_wait(5000), server.MAX_WAIT_SEC)
+            self.assertEqual(server._default_wait(), server.LONG_WAIT_SEC)
+        with patch.dict('os.environ', {'SOLIDWORKS_MCP_LONG_WAIT': '1'}):
+            self.assertEqual(server._default_wait(), server.LONG_WAIT_SEC)
         tools = {tool.name: tool for tool in asyncio.run(server.list_tools())}
         self.assertIn('wait_operation', tools)
         limit = tools['execute_model_code'].inputSchema['properties']['execution_timeout_sec']
-        self.assertEqual(limit['maximum'], server.SYNC_WAIT_SEC)
+        self.assertEqual(limit['maximum'], server.MAX_WAIT_SEC)
         self.assertEqual(tools['wait_operation'].inputSchema['properties']['wait_sec']['maximum'],
-                         server.SYNC_WAIT_SEC)
+                         server.MAX_WAIT_SEC)
         self.assertNotIn('execution_timeout_sec', tools['wait_operation'].inputSchema['properties'])
+
+    def test_context_is_answered_from_cache_while_cad_is_busy(self):
+        async def scenario():
+            live = await server.call_tool('get_model_context', {})
+            self.assertTrue(live.structuredContent['success'])
+            first = await server.call_tool('execute_model_code', {'mode': 'edit', 'document_path': 'C:/p.SLDPRT',
+                                                                  'expected_revision': 'r', 'execution_timeout_sec': .05})
+            self.assertEqual(first.structuredContent['data']['status'], 'RUNNING')
+            cached = await server.call_tool('get_model_context', {})
+            data = cached.structuredContent['data']
+            self.assertTrue(cached.structuredContent['success'])
+            self.assertTrue(data['cache']['from_cache'])
+            self.assertEqual(data['cache']['busy_operation']['tool'], 'execute_model_code')
+            self.assertTrue(data['cache']['revision_may_change'])
+            self.assertEqual(data['document'], 'fixture.SLDPRT')
+            self.release.set()
+            await server.call_tool('wait_operation', {'operation_id': first.structuredContent['data']['operation_id']})
+        server._LAST_CONTEXT.clear()
+        calls = []
+
+        def direct(name, arguments):
+            calls.append(name)
+            if name == 'get_model_context':
+                return {'success': True, 'message': 'context', 'error_code': 0, 'error_name': 'swSuccess',
+                        'data': {'mcp_version': 'x', 'document': 'fixture.SLDPRT', 'revision': 'r'}}
+            return self.blocking()
+        with patch.object(server, 'cad_executor', self.executor), \
+             patch.object(server, '_execute_cad_request', side_effect=direct):
+            asyncio.run(scenario())
+        # The cached answer did not queue a second CAD read.
+        self.assertEqual(calls, ['get_model_context', 'execute_model_code'])
+        server._LAST_CONTEXT.clear()
 
     def test_stage_is_published_for_running_answers(self):
         def staged():

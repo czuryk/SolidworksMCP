@@ -6,7 +6,7 @@ import os
 import time
 from pathlib import Path
 
-from .com_utils import com_get
+from .com_utils import com_get, read_scope
 from .request_journal import RequestConflict, RequestJournal, digest
 from .shape_observation import (canonical_path, geometry_state, document_revision,
                                 activate_target)
@@ -81,10 +81,12 @@ def native_state(automation, target):
     path = Path(target)
     if not path.is_file():
         raise RequestConflict('DOCUMENT_UNSAVED', 'Durable mutation receipts require a saved part')
-    record = read_record(doc)
-    state = geometry_state(doc)
-    revision = document_revision(doc, record)
-    dirty = bool(com_get(doc, 'GetSaveFlag'))
+    # One command scope: outside it every COM read of a large part costs 0.1-0.4 s.
+    with read_scope(automation):
+        record = read_record(doc)
+        state = geometry_state(doc)
+        revision = document_revision(doc, record)
+        dirty = bool(com_get(doc, 'GetSaveFlag'))
     # Persisted bytes + clean native state survive SW/MCP restart. A dirty part
     # cannot prove that the saved bytes represent its live geometry.
     fingerprint = None if dirty else {
@@ -92,6 +94,34 @@ def native_state(automation, target):
         'model_id':record.get('model_id') if record else None,
         'saved_file_sha256':hashlib.sha256(path.read_bytes()).hexdigest()}
     return revision, fingerprint
+
+
+def unsaved_changes(automation, target):
+    """Why the active target is dirty: (reason, facts). COM reads in one command scope.
+
+    UNSAVED_DISPLAY_CHANGES: the program, its parameters, the feature inventory and every solid
+    are those of the saved state the revision describes; only view, display or appearance can
+    differ, and saving keeps them. FEATURE_INVENTORY_CHANGED: features were added, removed or
+    changed type by hand. NO_PROGRAM_RECORD: a part without a shape program.
+    """
+    from .shape_edit_compatibility import edit_compatibility
+    doc, _ = automation.get_active_doc()
+    with read_scope(automation):
+        record = read_record(doc)
+        if not record:
+            return 'NO_PROGRAM_RECORD', {}
+        inventory = edit_compatibility(automation, doc, record, True)
+    if inventory.get('status') != 'INVENTORY_MATCH':
+        return 'FEATURE_INVENTORY_CHANGED', {key: inventory[key] for key in ('status', 'added', 'removed', 'type_changes')
+                                             if inventory.get(key)}
+    return 'UNSAVED_DISPLAY_CHANGES', {'inventory': 'INVENTORY_MATCH'}
+
+
+def dirty_actions(document):
+    """Save keeps the changes; the revision of the saved state is read again afterwards."""
+    from ..error_actions import action, expert
+    return [expert('save_document', 'Keeps the unsaved changes in the part', filepath=document),
+            action('get_model_context', 'Read data.revision of the saved part and repeat the call with it')]
 
 
 def execute_request(automation, name, arguments, callback, journal=None):
@@ -119,6 +149,7 @@ def execute_request(automation, name, arguments, callback, journal=None):
                 result = journal.replay(prior, state[1])
                 return result
             retried, prior = prior, None
+        auto_saved = None
         if spec['creating']:
             if Path(spec['document']).exists():
                 raise RequestConflict('OUTPUT_EXISTS', 'Create requires a new path without a previous matching receipt')
@@ -126,9 +157,35 @@ def execute_request(automation, name, arguments, callback, journal=None):
         else:
             revision, before = state or native_state(automation, spec['target'])
             if revision != arguments.get('expected_revision'):
-                raise RequestConflict('STALE_REVISION', 'The requested starting revision changed')
+                # One diagnosis: the revision and whether the document is also unsaved.
+                message = 'The requested starting revision changed'
+                details = {'current_revision': revision, 'document_dirty': before is None}
+                if before is None:
+                    # The revision describes the program, parameters, features and solids: when it moved
+                    # while the part is unsaved, the unsaved changes are more than view or display.
+                    message += '; the document also has unsaved changes'
+                    reason, facts = unsaved_changes(automation, spec['target'])
+                    details['reason'] = ('FEATURE_INVENTORY_CHANGED' if reason == 'FEATURE_INVENTORY_CHANGED'
+                                         else 'UNSAVED_MODEL_CHANGES')
+                    details.update({key: value for key, value in facts.items() if key != 'inventory'})
+                raise RequestConflict('STALE_REVISION', message, **details)
             if before is None:
-                raise RequestConflict('DOCUMENT_DIRTY', 'Save native manual changes before an idempotent mutation')
+                reason, facts = unsaved_changes(automation, spec['target'])
+                if reason == 'UNSAVED_DISPLAY_CHANGES' and name == 'execute_model_code':
+                    # Program, parameters, features and solids are unchanged: only the view or the
+                    # display differs. The mutation saves the part anyway; save first and say so.
+                    saved = automation.save_document(spec['target'])
+                    revision, before = native_state(automation, spec['target'])
+                    if not saved.get('success') or before is None or revision != arguments.get('expected_revision'):
+                        raise RequestConflict('DOCUMENT_DIRTY', 'Unsaved display changes could not be saved before '
+                                              'the mutation', reason=reason, save=saved.get('message'),
+                                              recommended_actions=dirty_actions(spec['target']))
+                    auto_saved = {'reason': reason, **facts, 'revision_unchanged': True}
+                else:
+                    raise RequestConflict('DOCUMENT_DIRTY', 'Save native manual changes before an idempotent mutation: '
+                                          + {'FEATURE_INVENTORY_CHANGED': 'features were changed by hand',
+                                             'NO_PROGRAM_RECORD': 'the part has no shape program'}.get(reason, reason),
+                                          reason=reason, **facts, recommended_actions=dirty_actions(spec['target']))
         receipt = journal.begin(spec['key'], spec['request'], spec['document'], before, previous=retried)
         receipt_sec = time.perf_counter() - started
         result = callback()
@@ -139,6 +196,8 @@ def execute_request(automation, name, arguments, callback, journal=None):
             _, after = native_state(automation, spec['target'])
         except Exception:
             after = None
+        if auto_saved is not None and isinstance(result.get('data'), dict):
+            result['data']['auto_saved'] = auto_saved
         payload = result.get('data') or {}
         details = (payload.get('error') or {}).get('details') or {}
         mutation_started = payload.get('native_mutation_started', details.get('native_mutation_started'))

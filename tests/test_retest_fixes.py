@@ -125,11 +125,16 @@ class DraftTests(unittest.TestCase):
         self.assertEqual(extents['bodies']['Foot'][1], 0.0)             # Cut at the ground, not at -7.
         self.assertAlmostEqual(extents['bodies']['Foot'][4], 11.0, delta=.05)
 
-    def test_other_cutters_keep_the_estimate(self):
+    def test_other_cutters_are_evaluated_on_meshes(self):
         code = ("ball = model.ellipsoid('Ball', (10, 9, 10), center=(0, 2, 0))\n"
                 "tool = model.rounded_prism('Tool', 26, 26, 10, 3, center=(0, -5, 0), axis='Y')\n"
                 "model.combine('Foot', [ball, tool], operation='difference')")
-        self.assertEqual(draft_extents(run_program(code))['estimated'], ['Foot'])
+        program = run_program(code)
+        extents = draft_extents(program)
+        self.assertEqual(extents['estimated'], [])
+        self.assertAlmostEqual(extents['bodies']['Foot'][1], 0.0, delta=.01)
+        # Without draft solids such a cutter keeps the convex upper bound.
+        self.assertEqual(draft_extents(program, draft_components(program, solids=False))['estimated'], ['Foot'])
 
     def test_intersection_keeps_the_shape_inside_the_mask(self):
         shell = "shell = model.sectioned_solid('Shell', [(0, 16, 14), (40, 20, 17)])\n"
@@ -139,7 +144,8 @@ class DraftTests(unittest.TestCase):
         self.assertEqual(boxed['bodies']['Panel'], [-10.0, 10.0, 5.0, 10.0, 30.0, 16.25])
         polygon = run_program(shell + "mask = model.prism('Mask', [(-10, 10), (10, 10), (8, 30), (-8, 30)], 30, center=(0, 0, 20))\n"
                               "model.combine('Panel', [shell, mask], operation='intersection')")
-        self.assertEqual(draft_extents(polygon)['estimated'], ['Panel'])
+        self.assertEqual(draft_extents(polygon)['estimated'], [])
+        self.assertEqual(draft_extents(polygon, draft_components(polygon, solids=False))['estimated'], ['Panel'])
         # Low on the taper the panel ends at the shell there, not at the widest radius of the shell.
         pieces = np.vstack(draft_components(polygon)['Panel']['pieces'])
         low = pieces[pieces[:, 1] < 12]
@@ -220,7 +226,14 @@ class KernelFaultTests(unittest.TestCase):
         ownership = {'ShoulderCone': {'features': ['ShoulderCone', 'ShoulderCone_Span2'], 'support': []}}
         with patch.object(model_inspection, 'typed', lambda obj, name: obj):
             report = model_inspection.kernel_faults(automation, None, ownership)
-        self.assertEqual(report, [{'body': 'Torso', 'fault_count': 2, 'components': ['ShoulderCone']}])
+        self.assertEqual(len(report), 1)
+        self.assertEqual({key: report[0][key] for key in ('body', 'fault_count', 'components')},
+                         {'body': 'Torso', 'fault_count': 2, 'components': ['ShoulderCone']})
+        # Every fault is described: kind and owning component, even without IEntity.GetType. The same
+        # face reported twice is one place with two repeats.
+        self.assertEqual([item['entity'] for item in report[0]['faults']], ['face'])
+        self.assertEqual(report[0]['faults'][0]['repeats'], 2)
+        self.assertEqual(report[0]['faults'][0]['components'], ['ShoulderCone'])
 
 
 class LoftConnectorTests(unittest.TestCase):
@@ -315,10 +328,15 @@ class ColourQueryTests(unittest.TestCase):
             self.assertTrue(eye['check']['passed'])
             plain = measure_reference(path, [{'id': 'all', 'kind': 'bbox', 'region': [55, 55, 245, 245]}])
             self.assertNotEqual(plain['measurements'][0]['bbox_px'], eye['bbox_px'])
-            for bad in ({'color': [300, 0, 0]}, {'color': [1, 2]}, {'color_tolerance': 20},
+            for bad in ({'color': [300, 0, 0]}, {'color': [1, 2]}, {'color_tolerance': 200},
                         {'color': [1, 2, 3], 'color_tolerance': 2}):
                 with self.assertRaises(ProgramError):
                     measure_reference(path, [{'id': 'q', 'kind': 'bbox', 'region': [0, 0, 10, 10], **bad}])
+            # A tolerance without a colour (a client filling in the documented default) is ignored, not refused.
+            lone = measure_reference(path, [{'id': 'q', 'kind': 'bbox', 'region': [55, 55, 245, 245],
+                                             'color_tolerance': 30}])
+            self.assertEqual(lone['measurements'][0]['ignored'], ['color_tolerance'])
+            self.assertEqual(lone['measurements'][0]['bbox_px'], plain['measurements'][0]['bbox_px'])
 
 
 if __name__ == '__main__':

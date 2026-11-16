@@ -54,6 +54,20 @@ def property_manager(doc):
     return typed(doc.Extension.CustomPropertyManager(''),'ICustomPropertyManager')
 
 
+RECORD_CACHE_SIZE=4
+# Decoded records by (document path, header text). The header carries the SHA-256 of the record,
+# so one property read proves the cached copy current; a large program is 150+ chunk reads.
+_record_cache={}
+
+
+def _remember_record(doc,header,raw):
+    try: key=(str(com_get(doc,'GetPathName')).lower(),header)
+    except Exception: return
+    _record_cache.pop(key,None)
+    _record_cache[key]=raw
+    while len(_record_cache)>RECORD_CACHE_SIZE: del _record_cache[next(iter(_record_cache))]
+
+
 def write_record(doc, record):
     raw=json.dumps(record,separators=(',',':'),ensure_ascii=True).encode()
     encoded=base64.b64encode(zlib.compress(raw)).decode()
@@ -64,21 +78,31 @@ def write_record(doc, record):
         manager.Add3(f'ShapeProgramData{i:03d}',30,chunk,2)
     header=json.dumps({'version':2,'chunks':len(chunks),'sha256':hashlib.sha256(raw).hexdigest()})
     manager.Add3('ShapeProgramRecord',30,header,2)
-    if read_record(doc)!=json.loads(raw):
+    # The round trip is proven on the native properties themselves, never on the cache.
+    if read_record(doc,use_cache=False)!=json.loads(raw):
         raise ProgramError('RECORD_WRITE_FAILED','Native metadata did not round-trip')
 
 
-def read_record(doc):
+def read_record(doc, use_cache=True):
     manager=property_manager(doc)
     result=manager.Get6('ShapeProgramRecord',False)
     if not result[1]: return None
     try:
         header=json.loads(result[1]);n=int(header['chunks'])
         if header['version']!=2 or not 1<=n<=256: raise ValueError('Unsupported native record')
+        key=None
+        if use_cache:
+            try: key=(str(com_get(doc,'GetPathName')).lower(),result[1])
+            except Exception: key=None
+            raw=_record_cache.get(key) if key else None
+            if raw is not None:
+                return json.loads(raw)
         encoded=''.join(manager.Get6(f'ShapeProgramData{i:03d}',False)[1] for i in range(n))
         raw=zlib.decompress(base64.b64decode(encoded))
         if hashlib.sha256(raw).hexdigest()!=header['sha256']: raise ValueError('Checksum mismatch')
-        return json.loads(raw)
+        record=json.loads(raw)
+        _remember_record(doc,result[1],raw)
+        return record
     except Exception as exc:
         raise ProgramError('NATIVE_RECORD_INVALID',str(exc)) from exc
 
@@ -95,11 +119,15 @@ def global_values(doc, record):
 
 
 def observed_revision(doc, record):
-    from .shape_observation import geometry_state
-    path=Path(str(com_get(doc,'GetPathName')))
-    state={**geometry_state(doc), 'revision':record['revision'],'parameters':global_values(doc,record),
-           'feature_count':com_get(doc,'GetFeatureCount'),
-           'saved_file_sha256':hashlib.sha256(path.read_bytes()).hexdigest() if path.is_file() else None}
+    """Revision of a program part: what it is, not how it is shown.
+
+    Program revision, parameters, feature count, configuration and a fingerprint of every solid
+    body (faces, exact extents, volume, area). Turning the view, changing the display or a
+    rebuild that regenerates the same solids leave it unchanged; a feature edited by hand,
+    saved or not, changes the bodies and so the revision.
+    """
+    from .shape_observation import content_state
+    state={**content_state(doc), 'revision':record['revision'],'parameters':global_values(doc,record)}
     return hashlib.sha256(json.dumps(state,sort_keys=True).encode()).hexdigest()
 
 
@@ -336,6 +364,23 @@ class ParametricCompiler(NativeCompiler):
         self.spec_index={}          # Planned specs by component, for dependency closures.
         self.pending_equations=[]   # Dimension equations queued until finish().
         self.sketch_dimensions={}   # Sketch name -> {role: native dimension} of native entities.
+        self.component_timings={}   # Component -> milliseconds its native features took to build.
+        self.progress_phase=None    # Phase name the build counters are published under.
+
+    def build_counted(self,specs,index,total):
+        """build() with its time per component and a completed/total counter for wait_operation."""
+        import time
+        spec=specs[index] if isinstance(specs,list) else specs
+        runtime=getattr(self.a,'_runtime',None)
+        if runtime is not None and self.progress_phase:
+            try: runtime.record_progress(self.progress_phase,completed=index,total=total,unit='components',
+                                         component=spec['id'])
+            except Exception: pass
+        started=time.perf_counter()
+        try:
+            self.build(spec)
+        finally:
+            self.component_timings[spec['id']]=round((time.perf_counter()-started)*1000)
 
     def add_equation(self,target,expression,immediate=False):
         """Bind a native dimension to an expression.
@@ -634,7 +679,167 @@ class ParametricCompiler(NativeCompiler):
             if len(pair)!=2:continue
             a,b=owner(pair[0]),owner(pair[1])
             if (a in first and b in second) or (a in second and b in first):edges.append(edge)
+        if edges:
+            self.edge_selection='feature'
+            return edges
+        # After a Boolean the faces may report another feature: decide by the draft surfaces instead.
+        self.edge_selection='geometry'
+        names=selector['between']
+        for edge in com_get(body,'GetEdges') or []:
+            pair=[f for f in (com_get(edge,'GetTwoAdjacentFaces2') or []) if f is not None]
+            if len(pair)!=2:continue
+            a,b=(self.face_component(face,names) for face in pair)
+            if a and b and a!=b:edges.append(edge)
         return edges
+
+    def draft_world_solid(self,name):
+        """Draft solid of a component in model coordinates (the placements its result passes through applied)."""
+        import numpy as np
+        cache=getattr(self,'_draft_world',None)
+        if cache is None:
+            cache=self._draft_world={}
+            program=getattr(self,'program',None)
+            try:
+                from ..shape_draft import draft_components
+                cache['_drafted']=draft_components(program,time_budget=30.) if program else None
+            except Exception:
+                cache['_drafted']=None
+        if name in cache:return cache[name]
+        drafted=cache.get('_drafted')
+        item=(drafted or {}).get(name)
+        solid=item.get('solid') if item else None
+        if solid is not None:
+            from ..shape_draft import _rotation
+            nodes={n['id']:n for n in self.program['nodes']}
+            owner,seen=item.get('consumed_by'),set()
+            while owner and owner not in seen:
+                seen.add(owner)
+                node=nodes.get(owner)
+                if node and node['kind']=='place':
+                    g=node['geometry']
+                    solid=solid.transform(np.column_stack([_rotation(g['rotation']),np.asarray(g['origin'],float)]))
+                owner=(drafted.get(owner) or {}).get('consumed_by')
+        cache[name]=solid
+        return solid
+
+    def face_component(self,face,names):
+        """Which of the named components a native face lies on, by distance to their draft surfaces."""
+        import numpy as np
+        from ..mesh_compare import _closest_on_triangles
+        from ..shape_solids import mesh_arrays
+        key=persist(self.doc,face)
+        cache=self.__dict__.setdefault('_face_owner',{})
+        if (key,tuple(names)) in cache:return cache[(key,tuple(names))]
+        data=np.asarray(typed(face,'IFace2').GetTessTriangles(True) or (),dtype=float).reshape(-1,3,3)*1000.
+        result=None
+        if len(data):
+            areas=np.linalg.norm(np.cross(data[:,1]-data[:,0],data[:,2]-data[:,0]),axis=1)
+            point=data[int(np.argmax(areas))].mean(axis=0)
+            best=None
+            for name in names:
+                solid=self.draft_world_solid(name)
+                if solid is None:continue
+                vertices,triangles,_=mesh_arrays(solid)
+                corners=vertices[triangles]
+                nearest=_closest_on_triangles(point[None,:],corners[:,0],corners[:,1],corners[:,2])
+                distance=float(np.min(np.linalg.norm(nearest-point,axis=1)))
+                size=float(np.linalg.norm(vertices.max(axis=0)-vertices.min(axis=0)))
+                if distance<=.02+.003*size and (best is None or distance<best[0]):best=(distance,name)
+            result=best[1] if best else None
+        cache[(key,tuple(names))]=result
+        return result
+
+    def faces_between(self,body,names):
+        """(faces of A, faces of B) of a body that meet each other: the two sides of the valley.
+
+        Ownership comes from the feature of each face, else from the draft surfaces; only faces that
+        share an edge with a face of the other component are kept, so a face fillet rolls along
+        where A and B meet instead of being asked to join every face of both.
+        """
+        first,second=(self.owned_features(n) for n in names)
+        def owner(face):
+            name=str(com_get(com_get(face,'GetFeature'),'Name'))
+            if name in first:return names[0]
+            if name in second:return names[1]
+            return None
+        faces=list(com_get(body,'GetFaces') or [])
+        by_feature=[owner(face) for face in faces]
+        use_geometry=not (names[0] in by_feature and names[1] in by_feature)
+        def side(face):
+            return self.face_component(face,names) if use_geometry else owner(face)
+        a,b={},{}
+        for edge in com_get(body,'GetEdges') or []:
+            pair=[f for f in (com_get(edge,'GetTwoAdjacentFaces2') or []) if f is not None]
+            if len(pair)!=2:continue
+            sides=[side(face) for face in pair]
+            if set(sides)!={names[0],names[1]}:continue
+            for face,owner_name in zip(pair,sides):
+                target=a if owner_name==names[0] else b
+                target.setdefault(persist(self.doc,face),face)
+        return list(a.values()),list(b.values())
+
+    def edge_size_attempt(self,body_name,info,size,keep=False):
+        """One native fillet or chamfer of the selected edges or faces; returns the feature or None.
+
+        keep=False deletes a feature that built: a probe of the largest buildable size.
+        """
+        doc=self.doc;body=self.a._find_body(doc,body_name)
+        if body is None:return None
+        doc.ClearSelection2(True)
+        if 'faces_between' in info['edges']:
+            first,second=self.faces_between(body,info['edges']['faces_between'])
+            if not first or not second:return None
+            for i,face in enumerate(first):
+                if not typed(face,'IEntity').Select4(i>0,create_select_data(doc,2)):return None
+            for face in second:
+                if not typed(face,'IEntity').Select4(True,create_select_data(doc,4)):return None
+        else:
+            edges=self.select_edges(body,info['edges'])
+            if not edges:return None
+            for i,edge in enumerate(edges):
+                if not typed(edge,'IEntity').Select4(i>0,create_select_data(doc,1)):return None
+        manager=typed(doc.FeatureManager,'IFeatureManager');value=size*.001
+        if info['kind']=='fillet':
+            # Ftyp 2 is swFeatureFilletType_Face: a fillet between two face sets (marks 2 and 4).
+            kind=2 if 'faces_between' in info['edges'] else 0
+            feature=manager.FeatureFillet3(195,value,0.,0.,kind,0,0,0,0,0,0,0,0,0)
+        else:
+            feature=manager.InsertFeatureChamfer(1,1,value,math.pi/4,0.,0.,0.,0.)
+        doc.ClearSelection2(True)
+        expected='Fillet' if info['kind']=='fillet' else 'Chamfer'
+        if feature is not None and str(com_get(feature,'GetTypeName2'))!=expected:
+            self.delete_feature(feature);return None
+        if feature is not None and not keep:
+            self.delete_feature(feature)
+        return feature
+
+    def largest_edge_size(self,body_name,info,halvings=5,refinements=3):
+        """The largest size that builds on these edges (halving, then bisection): (size or None, tried)."""
+        tried=[];high=info['size'];value=high/2;best=None
+        for _ in range(halvings):
+            tried.append(round(value,4))
+            if self.edge_size_attempt(body_name,info,value) is not None:
+                best=value;break
+            high=value;value/=2
+        if best is None:return None,tried
+        low=best
+        for _ in range(refinements):
+            middle=(low+high)/2;tried.append(round(middle,4))
+            if self.edge_size_attempt(body_name,info,middle) is not None:low=middle
+            else:high=middle
+        return low,tried
+
+    def edge_lengths(self,edges):
+        """Total length (mm) of edges; None when a curve cannot be measured."""
+        total=0.
+        for edge in edges:
+            try:
+                params=list(com_get(edge,'GetCurveParams2') or [])
+                curve=com_get(edge,'GetCurve')
+                total+=float(curve.GetLength3(params[6],params[7]))*1000.
+            except Exception:
+                return None
+        return round(total,4)
 
     def edge_feature(self,spec):
         """Native Fillet or Chamfer on explicitly selected edges of one body."""
@@ -648,22 +853,33 @@ class ParametricCompiler(NativeCompiler):
         body_name=source['bodies'][0];body=self.a._find_body(doc,body_name)
         self.require(body is not None,'Edge feature body is missing: '+body_name)
         others=self.body_names()-{body_name}
-        edges=self.select_edges(body,info['edges'])
-        self.require(bool(edges),'No edge matches the selector '+repr(info['edges']),'EDGES_NOT_FOUND')
-        doc.ClearSelection2(True)
-        for i,edge in enumerate(edges):
-            self.require(bool(typed(edge,'IEntity').Select4(i>0,create_select_data(doc,1))),'Cannot select an edge')
-        manager=typed(doc.FeatureManager,'IFeatureManager');size=info['size']*.001
-        if info['kind']=='fillet':
-            feature=manager.FeatureFillet3(195,size,0.,0.,0,0,0,0,0,0,0,0,0,0)
+        self.edge_selection='feature'
+        if 'faces_between' in info['edges']:
+            first,second=self.faces_between(body,info['edges']['faces_between'])
+            self.require(bool(first) and bool(second),'No faces of '+' and '.join(info['edges']['faces_between'])+
+                         ' on this body','EDGES_NOT_FOUND')
+            edges=[]
         else:
-            feature=manager.InsertFeatureChamfer(1,1,size,math.pi/4,0.,0.,0.,0.)
-        doc.ClearSelection2(True)
-        expected='Fillet' if info['kind']=='fillet' else 'Chamfer'
-        # No partial result: a kernel refusal is an explicit failure and the edit rolls back.
-        self.require(feature is not None and str(com_get(feature,'GetTypeName2'))==expected,
-                     f'The native {info["kind"]} failed for size {info["size"]} mm; reduce it or narrow the edges',
-                     'EDGE_FEATURE_FAILED')
+            edges=self.select_edges(body,info['edges'])
+            self.require(bool(edges),'No edge matches the selector '+repr(info['edges']),'EDGES_NOT_FOUND',
+                         selection=getattr(self,'edge_selection','feature'))
+        feature=self.edge_size_attempt(body_name,info,info['size'],keep=True)
+        if feature is None:
+            # No partial result: a kernel refusal is an explicit failure and the edit rolls back. Say how
+            # far it builds: the largest size found by halving and bisection on the same selection.
+            largest,tried=self.largest_edge_size(body_name,info)
+            length=self.edge_lengths(edges) if edges else None
+            hint=(f'it builds up to {round(largest,3)} mm on this selection' if largest is not None else
+                  f'no size down to {tried[-1] if tried else info["size"]} mm builds on this selection')
+            options=('Reduce the size, narrow the edges or use a chamfer' if 'faces_between' in info['edges'] else
+                     "Reduce the size, narrow the edges, use a chamfer, or for the valley between two lofts "
+                     "edges={'faces_between': [A, B]}")
+            raise ProgramError('EDGE_FEATURE_FAILED',
+                f'The native {info["kind"]} failed for size {info["size"]} mm; {hint}. {options}',
+                component=self.component,stage=self.stage,size_mm=info['size'],
+                largest_buildable_mm=round(largest,4) if largest is not None else None,tried_mm=tried,
+                edge_count=len(edges),**({'edge_length_mm':length} if length is not None else {}),
+                selection=getattr(self,'edge_selection','feature'))
         feature.Name=name
         result=[b for b in self.bodies() if str(com_get(b,'Name')) not in others]
         self.require(len(result)==1 and int(com_get(result[0],'GetFaceCount'))>0,
@@ -672,7 +888,9 @@ class ParametricCompiler(NativeCompiler):
         source.update(bodies=[],face_count=0,consumed_by=name)
         self.components[name]={'feature':name,'bodies':[name],'dependencies':[seed],
                                'face_count':int(com_get(result[0],'GetFaceCount')),
-                               'edge_count':len(edges),'edges':info['edges']}
+                               'edge_count':len(edges),'edges':info['edges'],
+                               **({'edge_selection':self.edge_selection}
+                                  if getattr(self,'edge_selection','feature')!='feature' else {})}
         self.bind_dimensions(spec,{'size':'D1@'+name})
 
     def section_points(self,profiles):
@@ -747,9 +965,19 @@ class ParametricCompiler(NativeCompiler):
         return result
 
     def select_loft_profiles(self,profiles):
-        """Select the sections with aligned pick points; plain contour selection otherwise."""
+        """Select the sections with aligned pick points; plain contour selection otherwise.
+
+        A polygon loft names the first vertex of every section (loft_vertex0): the connectors then
+        join vertex k of each section, whatever the shape of the polygons.
+        """
         doc=self.doc
-        picks=self.connector_points(profiles)
+        picks=None
+        vertex0=getattr(self,'loft_vertex0',None) or {}
+        names=[str(com_get(f,'Name',default='')) for f in profiles]
+        if vertex0 and all(n in vertex0 for n in names):
+            picks=[vertex0[n] for n in names]
+        if picks is None:
+            picks=self.connector_points(profiles)
         if picks is not None:
             self.show_picks(profiles,picks)
             doc.ClearSelection2(True)
@@ -797,6 +1025,104 @@ class ParametricCompiler(NativeCompiler):
             return None
         finally:
             self.restore_camera()
+
+    def delete_feature(self,feature):
+        """Delete a feature made only to test a loft; its section sketches stay."""
+        doc=self.doc;doc.ClearSelection2(True)
+        ok=bool(feature.Select2(False,0)) and bool(typed(doc.Extension,'IModelDocExtension').DeleteSelection2(0))
+        doc.ClearSelection2(True)
+        return ok
+
+    @staticmethod
+    def span_steepness(stations,i):
+        """mm of radius per mm of height between stations i and i+1 of a sectioned_solid."""
+        if not stations or i+1>=len(stations):return 0.
+        a,b=stations[i],stations[i+1]
+        return max(abs(b[1]-a[1]),abs(b[2]-a[2]))/max(b[0]-a[0],1e-9)
+
+    def loft_windows(self,spec,profiles,limit=8):
+        """Spans whose window of four neighbouring sections does not loft: (failing spans, windows tried).
+
+        Windows around the steepest spans go first; a window that lofts is deleted again, so the
+        part is as it was. At most limit windows are built.
+        """
+        stations=spec.get('loft_stations') or []
+        count=len(profiles)
+        order=sorted(range(count-1),key=lambda i:self.span_steepness(stations,i),reverse=True)
+        failing,tried=[],[]
+        for i in order[:limit]:
+            low,high=max(0,i-1),min(count,i+3)
+            before=self.body_names()
+            feature=self.loft(profiles[low:high])
+            tried.append([low+1,high])
+            if feature is None:
+                failing.append(i)
+                continue
+            if not self.delete_feature(feature) or self.body_names()!=before:
+                raise ProgramError('NATIVE_RECIPE_FAILED','A diagnostic loft window could not be removed again',
+                                   component=self.component,stage=self.stage)
+        return sorted(failing),tried
+
+    def loft_error(self,spec,failing,tried):
+        """NATIVE_RECIPE_FAILED that names the stations between which the smooth loft fails."""
+        stations=spec.get('loft_stations') or []
+        spans=[{'stations':[i+1,i+2],'section_indices':[i,i+1],'at':[stations[i][0],stations[i+1][0]],
+                'radii':[list(stations[i][1:3]),list(stations[i+1][1:3])],
+                'slope_mm_per_mm':round(self.span_steepness(stations,i),2)}
+               for i in failing if i+1<len(stations)]
+        if spans:
+            first=spans[0]
+            message=(f"Native loft failed between stations {first['stations']} (at {first['at']}, radii "
+                     f"{first['radii'][0]} -> {first['radii'][1]}): spread these stations, smooth the change, "
+                     "use spans='linear' for this stretch, spans='auto', or split the loft")
+        else:
+            message=('Native loft failed although every window of four neighbouring sections lofts on its own: '
+                     'the sections twist or the whole loft is too long for one smooth surface; use spans=\'auto\', '
+                     "spans='linear' or split the loft")
+        return ProgramError('NATIVE_RECIPE_FAILED',message,component=self.component,stage=self.stage,
+                            failing_spans=spans,stations=spans[0]['stations'] if spans else None,
+                            loft_windows_tried=tried)
+
+    @staticmethod
+    def loft_pieces(count,failing):
+        """(first, last) section index of every piece: smooth stretches split at the failing spans, each
+        failing span a ruled piece of its own; neighbouring pieces share a section."""
+        pieces=[];start=0
+        for i in sorted(set(failing)):
+            if i>start:pieces.append((start,i))
+            pieces.append((i,i+1))
+            start=i+1
+        if start<count-1:pieces.append((start,count-1))
+        return pieces
+
+    def split_loft(self,name,profiles,before,failing):
+        """spans='auto': smooth pieces between the failing spans, each failing span a ruled piece, one body."""
+        doc=self.doc;manager=typed(doc.FeatureManager,'IFeatureManager')
+        pieces=self.loft_pieces(len(profiles),failing)
+        bodies=[];feature=None
+        for k,(a,b) in enumerate(pieces):
+            existing=self.body_names()
+            feature=self.loft(profiles[a:b+1])
+            self.require(feature is not None,f'Native loft of the piece between stations {a+1} and {b+1} failed',
+                         stations=[a+1,b+1],pieces=[[p+1,q+1] for p,q in pieces])
+            feature.Name=f'{name}_Seg{k+1}'
+            self.feature_refs[str(feature.Name)]=persist(doc,feature)
+            for body in self.bodies():
+                if str(com_get(body,'Name')) not in existing:
+                    body.Name=f'{name}_Seg{k+1}';bodies.append(str(com_get(body,'Name')))
+        if len(bodies)>1:
+            doc.ClearSelection2(True)
+            for i,body_name in enumerate(bodies):
+                self.require(bool(typed(self.a._find_body(doc,body_name),'IBody2').Select2(i>0,create_select_data(doc,2))),
+                             'Cannot select a loft piece')
+            feature=manager.InsertCombineFeature(resolve_solidworks_constant('SWBODYADD'),None,None)
+            self.require(feature is not None,'Cannot unite the loft pieces')
+            doc.ClearSelection2(True)
+        else:
+            del self.feature_refs[str(feature.Name)]
+        self.finish_transform(name,feature,before)
+        self.components[name]['split_at']=[[i+1,i+2] for i in sorted(set(failing))]
+        self.components[name]['pieces']=[[a+1,b+1] for a,b in pieces]
 
     def linear_spans(self,name,profiles,before):
         """One ruled loft per pair of neighbouring sections, united into one body."""
@@ -850,8 +1176,32 @@ class ParametricCompiler(NativeCompiler):
                 self.linear_spans(name,profiles,before)
             else:
                 feature=self.loft(profiles,path)
-                self.require(feature is not None,'Native loft failed; check that neighbouring sections do not cross')
-                self.finish_solid(name,feature,before)
+                if feature is None and kind=='sectioned_solid' and len(profiles)>2:
+                    # Name the stations: build windows of four neighbouring sections and see which fail.
+                    failing,tried=self.loft_windows(spec,profiles)
+                    if spec.get('spans_auto'):
+                        if not failing:
+                            stations=spec.get('loft_stations') or []
+                            failing=[max(range(len(profiles)-1),key=lambda i:self.span_steepness(stations,i))]
+                        self.split_loft(name,profiles,before,failing)
+                    else:
+                        raise self.loft_error(spec,failing,tried)
+                else:
+                    self.require(feature is not None,'Native loft failed; check that neighbouring sections do not cross')
+                    self.finish_solid(name,feature,before)
+        elif kind=='loft':
+            self.stage='parametric_loft'
+            self.loft_vertex0=spec.get('loft_vertex0') or {}
+            try:
+                if spec.get('spans')=='linear':
+                    self.linear_spans(name,sketches,before)
+                else:
+                    feature=self.loft(sketches)
+                    self.require(feature is not None,'Native polygon loft failed; check that the sections do not '
+                                 'cross and that vertex k of every section belongs with vertex k of the next')
+                    self.finish_solid(name,feature,before)
+            finally:
+                self.loft_vertex0=None
         elif kind=='tube' and spec['sketches'][-1].get('circle'):
             # A straight tube: one native circle extruded along its axis.
             self.stage='parametric_cylinder'
@@ -952,6 +1302,9 @@ class ParametricCompiler(NativeCompiler):
         elif kind=='surface_patch':
             from .shape_surface import build_surface_patch
             build_surface_patch(self,spec)
+        elif kind=='surface_panel':
+            from .shape_panel import build_surface_panel
+            build_surface_panel(self,spec)
         else:
             self.mirror(name,{'seeds':spec['seeds'],'plane':spec['plane']})
         if kind=='rounded_prism' and self.sketch_dimensions.get(spec['sketches'][0]['name']):
@@ -1144,7 +1497,10 @@ class ParametricCompiler(NativeCompiler):
         self.parameters(program)
         specs=plan_recipes(program,{k:v['dimension'] for k,v in self.bindings.items()})
         self.spec_index={spec['id']:spec for spec in specs}
-        for spec in specs: self.build(spec)
+        self.program=program        # The draft resolves face ownership after Booleans (between).
+        if self.progress_phase is None and timer is not None:
+            self.progress_phase=getattr(timer,'_name',None)
+        for index in range(len(specs)): self.build_counted(specs,index,len(specs))
         return self.finish(program,specs,timer=timer)
 
     def finish(self,program,specs,timer=None):
@@ -1186,14 +1542,34 @@ class ParametricCompiler(NativeCompiler):
                 'status':'NATIVE_GEOMETRY_CREATED'}
 
 
-def update_native(automation,doc,record,program,*,validate=True,timer=None,rebuild_follows=False):
+def owned_scope(native,changed):
+    """Feature and sketch names owned by the changed components, or None for the whole part.
+
+    An edit verifies and validates only what it can change: the components whose definition
+    changed and everything built from them. Older parts without ownership check everything.
+    """
+    ownership=native.get('ownership')
+    if changed is None or not ownership:
+        return None
+    names=set()
+    for component in changed:
+        item=ownership.get(component) or {}
+        names.update(item.get('features',[]));names.update(item.get('support',[]));names.add(component)
+    return names
+
+
+def update_native(automation,doc,record,program,*,validate=True,timer=None,rebuild_follows=False,changed=None):
     """Update the definitions of existing native features in place.
 
     rebuild_follows: the caller creates more features and then runs its own full rebuild
     and validation. When nothing had to be written here, this function's rebuild would
     regenerate an unchanged model, so it is left to the caller.
+    changed: components whose definition changes (with their dependents); curve checks and the
+    validation after the rebuild then cover their features only. On a 1400-curve part checking
+    every curve and feature took longer than the rebuild itself.
     """
     native=record['native']
+    scope=owned_scope(native,changed)
     phase(timer,'validation')
     from .shape_ellipsoid import validate_guided_profiles
     validate_guided_profiles(automation,doc,native['components'])
@@ -1210,13 +1586,18 @@ def update_native(automation,doc,record,program,*,validate=True,timer=None,rebui
     if json.dumps(current_topology,sort_keys=True)!=json.dumps(stored_topology,sort_keys=True):
         raise ProgramError('TOPOLOGY_CHANGE_REQUIRED','This release updates existing definitions; component topology must remain unchanged')
     curves={(s['name'],i):c for node in specs for s in node['sketches'] for i,c in enumerate(s['curves'])}
-    objects=[restore(doc,c['persistent_id']) for c in native['curves']]
-    for old,obj in zip(native['curves'],objects):
+    # Curves the edit writes are always checked; with a scope the untouched ones are not read at all.
+    touched=[old for old in native['curves'] if scope is None or old['sketch'] in scope or
+             old['xyz']!=retained_native_curve(curves[(old['sketch'],old['index'])],old)['xyz'] or
+             old['range']!=retained_native_curve(curves[(old['sketch'],old['index'])],old)['range']]
+    objects=[restore(doc,c['persistent_id']) for c in touched]
+    for old,obj in zip(touched,objects):
         actual=typed(obj,'ISketchSpline').GetEquationParameters2()
         expected=old['xyz'][:2]+([old['xyz'][2]] if old['mode']=='3d' else [''])
         if not actual[0] or list(actual[1:4])!=expected:
             raise ProgramError('NATIVE_MAPPING_STALE','A native curve was modified outside the embedded program: '+old['sketch'])
-    for reference in native['feature_refs'].values(): restore(doc,reference)
+    for name,reference in native['feature_refs'].items():
+        if scope is None or name in scope: restore(doc,reference)
     from .shape_placement import validate_placement_axes, update_placement_equations
     validate_placement_axes(doc,native.get('placement_features',{}))
     for item in native.get('scale_features',{}).values():
@@ -1234,7 +1615,7 @@ def update_native(automation,doc,record,program,*,validate=True,timer=None,rebui
         suffix='mm' if p['unit']=='mm' else ''
         if write_equation(eq,b['global_index'],f'"{b.get("native_name",name)}" = {p["value"]:.15g}{suffix}'):
             written+=1;moved.add(b['dimension'])
-    for old,obj in zip(native['curves'],objects):
+    for old,obj in zip(touched,objects):
         new=retained_native_curve(curves[(old['sketch'],old['index'])], old)
         if old['xyz']==new['xyz'] and old['range']==new['range']: continue
         xyz=new['xyz']
@@ -1307,14 +1688,16 @@ def update_native(automation,doc,record,program,*,validate=True,timer=None,rebui
     def validated():
         settle_placements(doc,native.get('placement_features',{}))
         validate_anchors(automation,doc,native['components'])
-        validate_feature_health(automation,doc,list(native['feature_refs'])+native['support_features'])
+        validate_feature_health(automation,doc,[name for name in list(native['feature_refs'])+native['support_features']
+                                                if scope is None or name in scope])
         for name,reference in native['feature_refs'].items():
+            if scope is not None and name not in scope: continue
             feature=typed(restore(doc,reference),'IFeature')
             if com_get(feature,'IsSuppressed'):
                 raise ProgramError('NATIVE_REBUILD_FAILED','Edited feature is suppressed: '+name)
             # Consumed upstream features can legitimately own no remaining faces.
             has_booleans=any(c['kind'] in {'combine','surface_patch','place'} or c.get('native_profile')
-                             for c in native['components'].values())
+                             or c.get('internal_boolean') for c in native['components'].values())
             if not has_booleans and com_get(feature,'GetTypeName2') not in {'MoveCopyBody','Scale'} and feature_face_count(feature)==0:
                 raise ProgramError('NATIVE_REBUILD_FAILED','Edited feature has no faces: '+name)
         expected=sum(len(v['bodies']) for v in native['components'].values())

@@ -11,7 +11,7 @@ from .. import __version__
 from ..mesh_acceptance import inspect_mesh
 from ..mesh_cleanup import bounded_cleanup, mesh_diagnostics, write_binary_stl
 from ..shape_program import ProgramError
-from .com_utils import com_get
+from .com_utils import com_get, read_scope
 from .model_inspection import inspect_model
 from .shape_observation import require_target, geometry_state, ensure_unchanged, document_revision
 from .runtime import PhaseTimer
@@ -63,11 +63,66 @@ def verify_step_units(path):
     return 'mm'
 
 
+def bbox_location(automation, body, inspection, record):
+    """Where a bbox rejection happens: the worst side, the faces and components at the STL and native points.
+
+    Reads the body (one closest-point query per face) only on this failure path.
+    """
+    worst = (inspection or {}).get('bbox_worst')
+    if not worst:
+        return None
+    location = {key: worst[key] for key in ('axis', 'side', 'delta_mm', 'outward_mm', 'stl_value', 'native_value',
+                                            'stl_point', 'native_point') if key in worst}
+    location['deltas_mm'] = inspection.get('bbox_deltas_mm')
+    on_body = None
+    if body is not None:
+        try:
+            from .model_inspection import nearest_face
+            from .shape_parametric import feature_owners
+            owners = feature_owners(((record or {}).get('native') or {}).get('ownership'))
+            with read_scope(automation):
+                at_stl = nearest_face(body, worst['stl_point'], owners)
+                at_native = nearest_face(body, worst['native_point'], owners) if worst.get('native_point') else None
+            if at_stl:
+                location['stl_point_face'] = at_stl
+                on_body = at_stl['distance_mm']
+                if at_stl.get('component'):
+                    location['component'] = at_stl['component']
+            if at_native:
+                location['native_point_face'] = at_native
+                location.setdefault('component', at_native.get('component'))
+        except Exception as exc:
+            location['face_lookup_error'] = str(exc)[:200]
+    from ..mesh_acceptance import classify_bbox_failure
+    cause = classify_bbox_failure(worst, inspection.get('bbox_tolerance_mm', .04), on_body)
+    if cause:
+        location.update(cause)
+    return location
+
+
+def draft_contacts(record, fault):
+    """COPLANAR_UNION_CONTACT warnings of the embedded program's draft that involve the faulty components."""
+    program = (record or {}).get('program')
+    if not program:
+        return []
+    try:
+        from ..shape_checks import program_warnings
+        from ..shape_draft import draft_components
+        warnings = program_warnings(program, draft_components(program, time_budget=20.))
+    except Exception:
+        return []
+    involved = set(fault.get('involved_components') or fault.get('components') or [])
+    contacts = [w for w in warnings if w.get('code') == 'COPLANAR_UNION_CONTACT']
+    related = [w for w in contacts if involved & set(w.get('components') or [])]
+    return (related or contacts)[:4]
+
+
 def export_model(automation, document_path, expected_revision, directory,
                  expected_bodies=None, deviation_mm=.02, mesh_cleanup='none', diagnostics_directory=None,
-                 replace=False):
+                 replace=False, appearance=False):
     timer = PhaseTimer()
     timer.start('preflight')
+    automation._runtime.record_progress('preflight')
     if not isinstance(directory,str) or not Path(directory).is_absolute():
         raise ProgramError('INVALID_PATH','Use a new absolute delivery directory')
     target = Path(directory).resolve()
@@ -94,6 +149,10 @@ def export_model(automation, document_path, expected_revision, directory,
         if (diagnostic_target == target or target in diagnostic_target.parents or
                 diagnostic_target in target.parents):
             raise ProgramError('INVALID_PATH', 'Delivery and diagnostics directories must be separate')
+    else:
+        # A rejected STL is kept by default in a new temporary folder; the answer gives its path.
+        diagnostic_target = (Path(tempfile.gettempdir()) / 'SolidworksMCP' / 'export-diagnostics' /
+                             f"{Path(str(document_path)).stem[:40]}-{uuid.uuid4().hex[:10]}")
     if not isinstance(deviation_mm,(int,float)) or isinstance(deviation_mm,bool) or not .001<=deviation_mm<=.1:
         raise ProgramError('INVALID_ARGUMENT','deviation_mm must be in [.001,.1]')
     if expected_bodies is not None and (not isinstance(expected_bodies,list) or not expected_bodies or
@@ -101,32 +160,44 @@ def export_model(automation, document_path, expected_revision, directory,
         raise ProgramError('INVALID_ARGUMENT','expected_bodies must contain unique exact body names')
     doc, record, revision = require_target(automation,document_path,expected_revision)
     source = Path(document_path)
-    if not source.is_file() or bool(com_get(doc,'GetSaveFlag')):
-        raise ProgramError('DOCUMENT_DIRTY','Save manual edits before exporting the native part')
-    if int(com_get(doc.Extension,'NeedsRebuild2')) != 0:
-        raise ProgramError('REBUILD_REQUIRED','Rebuild and save the source before delivery')
-    if com_get(doc,'GetActiveSketch2') is not None:
-        raise ProgramError('ACTIVE_SKETCH','Close the active sketch before export')
-    state = geometry_state(doc); source_sha=file_hash(source)
-    bodies=automation._get_solid_bodies(doc)
-    names=[str(com_get(b,'Name')) for b in bodies]
-    if not bodies or len(bodies)>64 or len(set(names))!=len(names):
-        raise ProgramError('INVALID_BODY_SET','Delivery requires 1–64 uniquely named solid bodies')
-    if any(not bool(com_get(b,'Visible')) for b in bodies):
-        raise ProgramError('HIDDEN_BODY','Show all intended delivery bodies before export')
-    if expected_bodies is not None and set(names)!=set(expected_bodies):
-        raise ProgramError('BODY_SET_MISMATCH','Native body set differs from expected_bodies',actual=names)
+    # The preflight reads run in one command scope: outside it every COM read of a large part costs
+    # 0.1-0.4 s, and this check made 90 % of an export. Its result is cached per revision.
+    with read_scope(automation):
+        if not source.is_file() or bool(com_get(doc,'GetSaveFlag')):
+            raise ProgramError('DOCUMENT_DIRTY','Save manual edits before exporting the native part',
+                               document=str(source))
+        if int(com_get(doc.Extension,'NeedsRebuild2')) != 0:
+            raise ProgramError('REBUILD_REQUIRED','Rebuild and save the source before delivery')
+        if com_get(doc,'GetActiveSketch2') is not None:
+            raise ProgramError('ACTIVE_SKETCH','Close the active sketch before export')
+        state = geometry_state(doc); source_sha=file_hash(source)
+        bodies=automation._get_solid_bodies(doc)
+        names=[str(com_get(b,'Name')) for b in bodies]
+        if not bodies or len(bodies)>64 or len(set(names))!=len(names):
+            raise ProgramError('INVALID_BODY_SET','Delivery requires 1–64 uniquely named solid bodies')
+        if any(not bool(com_get(b,'Visible')) for b in bodies):
+            raise ProgramError('HIDDEN_BODY','Show all intended delivery bodies before export')
+        if expected_bodies is not None and set(names)!=set(expected_bodies):
+            raise ProgramError('BODY_SET_MISMATCH','Native body set differs from expected_bodies',actual=names)
     facts=inspect_model(automation,document_path,revision,precision='delivery')
     by_name={b['name']:b for b in facts['bodies']}
     for fact in facts['bodies']:
         if not fact['kernel_health']['passed'] or not fact.get('volume',0)>0:
-            from .model_inspection import kernel_faults
-            faulty=[item for item in kernel_faults(automation,doc,(record or {}).get('native',{}).get('ownership'))
-                    if item['body']==fact['name']]
+            from .model_inspection import kernel_faults, fault_action
+            with read_scope(automation):
+                faulty=[item for item in kernel_faults(automation,doc,(record or {}).get('native',{}).get('ownership'))
+                        if item['body']==fact['name']]
+            details={'body':fact['name']}
+            if faulty:
+                details.update(faults=faulty[0], action=fault_action(faulty[0]))
+                contacts=draft_contacts(record, faulty[0])
+                if contacts:
+                    from .model_inspection import prefer_contact_pairs
+                    prefer_contact_pairs(faulty[0], contacts)
+                    details.update(faults=faulty[0], action=faulty[0]['action'], draft_contacts=contacts)
             raise ProgramError('NATIVE_BODY_INVALID','Native body failed kernel/volume checks: '+fact['name']+
                                (' (faulty faces of '+', '.join(faulty[0]['components'])+')'
-                                if faulty and faulty[0]['components'] else ''),
-                               body=fact['name'],**({'faults':faulty[0]} if faulty else {}))
+                                if faulty and faulty[0]['components'] else ''),**details)
     target.parent.mkdir(parents=True,exist_ok=True)
     staging=Path(tempfile.mkdtemp(prefix='.solidworks-mcp-delivery-',dir=target.parent))
     stage='native_copy'; committed=False
@@ -142,12 +213,16 @@ def export_model(automation, document_path, expected_revision, directory,
         if body is not None:entry['body']=body
         files.append(entry)
     def unchanged():
-        ensure_unchanged(automation,doc,state)
-        if bool(com_get(doc,'GetSaveFlag')) or file_hash(source)!=source_sha or document_revision(doc,record)!=revision:
-            raise ProgramError('EXPORT_SOURCE_CHANGED','Source changed during export; delivery was not published')
-    def failed_mesh(path, name, triangles, inspection, cleanup_error=None):
+        with read_scope(automation):
+            ensure_unchanged(automation,doc,state)
+            if bool(com_get(doc,'GetSaveFlag')) or file_hash(source)!=source_sha or document_revision(doc,record)!=revision:
+                raise ProgramError('EXPORT_SOURCE_CHANGED','Source changed during export; delivery was not published')
+    def failed_mesh(path, name, triangles, inspection, cleanup_error=None, body=None):
         details = {'body':name, 'inspection':inspection, 'raw_sha256':file_hash(path),
                    'mesh_cleanup':mesh_cleanup, 'diagnostics':mesh_diagnostics(triangles)}
+        location = bbox_location(automation, body, inspection, record)
+        if location:
+            details['location'] = location
         if cleanup_error is not None:
             details['cleanup_error'] = {'code':getattr(cleanup_error,'code','MESH_CLEANUP_FAILED'),
                                         'message':str(cleanup_error),
@@ -177,13 +252,33 @@ def export_model(automation, document_path, expected_revision, directory,
         if files[-1]['sha256']!=source_sha:raise ProgramError('NATIVE_COPY_MISMATCH','Native copy differs from source')
         unchanged();progress('step_export')
         doc.ClearSelection2(True)
-        result=automation.export_file(str(staging/'model.step'))
+        applied=None
+        if appearance:
+            # AP214 with face/edge properties and appearances: the colours travel with the STEP.
+            from .export_options import STEP_APPEARANCE, export_with_preferences
+            result,applied=export_with_preferences(automation,staging/'model.step',STEP_APPEARANCE)
+        else:
+            result=automation.export_file(str(staging/'model.step'))
         if not result.get('success'):raise ProgramError('STEP_EXPORT_FAILED',result.get('message','STEP failed'))
         unchanged()
         step=automation._inspect_step(str(staging/'model.step'))
         if step['solid_body_count']!=len(bodies) or step['closed_shell_count']<len(bodies):
             raise ProgramError('STEP_BODY_MISMATCH','STEP solid/shell count differs from native bodies',inspection=step)
+        if appearance:
+            from .export_options import step_colours
+            step['appearance']={**step_colours(staging/'model.step'),'options':applied}
         step['unit']=verify_step_units(staging/'model.step');checked_file('model.step','step',step)
+        if appearance:
+            # 3MF keeps colours per face; its objects are renamed after the bodies they hold.
+            progress('3mf_export')
+            from .export_options import THREE_MF_APPEARANCE, export_with_preferences, rename_3mf_objects
+            three=staging/'model.3mf'
+            result,applied3=export_with_preferences(automation,three,THREE_MF_APPEARANCE)
+            unchanged()
+            if not result.get('success') or not three.is_file():
+                raise ProgramError('3MF_EXPORT_FAILED',result.get('message','3MF export failed'))
+            naming=rename_3mf_objects(three,{fact['name']:fact['bbox'] for fact in facts['bodies']})
+            checked_file('model.3mf','3mf',{'options':applied3,**naming})
         settings=automation._resolve_stl_settings({'quality':'custom','binary':True,'preserve_origin':True,
             'deviation_mm':deviation_mm,'angle_tolerance_deg':10,'max_triangles':1000000},'mm')
         # Name order, not feature-tree order: a rebuild may reorder bodies.
@@ -195,16 +290,48 @@ def export_model(automation, document_path, expected_revision, directory,
             export=automation._export_body_stl(doc,body,str(path),settings)
             progress('stl_validation',body=name,index=i,total=len(bodies))
             triangles=automation._load_stl_triangles(str(path),1000000)
-            mesh=inspect_mesh(triangles,by_name[name]['volume'],by_name[name]['bbox'],deviation_mm)
+            native_points=by_name[name].get('extreme_points_mm')
+            mesh=inspect_mesh(triangles,by_name[name]['volume'],by_name[name]['bbox'],deviation_mm,native_points)
             cleanup = None
             if not mesh['passed']:
+                # Defects where tangent fillets meet often belong to one tessellation: try two others
+                # (finer and coarser chords) before refusing or cleaning up.
+                first_triangles, first_mesh = triangles, mesh
+                base_deviation = float(settings.get('deviation_mm', deviation_mm))
+                for factor, angle in ((.6, 7.), (1.6, 12.)):
+                    trial = {**settings, 'deviation_mm': base_deviation * factor, 'angle_tolerance_deg': angle}
+                    progress('stl_retessellation', body=name, index=i, total=len(bodies))
+                    try:
+                        retry = automation._export_body_stl(doc, body, str(path), trial)
+                        retried = automation._load_stl_triangles(str(path), 1000000)
+                        checked = inspect_mesh(retried, by_name[name]['volume'], by_name[name]['bbox'],
+                                               deviation_mm, native_points)
+                    except Exception as exc:
+                        from .com_utils import is_rpc_disconnect
+                        if is_rpc_disconnect(exc):
+                            raise
+                        # A failed retry is only a missed chance: the first tessellation stays the answer.
+                        continue
+                    if checked['passed']:
+                        triangles, mesh, export = retried, checked, retry
+                        mesh['retessellated'] = {'deviation_mm': round(trial['deviation_mm'], 5),
+                                                 'angle_tolerance_deg': angle,
+                                                 'first_attempt': {k: first_mesh.get(k) for k in (
+                                                     'boundary_edges', 'nonmanifold_edges', 'degenerate_triangles',
+                                                     'duplicate_triangles', 'inconsistent_edges')}}
+                        break
+                else:
+                    # Keep the first tessellation for the diagnostics and the bounded cleanup.
+                    write_binary_stl(path, first_triangles)
+                    triangles, mesh = first_triangles, first_mesh
+            if not mesh['passed']:
                 if mesh_cleanup == 'none':
-                    failed_mesh(path, name, triangles, mesh)
+                    failed_mesh(path, name, triangles, mesh, body=body)
                 raw_sha = file_hash(path)
                 try:
                     cleaned, cleanup = bounded_cleanup(triangles, by_name[name]['volume'], by_name[name]['bbox'], deviation_mm)
                 except Exception as exc:
-                    failed_mesh(path, name, triangles, mesh, exc)
+                    failed_mesh(path, name, triangles, mesh, exc, body=body)
                 raw_relative = f'diagnostics/{leaf}_raw.stl'
                 raw_path = staging/raw_relative
                 raw_path.parent.mkdir(parents=True, exist_ok=True)
@@ -212,10 +339,12 @@ def export_model(automation, document_path, expected_revision, directory,
                 checked_file(raw_relative, 'raw_stl_diagnostic', mesh, name)
                 write_binary_stl(path, cleaned)
                 reread = automation._load_stl_triangles(str(path), 1000000)
-                verified = inspect_mesh(reread, by_name[name]['volume'], by_name[name]['bbox'], deviation_mm)
+                verified = inspect_mesh(reread, by_name[name]['volume'], by_name[name]['bbox'], deviation_mm,
+                                        native_points)
                 if not verified['passed']:
                     failed_mesh(raw_path, name, triangles, mesh,
-                                ProgramError('MESH_CLEANUP_FAILED', 'Written STL failed read-back validation', inspection=verified))
+                                ProgramError('MESH_CLEANUP_FAILED', 'Written STL failed read-back validation', inspection=verified),
+                                body=body)
                 cleanup.update(raw_sha256=raw_sha, output_sha256=file_hash(path), raw_artifact=raw_relative,
                                raw_inspection=mesh)
                 mesh = {**verified, 'repair_performed':cleanup['repair_performed']}
@@ -259,7 +388,8 @@ def export_model(automation, document_path, expected_revision, directory,
         return {'status':'EXPORT_VALIDATED','directory':str(target),'manifest':str(target/'manifest.json'),
                 'manifest_sha256':manifest_sha,'files':files,'acceptance':manifest['acceptance'],
                 'document_path':str(source),'revision':revision,'source_preserved':True,
-                'replaced_previous_delivery':replacing,'timings_ms':timer.result()}
+                'replaced_previous_delivery':replacing,'timings_ms':timer.result(),
+                **({'preflight_cache':facts['delivery_check']} if facts.get('delivery_check') else {})}
     except ProgramError as exc:
         exc.details.update(delivery_committed=committed, partial_files=[item['path'] for item in files],
                            staging_directory=str(staging), partial_delivery_published=committed,

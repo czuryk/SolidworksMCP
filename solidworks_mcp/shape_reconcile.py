@@ -22,13 +22,34 @@ def hidden_host_consumers(new_specs,changed):
         s['seeds'] if s['kind'] in {'combine','place'} else s.get('consumes') or [])}
 
 
-def reconcile_plan(old_specs,new_specs):
+NATIVE_SHAPE_KEYS=('slot','circle')
+
+
+def native_shape_values(spec):
+    """Values of the native slot or circle sketches of a spec (rounded_prism with a full round)."""
+    return [{key:sketch[key] for key in NATIVE_SHAPE_KEYS if key in sketch}
+            for sketch in spec.get('sketches') or [] if any(key in sketch for key in NATIVE_SHAPE_KEYS)]
+
+
+def reconcile_plan(old_specs,new_specs,rebuild_native_shapes=False):
+    """Components to remove, build and preserve when the program changes from old to new specs.
+
+    rebuild_native_shapes: a rounded_prism drawn as a native slot or circle (corner radius half
+    the smaller side) is rebuilt when its sizes change instead of being updated in place. An
+    in-place update of such a slot ended in ICE (ProfileFeature code 51) on SW2026 while a
+    create of the same component built.
+    """
     old={s['id']:s for s in old_specs};new={s['id']:s for s in new_specs}
     old_top={s['id']:s for s in topology(old_specs)}
     new_top={s['id']:s for s in topology(new_specs)}
     changed=set(old)^set(new)
     changed.update(k for k in old.keys() & new.keys()
                    if json.dumps(old_top[k],sort_keys=True)!=json.dumps(new_top[k],sort_keys=True))
+    if rebuild_native_shapes:
+        changed.update(k for k in old.keys() & new.keys()
+                       if native_shape_values(old[k]) and
+                       json.dumps(native_shape_values(old[k]),sort_keys=True)!=
+                       json.dumps(native_shape_values(new[k]),sort_keys=True))
     # A changed solid invalidates dependent native Boolean/Mirror selections.
     # The union of both graphs also handles removed or retargeted dependencies.
     while True:

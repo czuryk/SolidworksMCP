@@ -85,6 +85,21 @@ def command_scope(app):
             logger.warning('Command scope restoration failed after the original operation error', exc_info=True)
 
 @contextmanager
+def read_scope(automation):
+    """command_scope for a batch of reads when the automation has a real SolidWorks application.
+
+    On a large part every COM read outside the scope costs 0.1-0.4 s, inside it about a
+    millisecond. Without a typed application (an offline double) the reads run unscoped.
+    """
+    app = getattr(automation, 'app', None) if automation is not None else None
+    if app is None or typed(app, "ISldWorks") is None:
+        yield
+        return
+    with command_scope(app):
+        yield
+
+
+@contextmanager
 def build_scope(doc):
     """Suspend feature-tree and graphics refresh while a batch of features is created.
 

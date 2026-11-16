@@ -80,6 +80,11 @@ def _tube(points, radii):
     return [np.vstack(pair) for pair in zip(rings, rings[1:])]
 
 
+def _offset(section, index):
+    """Centre offset of a (height, ra, rb, ca, cb) section; 0 for a (height, ra, rb) one."""
+    return section[index] if len(section) > index else 0.
+
+
 def _axis_base(geometry, axis):
     """(offset along the axis, the two cross-axis centres) as the native recipes place them."""
     if geometry.get('origin') is not None:
@@ -95,7 +100,8 @@ def _primitive(node):
     if kind == 'sectioned_solid':
         axis = g.get('axis', 'Y')
         start, ca, cb = _axis_base(g, axis)
-        rings = [_ellipse(axis, start + h, ca, cb, ra, rb) for h, ra, rb in g['sections']]
+        rings = [_ellipse(axis, start + s[0], ca + _offset(s, 3), cb + _offset(s, 4), s[1], s[2])
+                 for s in g['sections']]
         return [np.vstack(pair) for pair in zip(rings, rings[1:])]
     if kind == 'revolve':
         axis = g.get('axis', 'Y')
@@ -156,7 +162,22 @@ def _primitive(node):
                 value = {axis: center[axis] + side, wide: center[wide] + a, tall: center[tall] + b}
                 points.append([value[k] for k in AXES])
         return [np.array(points)]
+    if kind == 'surface_panel':
+        from .shape_panel import convex_pieces
+        return convex_pieces(g)
+    if kind == 'loft':
+        rings = loft_rings(g)
+        return [np.vstack(pair) for pair in zip(rings, rings[1:])]
     return None
+
+
+def loft_rings(g):
+    """Model points of every polygon section of a loft, vertex k of each in the same place of its list."""
+    axis = g.get('axis', 'Z')
+    origin = dict(zip(AXES, g.get('origin') or (0., 0., 0.)))
+    ca, cb = (origin[k] for k in CROSS_AXES[axis])
+    return [np.array([from_axis_frame(axis, origin[axis] + at, ca + a, cb + b) for a, b in points], float)
+            for at, points in g['sections']]
 
 
 def _rotation(angles):
@@ -227,8 +248,16 @@ def _plane_cut(target, cut):
     return None
 
 
-def draft_components(program):
-    """Convex pieces and flags for every component of a compiled program."""
+def draft_components(program, solids=True, time_budget=None):
+    """Convex pieces, exact draft solids and flags for every component of a compiled program.
+
+    With manifold3d every primitive is also a closed mesh and every combine is evaluated, so
+    a body with cuts has exact extents and silhouette (item 'solid'); without it, or for a
+    component that depends on native faces, the convex pieces remain an upper bound.
+    time_budget (s) limits the exact solids; later components keep their convex pieces.
+    """
+    from .shape_solids import DraftSolids, available
+    builder = DraftSolids(time_budget) if solids and available() else None
     result, consumed = {}, {}
     retained_points = 0
     retained_piece_ids = set()
@@ -319,7 +348,12 @@ def draft_components(program):
             pieces, estimated = [], True
         # Only a plain box acts as a plane cut or an exact intersection mask.
         box = kind == 'rounded_prism' and g['corner_radius'] < 1e-9
-        result[name] = {'kind': kind, 'pieces': pieces, 'estimated': bool(estimated), 'box': bool(box)}
+        solid = builder.add(node) if builder is not None else None
+        if solid is not None:
+            # Booleans evaluated on meshes: the extents are those of the built part, not a bound.
+            estimated = False
+        result[name] = {'kind': kind, 'pieces': pieces, 'estimated': bool(estimated), 'box': bool(box),
+                        'solid': solid}
         point_counts[name] = sum(len(piece) for piece in pieces)
         # Consumed components stay in result, so shared arrays stay alive and ids cannot be reused.
         # Logical point counts remain separate: a later transform really allocates every copy.
@@ -337,7 +371,48 @@ def draft_components(program):
             consumed.update(dict.fromkeys(seeds[1:], name))
     for name, item in result.items():
         item['consumed_by'] = consumed.get(name)
-    return result
+    if builder is not None:
+        # Draft-wide facts travel with the components without being one of them.
+        meta = {'skins': builder.skins, 'contacts': builder.contacts, 'failed': builder.failed,
+                'timed_out': builder.timed_out, 'engine': 'manifold3d',
+                **({'contact_errors': builder.contact_errors} if getattr(builder, 'contact_errors', None) else {})}
+    else:
+        meta = {'skins': [], 'contacts': [], 'failed': {}, 'timed_out': False, 'engine': None}
+    return DraftResult(result, meta)
+
+
+class DraftResult(dict):
+    """The drafted components by name; .meta holds the skins and failures of the solid draft."""
+
+    def __init__(self, items, meta):
+        super().__init__(items)
+        self.meta = meta
+
+
+def item_bounds(item):
+    """Extents of a drafted component: its exact solid when there is one, else its convex pieces."""
+    solid = item.get('solid')
+    if solid is not None:
+        from .shape_solids import solid_bounds
+        bounds = solid_bounds(solid)
+        if bounds is not None:
+            return bounds
+        if item['kind'] == 'combine':
+            return None           # The Boolean leaves nothing.
+    return _bounds(item['pieces'])
+
+
+def item_triangles(item):
+    """(M, 3, 3) triangles of the exact draft solid of a component, or None."""
+    solid = item.get('solid')
+    if solid is None or solid.is_empty():
+        return None
+    cached = item.get('_triangles')
+    if cached is None:
+        from .shape_solids import mesh_arrays
+        vertices, triangles, _ = mesh_arrays(solid)
+        cached = item['_triangles'] = vertices[triangles]
+    return cached
 
 
 def _box_record(bounds):
@@ -353,17 +428,25 @@ def draft_extents(program, components=None):
     bodies, estimated, everything = {}, [], []
     for name, item in drafted.items():
         if item['consumed_by'] is None:
-            bounds = _bounds(item['pieces'])
+            bounds = item_bounds(item)
             bodies[name] = _box_record(bounds)
             if item['estimated']:
                 estimated.append(name)
             if bounds is not None:
-                everything.extend(item['pieces'])
-    overall = _bounds(everything)
-    return {'bbox': _box_record(overall),
-            'size': None if overall is None else [round(float(v), 2) for v in overall[1] - overall[0]],
-            'bodies': bodies, 'estimated': estimated,
-            'note': 'predicted mm [min_x,min_y,min_z,max_x,max_y,max_z]; estimated bodies are upper bounds'}
+                everything.extend([np.asarray(bounds[0]), np.asarray(bounds[1])])
+    overall = _bounds([np.vstack(everything)]) if everything else None
+    meta = getattr(drafted, 'meta', None) or {}
+    result = {'bbox': _box_record(overall),
+              'size': None if overall is None else [round(float(v), 2) for v in overall[1] - overall[0]],
+              'bodies': bodies, 'estimated': estimated,
+              'method': ('exact Booleans on meshes (manifold3d); curved faces sampled with 64 segments'
+                         if meta.get('engine') else 'convex pieces; cuts are not subtracted'),
+              'note': 'predicted mm [min_x,min_y,min_z,max_x,max_y,max_z]; estimated bodies are upper bounds'}
+    if meta.get('failed'):
+        result['solid_failures'] = dict(list(meta['failed'].items())[:8])
+    if meta.get('timed_out'):
+        result['solid_time_limit'] = True
+    return result
 
 
 def component_extents(program, names, components=None):
@@ -373,7 +456,7 @@ def component_extents(program, names, components=None):
         if name not in drafted:
             raise ProgramError('UNKNOWN_COMPONENT', f'Unknown component {name}')
         item = drafted[name]
-        result[name] = {'bbox': _box_record(_bounds(item['pieces'])), 'kind': item['kind'],
+        result[name] = {'bbox': _box_record(item_bounds(item)), 'kind': item['kind'],
                         **({'estimated': True} if item['estimated'] else {}),
                         **({'consumed_by': item['consumed_by']} if item['consumed_by'] else {})}
     return result
@@ -384,6 +467,14 @@ def project(points, view):
     return np.column_stack((points[:, AXES.index(ax)]*sx, points[:, AXES.index(ay)]*sy))
 
 
+def _projected(item, view):
+    """Projected triangles (M, 3, 2) of the exact draft solid of a component, or None."""
+    triangles = item_triangles(item)
+    if triangles is None:
+        return None
+    return project(triangles.reshape(-1, 3), view).reshape(-1, 3, 2)
+
+
 def silhouettes(drafted, view):
     """Projected outline of every resulting body in one view, as shapely geometry in mm."""
     from shapely.geometry import MultiPoint
@@ -392,13 +483,68 @@ def silhouettes(drafted, view):
         raise ProgramError('INVALID_VIEWS', 'Draft views are ' + ', '.join(VIEWS))
     result = {}
     for name, item in drafted.items():
-        if item['consumed_by'] is not None or not item['pieces']:
+        if item['consumed_by'] is not None:
             continue
-        hulls = [MultiPoint(project(piece, view)).convex_hull for piece in item['pieces']]
-        shape = unary_union([hull for hull in hulls if hull.area > 0])
-        if not shape.is_empty:
+        flat = _projected(item, view)
+        if flat is not None:
+            import shapely
+            polygons = shapely.polygons(np.concatenate([flat, flat[:, :1]], axis=1))
+            polygons = polygons[shapely.area(polygons) > 1e-12]
+            shape = shapely.union_all(polygons) if len(polygons) else None
+        elif item['pieces']:
+            hulls = [MultiPoint(project(piece, view)).convex_hull for piece in item['pieces']]
+            shape = unary_union([hull for hull in hulls if hull.area > 0])
+        else:
+            shape = None
+        if shape is not None and not shape.is_empty:
             result[name] = shape
     return result
+
+
+def outline_bounds(drafted, view):
+    """(min_x, min_y, max_x, max_y) in mm of all resulting bodies in one view, or None."""
+    from shapely.geometry import MultiPoint
+    if view not in VIEWS:
+        raise ProgramError('INVALID_VIEWS', 'Draft views are ' + ', '.join(VIEWS))
+    points = []
+    for item in drafted.values():
+        if item['consumed_by'] is not None:
+            continue
+        flat = _projected(item, view)
+        if flat is not None:
+            points.append(flat.reshape(-1, 2))
+        elif item['pieces']:
+            points.extend(project(piece, view) for piece in item['pieces']
+                          if MultiPoint(project(piece, view)).convex_hull.area > 0)
+    if not points:
+        return None
+    stacked = np.vstack(points)
+    low, high = stacked.min(axis=0), stacked.max(axis=0)
+    return float(low[0]), float(low[1]), float(high[0]), float(high[1])
+
+
+def _body_mask(item, view, frame, size):
+    """Filled silhouette of one body as a PIL L image, holes enclosed by it filled."""
+    from PIL import Image, ImageDraw
+    image = Image.new('L', (int(size[0]), int(size[1])), 0)
+    draw = ImageDraw.Draw(image)
+    flat = _projected(item, view)
+    if flat is not None:
+        scale, (left, top) = frame['px_per_mm'], frame['origin_px']
+        pixels = np.empty_like(flat)
+        pixels[..., 0] = left + flat[..., 0] * scale
+        pixels[..., 1] = top - flat[..., 1] * scale
+        for triangle in pixels:
+            draw.polygon([tuple(p) for p in triangle], fill=255, outline=255)
+    else:
+        from shapely.geometry import MultiPoint
+        from shapely.ops import unary_union
+        hulls = [MultiPoint(project(piece, view)).convex_hull for piece in item['pieces']]
+        shape = unary_union([hull for hull in hulls if hull.area > 0])
+        for polygon in _polygons(shape):
+            draw.polygon(to_pixels(polygon.exterior.coords, frame), fill=255)
+    from scipy.ndimage import binary_fill_holes
+    return binary_fill_holes(np.asarray(image) > 0)
 
 
 def _polygons(shape):
@@ -421,30 +567,36 @@ def to_pixels(points, frame):
 
 def render_view(drafted, view, path, size=800):
     """Write a draft silhouette image; returns the frame needed to convert pixels to mm."""
-    from PIL import Image, ImageDraw
-    from shapely.ops import unary_union
-    shapes = silhouettes(drafted, view)
-    if not shapes:
+    from PIL import Image
+    from scipy.ndimage import binary_erosion
+    bounds = outline_bounds(drafted, view)
+    if bounds is None:
         raise ProgramError('DRAFT_EMPTY', 'The program has no body with a predictable shape')
-    frame = raster_frame(unary_union(list(shapes.values())).bounds, size)
-    image = Image.new('RGB', (size, size), 'white')
-    draw = ImageDraw.Draw(image)
-    for index, (name, shape) in enumerate(shapes.items()):
-        for polygon in _polygons(shape):
-            draw.polygon(to_pixels(polygon.exterior.coords, frame), fill=COLORS[index % len(COLORS)],
-                         outline=(60, 60, 60))
+    frame = raster_frame(bounds, size)
+    canvas = np.full((size, size, 3), 255, np.uint8)
+    names = []
+    for name, item in drafted.items():
+        if item['consumed_by'] is not None or (item.get('solid') is None and not item['pieces']):
+            continue
+        mask = _body_mask(item, view, frame, (size, size))
+        if not mask.any():
+            continue
+        canvas[mask] = COLORS[len(names) % len(COLORS)]
+        canvas[mask & ~binary_erosion(mask)] = (60, 60, 60)
+        names.append(name)
+    if not names:
+        raise ProgramError('DRAFT_EMPTY', 'The program has no body with a predictable shape')
     Path(path).parent.mkdir(parents=True, exist_ok=True)
-    image.save(path)
+    Image.fromarray(canvas).save(path)
     return {'view': view, 'path': str(path), 'size_px': [size, size], **frame, 'kind': 'draft_silhouette',
-            'bodies': list(shapes)}
+            'bodies': names}
 
 
 def view_mask(drafted, view, frame, size):
     """Binary mask (numpy bool, rows from the top) of the model silhouette in a given pixel frame."""
-    from PIL import Image, ImageDraw
-    image = Image.new('L', (int(size[0]), int(size[1])), 0)
-    draw = ImageDraw.Draw(image)
-    for shape in silhouettes(drafted, view).values():
-        for polygon in _polygons(shape):
-            draw.polygon(to_pixels(polygon.exterior.coords, frame), fill=255)
-    return np.asarray(image) > 0
+    mask = np.zeros((int(size[1]), int(size[0])), bool)
+    for item in drafted.values():
+        if item['consumed_by'] is not None or (item.get('solid') is None and not item['pieces']):
+            continue
+        mask |= _body_mask(item, view, frame, size)
+    return mask

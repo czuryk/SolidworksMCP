@@ -20,10 +20,50 @@ def expert(name, why, **arguments):
     return action('expert_tools', why, action='call', name=name, arguments=arguments)
 
 
+def where(details):
+    """'TopBridges (line 75)': the component and program line an error names, for a hint."""
+    component = details.get('component') if isinstance(details.get('component'), str) else None
+    line = details.get('line') if isinstance(details.get('line'), int) else None
+    text = component or ''
+    if line:
+        text += (' ' if text else '') + f'(line {line})'
+    return text or 'the component'
+
+
+def program_actions(code, arguments, details):
+    """What to change in the shape program for its validation errors."""
+    place = where(details)
+    if code == 'SECTION_ORDER':
+        if details.get('kind') == 'revolve':
+            return [action('model_api_lookup', f'In {place} station {details.get("station")} goes below the previous '
+                           'height. Heights of an open revolve must not decrease; two stations at one height make a '
+                           'flat step. For an outline that turns back (a ring, a collar) pass closed=True: '
+                           'model.revolve(name, [(y0, r0), (y0, r1), (y1, r1), (y1, r0)], closed=True)',
+                           topic='model.revolve')]
+        return [action('model_api_lookup', f'In {place} section {details.get("station")} is not above the previous '
+                       'one. Sections of a loft need strictly increasing heights: spread them, or build the step '
+                       'from two components', topic='model.sectioned_solid')]
+    if code == 'INVALID_PROFILE':
+        if details.get('segments'):
+            first, second = details['segments']
+            return [action('model_api_lookup', f'Segments {first} and {second} of {place} cross at '
+                           f'{details.get("at")}: reorder the outline points so the outline does not cross itself '
+                           '(segment k runs from point k to point k+1), or split the shape into two components',
+                           topic='model.' + (details.get('kind') or 'prism'))]
+        return [action('model_api_lookup', f'Correct the outline of {place}', topic='model.' + (details.get('kind') or 'prism'))]
+    if code in {'PROGRAM_SYNTAX', 'PROGRAM_EXCEPTION'}:
+        return [action('model_api_lookup', f'Correct line {details.get("line")} of the program; constructors and '
+                       'their arguments are listed here', topic='index')]
+    return []
+
+
 def recovery_actions(code, tool=None, arguments=None, details=None):
     """Ordered actions for one error code; an empty list when there is no specific advice."""
     arguments, details = arguments or {}, details or {}
     document = arguments.get('document_path')
+    program = program_actions(code, arguments, details)
+    if program:
+        return program
     # A quarantine error names the journalled operation, not the request it rejected.
     operation = (details.get('unresolved_operation_id') or details.get('operation_id') or
                  (details.get('journal') or {}).get('operation_id'))
@@ -31,6 +71,21 @@ def recovery_actions(code, tool=None, arguments=None, details=None):
         return [action('model_api_lookup', 'Read the active budget. For a component limit, consolidate repetitions '
                        'with pattern or split genuinely independent parts. For draft expansion, reduce nested '
                        'patterns. Do not repeat an unchanged over-budget program.', topic='limits')]
+    if code == 'NATIVE_RECIPE_FAILED' and details.get('stage') == 'parametric_loft':
+        spans = [s for s in details.get('failing_spans') or [] if isinstance(s, dict)]
+        component = details.get('component') if isinstance(details.get('component'), str) else None
+        where = (f"between stations {spans[0].get('stations')} (at {spans[0].get('at')})" if spans
+                 else 'although every window of four neighbouring sections lofts')
+        actions = [action('model_api_lookup', f'The smooth loft {component or ""} fails {where}: spread these '
+                          "stations or smooth the change, use spans='linear' for the stretch, or spans='auto' to "
+                          'split it there', topic='model.sectioned_solid')]
+        if component:
+            preview = {'mode': 'preview', 'components': [component]}
+            if document:
+                preview['document_path'] = document
+            actions.append(action('execute_model_code', 'Build only this loft natively in a temporary part '
+                                  '(seconds) after correcting it', **preview))
+        return actions
     if code in {'NATIVE_BOOLEAN_FAILED', 'NATIVE_BOOLEAN_DISCONNECTED'} or (
             code == 'NATIVE_RECIPE_FAILED' and details.get('stage') == 'parametric_boolean'):
         return [action('model_api_lookup', 'Inspect input_order, resolved_order and connectivity diagnostics; '
@@ -43,7 +98,16 @@ def recovery_actions(code, tool=None, arguments=None, details=None):
                 expert('restart_solidworks', 'After the operation has returned, save recoverable work and restart '
                        'SolidWorks if its RPC connection is unavailable; never retry the failed mutation automatically')]
     if code == 'STALE_REVISION':
-        return [action('get_model_context', 'Read data.revision and repeat this call with it as expected_revision')]
+        actions = [action('get_model_context', 'Read data.revision and repeat this call with it as expected_revision')]
+        if details.get('document_dirty') and document:
+            # Keep the unsaved changes first; the revision read afterwards describes the saved part.
+            actions.insert(0, expert('save_document', 'The document also has unsaved changes: save them first '
+                                     '(or close it without saving to drop them)', filepath=document))
+        return actions
+    if code == 'DOCUMENT_DIRTY':
+        target = document or details.get('document')
+        return ([expert('save_document', 'Keeps the unsaved changes in the part', filepath=target)] if target else []) + [
+            action('get_model_context', 'Read data.revision of the saved part and repeat the call with it')]
     if code == 'IDEMPOTENCY_STATE_CHANGED':
         return [action('get_model_context', 'This exact request ran before and the document has changed since. '
                        'data.revision is the current state; to apply the request to it pass a new idempotency_key')]
@@ -108,10 +172,19 @@ def recovery_actions(code, tool=None, arguments=None, details=None):
                        'of that tube by 0.01 mm', **repeat)]
     if code == 'NATIVE_BODY_INVALID':
         faults = details.get('faults') or {}
-        names = [n for n in faults.get('components') or [] if isinstance(n, str)]
-        return [action('get_model_context', 'These components own the faulty faces; rebuild them differently '
-                       '(a loft, or a Boolean with nearly coincident faces) or revert the last edit',
-                       **({'components': names} if names else {}))]
+        names = [n for n in faults.get('involved_components') or faults.get('components') or [] if isinstance(n, str)]
+        where = '; '.join(p.get('text', '') for p in faults.get('planes') or [] if isinstance(p, dict))
+        contacts = [c for c in details.get('draft_contacts') or [] if isinstance(c, dict)]
+        why = ('These components meet at the faulty entities' + (f' (plane {where})' if where else '') +
+               (': the draft found their faces touching in one plane (draft_contacts)' if contacts else '') +
+               '; separate the faces by at least 0.01 mm or make the intersection transversal, or revert the last edit')
+        actions = [action('get_model_context', why, **({'components': names} if names else {}))]
+        if document:
+            actions.append(action('execute_model_code', 'Undo the last edit when it produced the invalid body',
+                                  mode='revert', document_path=document,
+                                  **({'expected_revision': arguments['expected_revision']}
+                                     if arguments.get('expected_revision') else {})))
+        return actions
     if code == 'COMPONENT_CONSUMED':
         names = [n for n in (details.get('component'), details.get('consumed_by')) if isinstance(n, str)]
         why = ('A consumed component has no body; address the component that consumed it'

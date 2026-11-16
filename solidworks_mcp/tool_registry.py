@@ -169,13 +169,11 @@ NEW_TOOLS = SHAPE_TOOLS + [
              "calibration": _object("bbox/two-point/mm-per-pixel calibration"),
              "placement": _object("Named image anchor and model placement", {
                  "image_anchor": {
-                     "oneOf": [
-                         {"type": "string", "enum": [
-                             "silhouette_bottom_center",
-                             "silhouette_bbox_center", "image_center",
-                             "centroid", "pixel_point"]},
-                         {"type": "array", "minItems": 2, "maxItems": 2,
-                          "items": {"type": "number"}}]},
+                     "type": "string", "enum": [
+                         "silhouette_bottom_center",
+                         "silhouette_bbox_center", "image_center",
+                         "centroid", "pixel_point"],
+                     "description": "pixel_point uses pixel_point [x, y]"},
                  "pixel_point": {"type": "array", "minItems": 2,
                                  "maxItems": 2,
                                  "items": {"type": "number"}},
@@ -416,6 +414,75 @@ NEW_TOOLS = SHAPE_TOOLS + [
              "save_path": {"type": "string"},
              "allow_unsaved_document": {"type": "boolean"}},
              ["graph_id", "nodes"])),
+    Tool(name="present_model",
+         description=(
+             'Turntable presentation for screen recording: frames the model so it fills the viewport '
+             'during the whole turn, gives it a 3D look (camera slightly above, SolidWorks perspective) '
+             'and turns it about its vertical axis in small even steps. action=prepare shows the first '
+             'frame only; start (default) frames and turns, reusing a prepared frame when nothing moved, '
+             'so the recording does not jump; stop answers at once, also while a turn runs, and ends it '
+             'after the current frame, as does Esc pressed in SolidWorks; restore returns the view saved '
+             'before the first presentation of the document. The speed is step_deg per delay_ms: the '
+             'default 0.5 degrees every 33 ms (30 frames per second, the rate of screen recorders) turns '
+             'once in about 24 s. A turn longer than the call answers RUNNING: collect it with '
+             'wait_operation; other CAD calls answer CAD_SESSION_BUSY meanwhile. Only the view changes: '
+             'geometry, display mode and the file stay as they are; planes and sketches stay hidden '
+             'until restore.'),
+         inputSchema={
+             "type": "object", "description": "Turntable presentation", "additionalProperties": False,
+             "required": [],
+             "properties": {
+                 "action": {"type": "string", "enum": ["start", "prepare", "stop", "restore"],
+                            "default": "start"},
+                 "document_path": {"type": "string",
+                                   "description": "Saved part or assembly to present; it is activated or "
+                                                  "opened first. Default: the active document"},
+                 "degrees": {"type": "number", "exclusiveMinimum": 0, "maximum": 3600, "default": 360,
+                             "description": "Total turn; 720 turns twice"},
+                 "step_deg": {"type": "number", "minimum": 0.05, "maximum": 10, "default": 0.5,
+                              "description": "Angle per frame"},
+                 "delay_ms": {"type": "number", "minimum": 0, "maximum": 1000, "default": 33,
+                              "description": "Time from one frame to the next, drawing included (a frame "
+                                             "usually takes 10-25 ms to draw). A slower "
+                                             "frame is followed at once with the same step, so the turn "
+                                             "takes longer; 0 draws as fast as SolidWorks can"},
+                 "direction": {"type": "string", "enum": ["clockwise", "counterclockwise"],
+                               "default": "clockwise",
+                               "description": "Turn of the model seen from above; clockwise moves its front "
+                                              "to the left of the screen"},
+                 "start_yaw_deg": {"type": "number", "minimum": -3600, "maximum": 3600, "default": 25,
+                                   "description": "Camera azimuth of the first frame: 0 is the front view "
+                                                  "(from +Z when Y is up, from -Y when Z is up), 90 looks "
+                                                  "from +X"},
+                 "elevation_deg": {"type": "number", "minimum": -60, "maximum": 60, "default": 12,
+                                   "description": "Camera height above the horizontal plane of the model; "
+                                                  "negative looks from below"},
+                 "perspective": {"type": "boolean", "default": True,
+                                 "description": "SolidWorks perspective view; false keeps it orthographic"},
+                 "perspective_distance": {"type": "number", "minimum": 1, "maximum": 50, "default": 3,
+                                          "description": "Observer distance in object sizes as in "
+                                                         "SolidWorks View > Display > Perspective (3 is its "
+                                                         "default; larger is flatter)"},
+                 "fill": {"type": "number", "minimum": 0.3, "maximum": 0.98, "default": 0.9,
+                          "description": "Largest share of the viewport width or height the bounding boxes "
+                                         "of the bodies take at any moment of the turn"},
+                 "up_axis": {"type": "string", "enum": ["y", "z"], "default": "y",
+                             "description": "Vertical axis of the model: y (this server's convention) or z "
+                                            "(Z-up imports)"},
+                 "pivot": {"type": "string", "enum": ["center", "origin"], "default": "center",
+                           "description": "Turn axis through the centre of the visible bodies or through "
+                                          "the model origin"},
+                 "pivot_mm": {"type": "array", "items": {"type": "number"}, "minItems": 3, "maxItems": 3,
+                              "description": "A point of the turn axis [x, y, z] in model mm instead of "
+                                             "pivot, e.g. the axis of a main body when parts stick out to "
+                                             "one side; its height along the axis is ignored"},
+                 "hold_before_sec": {"type": "number", "minimum": 0, "maximum": 30, "default": 2,
+                                     "description": "Still first frame before the turn"},
+                 "hold_after_sec": {"type": "number", "minimum": 0, "maximum": 30, "default": 2,
+                                    "description": "Still last frame after the turn"},
+                 "hide_helpers": {"type": "boolean", "default": True,
+                                  "description": "Hide planes, sketches, axes and origins; restore shows "
+                                                 "them again"}}}),
 ]
 
 
@@ -429,7 +496,7 @@ MUTATING_TOOLS = {
     "fillet_edges", "chamfer_edges", "revolve_boss", "shell", "reference_plane",
     "reference_axis", "linear_pattern", "circular_pattern", "mirror_feature",
     "delete_feature", "rename_feature", "show_body", "hide_body", "rename_body",
-    "set_body_transparency", "set_body_color", "set_units", "execute_python",
+    "set_body_transparency", "set_body_color", "set_face_colors", "set_units", "execute_python",
     "execute_python_async", "fix_freeze_bar", "close_sketch", "export_file",
 } | (NEW_TOOL_NAMES - {"analyze_sketch_dof", "get_session_metrics",
                        "get_capabilities", "export_sketch_geometry",
@@ -437,7 +504,9 @@ MUTATING_TOOLS = {
                        "compare_sketch_to_reference", "compare_sketch_to_image",
                        "compare_body_silhouette_to_image"})
 MUTATING_TOOLS -= {"get_model_context", "model_api_lookup", "measure_reference", "compare_reference",
-                   "inspect_model"}
+                   "inspect_model", "compare_mesh", "section_reference", "probe_reference",
+                   # Camera only: no receipt, no document snapshot, never saved.
+                   "present_model"}
 
 FIRST_GEOMETRY_TOOLS = {
     "create_sketch", "create_sketch_on_face", "sketch_contour",
@@ -479,7 +548,8 @@ def dispatch_new_tool(automation, name: str, arguments: Dict[str, Any]):
     presentation = {}
     if name in SHAPE_TOOL_NAMES:
         # Presentation options shape the answer; they never reach the service.
-        options = ('verbose', 'detail', 'components') if name == 'get_model_context' else ('verbose',)
+        options = (('verbose', 'detail', 'components') if name == 'get_model_context' else
+                   ('verbose', 'bodies') if name == 'inspect_model' else ('verbose',))
         presentation = {key: arguments.pop(key) for key in options if key in arguments}
         if presentation.get('detail', 'summary') not in {'summary', 'full'}:
             return automation._error("INVALID_ARGUMENTS", "detail must be summary or full")

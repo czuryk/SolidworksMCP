@@ -148,9 +148,10 @@ def measure_reference(image_path, queries, projection='unknown', calibration=Non
         if 'color' in q and (not isinstance(q['color'], list) or len(q['color']) != 3 or
                              any(not isinstance(x, int) or isinstance(x, bool) or not 0 <= x <= 255 for x in q['color'])):
             raise ProgramError('INVALID_REFERENCE_QUERY', 'color must contain three RGB bytes')
-        if 'color_tolerance' in q and ('color' not in q or not isinstance(q['color_tolerance'], int) or
+        if 'color_tolerance' in q and (not isinstance(q['color_tolerance'], int) or
                                        isinstance(q['color_tolerance'], bool) or not 4 <= q['color_tolerance'] <= 120):
-            raise ProgramError('INVALID_REFERENCE_QUERY', 'color_tolerance is an integer from 4 to 120 and needs color')
+            raise ProgramError('INVALID_REFERENCE_QUERY', 'color_tolerance is an integer from 4 to 120',
+                               query=q.get('id'), value=q['color_tolerance'])
         if not isinstance(q['id'], str) or not q['id'] or len(q['id']) > 80 or q['id'] in ids:
             raise ProgramError('INVALID_REFERENCE_QUERY', 'Query IDs must be unique nonempty strings, at most 80 characters')
         ids.add(q['id'])
@@ -182,11 +183,14 @@ def measure_reference(image_path, queries, projection='unknown', calibration=Non
     coloured = {}
     for index, q in enumerate(queries):
         roi = q['region']; kind = q['kind']; warnings = []
+        # A client may send the documented default with every query: it only applies to color.
+        ignored = ['color_tolerance'] if 'color_tolerance' in q and 'color' not in q else []
         # A colour query measures the pixels of that colour instead of everything off the background.
         masks = (_colour_masks(image, q['color'], q.get('color_tolerance', 30), coloured) if 'color' in q
                  else entry['masks'])
         result = {'id': q['id'], 'kind': kind, 'region_px': roi,
-                  'visibility': q.get('visibility', 'visible'), 'confidence': 'unknown'}
+                  'visibility': q.get('visibility', 'visible'), 'confidence': 'unknown',
+                  **({'ignored': ignored} if ignored else {})}
         reason = None
         if result['visibility'] != 'visible':
             reason = 'OCCLUDED_OR_UNKNOWN_BOUNDARY'

@@ -70,7 +70,16 @@ class BodyRelationTests(unittest.TestCase):
 
     def test_gap_interval_contact_and_unrounded_value(self):
         self.assertTrue(self.measure(query={'min_clearance_mm': .2, 'max_clearance_mm': .3})['clearance_check']['passed'])
-        self.assertFalse(self.measure(.30001, query={'max_clearance_mm': .3})['clearance_check']['passed'])
+        # ClosestDistance is good to about 1e-4 mm: a value within 1e-3 mm of a limit meets it, flagged.
+        near = self.measure(.30001, query={'max_clearance_mm': .3})['clearance_check']
+        self.assertTrue(near['passed'])
+        self.assertTrue(near['within_numeric_tolerance'])
+        self.assertEqual(near['raw_mm'], .30001)
+        ankle = self.measure(.199769, query={'min_clearance_mm': .2})['clearance_check']
+        self.assertTrue(ankle['passed'])
+        self.assertFalse(self.measure(.302, query={'max_clearance_mm': .3})['clearance_check']['passed'])
+        self.assertNotIn('within_numeric_tolerance',
+                         self.measure(query={'min_clearance_mm': .2, 'max_clearance_mm': .3})['clearance_check'])
         result = self.measure(.000002)
         self.assertEqual(result['relation'], 'CONTACT_OR_NEAR')
         self.assertEqual(result['clearance_mm'], .000002)

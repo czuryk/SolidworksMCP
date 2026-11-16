@@ -165,8 +165,8 @@ The `callable()`-on-COM antipattern, or calling a **property** as a method
 this only bites in your own `execute_python`.
 
 ### `get_document_info` / `list_open_documents` behave oddly
-Check the running server version and `server.code_changed_since_start`. Update your
-installed server checkout and reconnect the MCP client to load the new code.
+Should be fixed in the current server. If not, you're on an old build — rebuild
+from `D:\Service\Solidworks-MCP`.
 
 ### Deleted a feature but its sketch is orphaned
 `delete_feature` without absorbing. → `delete_feature(name, delete_absorbed=true)`
@@ -227,9 +227,22 @@ dimension's driving state/value, no active sketch, and clean reopen. Use the
 scoped watchdog only as recovery evidence, not as the normal dimensioning path.
 
 ### Operation exceeds the MCP request timeout
-→ Nothing to do: every tool call waits at most 45 s and then answers
-`status: RUNNING` with an `operation_id`. Call `wait_operation(operation_id)`
-until it returns the original result. Do not retry and do not reconcile.
+→ Nothing to do: a tool call waits as long as its MCP client allows
+(`get_executor_status`: `client.transport`) and then answers `status: RUNNING`
+with an `operation_id`. Call `wait_operation(operation_id)` until it returns the
+original result. Do not retry and do not reconcile. Through the Claude desktop app
+bridge (`local-agent-mode-*`) a call waits at most 45 s: do not raise `wait_sec` or
+`execution_timeout_sec` there, the bridge cuts a call at 60 s ("Request timed out")
+whatever the progress and restarts the MCP server. On this machine the server stays
+registered in the desktop app (the user's choice), so long builds and exports are
+always collected with `wait_operation`; a client named `claude-code` would wait up to
+10 minutes per call.
+
+### "Request timed out", then `OUTCOME_UNKNOWN` / `MCP_OWNER_PROCESS_EXITED`
+→ The client cut a long call and restarted the server while an operation ran; the
+session is quarantined. Save or close user documents, then `expert_tools` →
+`restart_solidworks` and `reconcile_session(operation_id)`. Read the current state
+before the next edit; the orphaned operation is never replayed.
 
 ### `SOLIDWORKS_MEMORY_HIGH` warning, or a "critically low on committed memory" dialog
 → SolidWorks keeps memory from every rebuild of a long session. Save, then run
@@ -238,9 +251,37 @@ tool call with `document_path` opens the part.
 `get_executor_status` shows `memory` without touching COM.
 
 ### `STALE_REVISION`
-→ The part changed since the revision was read: another edit, a revert or a
-manual save. Read `get_model_context` and repeat with its `revision`. Opening
-the part under another spelling of its path does not change the revision.
+→ The program, its parameters, the features or the solids changed since the
+revision was read: another edit, a revert, a manual change. Turning the view,
+changing the display or reopening the part does not change it. Read
+`get_model_context` and repeat with its `revision`; `current_revision` in the
+error is the same value. With `document_dirty: true` the change is not saved:
+ask the user whether to keep it (`expert_tools` → `save_document`, then
+`get_model_context`) or to drop it (close without saving).
+
+### `DOCUMENT_DIRTY`
+→ An edit saves a part whose unsaved changes are only view or display
+(`auto_saved` in its answer). `DOCUMENT_DIRTY` remains for features changed by
+hand (`reason: FEATURE_INVENTORY_CHANGED`), a part without a program, and
+`export_model`: follow `recommended_actions` (save, then read the revision).
+
+### `NEAR_COINCIDENT_CUT` in analyze
+→ A face of the named cutter stops `gap_mm` short of a parallel face of the body:
+the built body keeps a skin that thin (a 0.07 mm film once survived to the
+printability check) or fails. Extend the cutter past the face, e.g. widen a
+window cutter so it leaves through the sloped side.
+
+### Printability reports a wall of a few hundredths of a millimetre
+→ Walls are measured along the B-rep normals and 0.1 mm away from face edges, so
+a wedge where a groove meets a sloped face counts as `sharp_edge_area_mm2`, not
+as a wall. A remaining thin spot with `facing_cos` near 1 is a real thin wall:
+probe the exported STL there before changing the model. Intended relief:
+`printability={"accept": [{"body": ..., "min_mm": 0.3}]}`.
+
+### `stable: false` though the model stands on all feet
+→ A foot kept a print clearance above the plate is not counted:
+`near_resting_bodies` lists it with its gap. Pass
+`printability={"contact_tolerance_mm": <gap + 0.05>}` to count it.
 
 ### `NATIVE_REBUILD_FAILED` after an edit or a parameter change
 → The edit was rolled back. `details.features` lists the failing native features

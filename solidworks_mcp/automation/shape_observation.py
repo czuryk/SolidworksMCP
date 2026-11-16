@@ -13,7 +13,7 @@ from pathlib import Path
 from PIL import Image
 
 from ..shape_program import ProgramError
-from .com_utils import com_get, typed, array_r8, resolve_solidworks_constant, command_scope
+from .com_utils import com_get, typed, array_r8, resolve_solidworks_constant, command_scope, read_scope
 from .shape_parametric import read_record, observed_revision
 
 
@@ -66,13 +66,68 @@ def geometry_state(doc):
             'update_stamp': int(com_get(doc, 'GetUpdateStamp'))}
 
 
+FINGERPRINT_CACHE_SIZE = 16
+_fingerprints = {}
+
+
+def body_fingerprints(doc):
+    """{body name: [faces, exact extents, volume, area]} of every solid body, rounded below noise.
+
+    None when the document offers no bodies to read (a test double, an empty part): the caller
+    then falls back to the native update stamp.
+    """
+    from .model_inspection import exact_bbox
+    try:
+        bodies = doc.GetBodies2(0, False)
+    except Exception:
+        return None
+    result = {}
+    for body in list(bodies or []):
+        native = typed(body, 'IBody2')
+        props = native.GetMassProperties(1000.0)
+        box = exact_bbox(body)
+        # Seven significant digits sit far above the round-off of a regenerated B-rep.
+        result[str(com_get(body, 'Name'))] = [
+            int(com_get(body, 'GetFaceCount')), [round(v, 4) for v in box['min'] + box['max']],
+            float('%.7g' % (float(props[3]) * 1e9)), float('%.7g' % (float(props[4]) * 1e6)),
+            [round(float(v) * 1000, 4) for v in props[:3]]]
+    return result
+
+
+def content_state(doc):
+    """What a revision describes: path, configuration, feature count and the solids themselves.
+
+    Without readable bodies the native update stamp stands for the geometry.
+    """
+    state = geometry_state(doc)
+    content = {'path': state['path'], 'configuration': state['configuration'],
+               'feature_count': com_get(doc, 'GetFeatureCount')}
+    path = Path(state['path'])
+    # The saved bytes only key the cache: a part replaced on disk and reopened is measured again.
+    saved = hashlib.sha256(path.read_bytes()).hexdigest() if path.is_file() else None
+    key = (state['path'].lower(), state['configuration'], state['update_stamp'], content['feature_count'],
+           bool(com_get(doc, 'GetSaveFlag', default=False)), saved)
+    fingerprints = _fingerprints.get(key)
+    if fingerprints is None:
+        try:
+            fingerprints = body_fingerprints(doc)
+        except Exception:
+            fingerprints = None
+        if fingerprints is not None:
+            _fingerprints[key] = fingerprints
+            while len(_fingerprints) > FINGERPRINT_CACHE_SIZE:
+                del _fingerprints[next(iter(_fingerprints))]
+    if fingerprints is None:
+        content['update_stamp'] = state['update_stamp']
+    else:
+        content['bodies'] = fingerprints
+    return content
+
+
 def document_revision(doc, record=None):
     if record:
         return observed_revision(doc, record)
-    state = geometry_state(doc)
-    path = Path(state['path'])
-    state['saved_file_sha256'] = hashlib.sha256(path.read_bytes()).hexdigest() if path.is_file() else None
-    return hashlib.sha256(json.dumps(state, sort_keys=True).encode()).hexdigest()
+    return hashlib.sha256(json.dumps(content_state(doc), sort_keys=True).encode()).hexdigest()
 
 
 def require_target(automation, document_path, expected_revision):
@@ -82,22 +137,36 @@ def require_target(automation, document_path, expected_revision):
     doc, error = automation.get_active_doc()
     if error:
         raise ProgramError('NO_ACTIVE_DOCUMENT', error.get('message', 'No active document'))
-    if canonical_path(automation._get_doc_path(doc)) != canonical_path(document_path):
-        raise ProgramError('DOCUMENT_MISMATCH', 'The active document does not match the requested path')
-    if int(com_get(doc, 'GetType')) != 1:
-        raise ProgramError('PART_REQUIRED', 'Shape observation currently supports native part documents')
-    record = read_record(doc)
-    revision = document_revision(doc, record)
-    if revision != expected_revision:
-        raise ProgramError('STALE_REVISION', 'The model changed; retrieve a fresh get_model_context')
-    if record:
-        from .shape_placement import require_placement_ready
-        require_placement_ready(doc,record['native'].get('placement_features',{}))
-        from .shape_anchor import validate_anchors
-        if any(c.get('native_anchor') for c in record['native']['components'].values()):
-            with command_scope(automation.app):
+    # The reads are batched: outside a command scope each costs 0.1-0.4 s on a large part.
+    with read_scope(automation):
+        if canonical_path(automation._get_doc_path(doc)) != canonical_path(document_path):
+            raise ProgramError('DOCUMENT_MISMATCH', 'The active document does not match the requested path')
+        if int(com_get(doc, 'GetType')) != 1:
+            raise ProgramError('PART_REQUIRED', 'Shape observation currently supports native part documents')
+        record = read_record(doc)
+        revision = document_revision(doc, record)
+        if revision != expected_revision:
+            raise stale_revision(doc, record, 'The model changed; retrieve a fresh get_model_context')
+        if record:
+            from .shape_placement import require_placement_ready
+            require_placement_ready(doc,record['native'].get('placement_features',{}))
+            from .shape_anchor import validate_anchors
+            if any(c.get('native_anchor') for c in record['native']['components'].values()):
                 validate_anchors(automation,doc,record['native']['components'])
     return doc, record, revision
+
+
+def stale_revision(doc, record, message):
+    """STALE_REVISION that also says whether the live document is unsaved: one diagnosis, not two."""
+    details = {}
+    try:
+        dirty = bool(com_get(doc, 'GetSaveFlag'))
+        details['document_dirty'] = dirty
+        if dirty:
+            message += '; the document also has unsaved changes'
+    except Exception:
+        pass
+    return ProgramError('STALE_REVISION', message, **details)
 
 
 def ensure_unchanged(automation, doc, state):
@@ -122,6 +191,9 @@ def require_full_model_view(doc):
         raise ProgramError('ACTIVE_SECTION_VIEW', 'Full-model observation requires the current section view to be turned off')
     if com_get(doc, 'GetActiveSketch2') is not None:
         raise ProgramError('ACTIVE_SKETCH', 'Close the active sketch before observing the solid model')
+
+
+SURFACE_TYPE_FACE_LIMIT = 5000
 
 
 def collect_facts(automation, doc, record, components=None, revision=None):
@@ -188,14 +260,15 @@ def collect_facts(automation, doc, record, components=None, revision=None):
         # This is diagnostic evidence, not an automatic likeness verdict.
         surfaces = {}
         faces = com_get(body, 'GetFaces') or []
-        if len(faces) <= 128:
+        if len(faces) <= SURFACE_TYPE_FACE_LIMIT:
+            # Two reads per face; inside the command scope of the callers a 1200-face body takes ~1 s.
             for face in faces:
                 surface = com_get(face, 'GetSurface')
                 kind = surface_names.get(int(com_get(surface, 'Identity')), 'other')
                 surfaces[kind] = surfaces.get(kind, 0)+1
             info['surface_types'] = surfaces
         else:
-            info['surface_types'] = {'status': 'SKIPPED_FACE_BUDGET', 'limit': 128}
+            info['surface_types'] = {'status': 'SKIPPED_FACE_BUDGET', 'limit': SURFACE_TYPE_FACE_LIMIT}
         facts.append(info)
         cached[name] = copy.deepcopy(info)
     if cache_key:
@@ -205,6 +278,34 @@ def collect_facts(automation, doc, record, components=None, revision=None):
     bbox = {'min': [min(b['bbox']['min'][i] for b in facts) for i in range(3)],
             'max': [max(b['bbox']['max'][i] for b in facts) for i in range(3)]}
     return facts, bbox, signature
+
+
+def framed_extents(automation, doc, facts, bbox):
+    """Facts and frame box with exact extents (robust_bbox) instead of the approximate GetBodyBox.
+
+    The approximate box of a loft overstated it by up to 7 mm (+-17.3 instead of +-9.8), and the
+    views came out small. When an extent cannot be read the approximate box stays, marked as such.
+    """
+    try:
+        from .model_inspection import body_extents, overall_method
+        by_name = {str(com_get(b, 'Name')): b for b in automation._get_solid_bodies(doc)}
+        wanted = {fact['name']: by_name[fact['name']] for fact in facts if fact.get('name') in by_name}
+        extents = body_extents(automation, doc, wanted)
+        if not facts or any(fact.get('name') not in extents for fact in facts):
+            return facts, bbox, 'native_approximate_GetBodyBox'
+        framed = []
+        for fact in facts:
+            box = extents[fact['name']][0]
+            framed.append({**fact, 'bbox': {k: [round(v, 4) for v in box[k]] for k in ('min', 'max')},
+                           'dimensions_mm': [round(b - a, 4) for a, b in zip(box['min'], box['max'])]})
+        overall = {'min': [min(f['bbox']['min'][i] for f in framed) for i in range(3)],
+                   'max': [max(f['bbox']['max'][i] for f in framed) for i in range(3)]}
+        return framed, overall, overall_method([extents[fact['name']][1] for fact in facts])
+    except Exception as exc:
+        from .com_utils import is_rpc_disconnect
+        if is_rpc_disconnect(exc):
+            raise
+        return facts, bbox, 'native_approximate_GetBodyBox'
 
 
 STANDARD_VIEWS = ('front', 'back', 'left', 'right', 'top', 'bottom', 'isometric')
@@ -280,6 +381,7 @@ def _observe_bound(automation, target, doc, record, revision, components,
     state = geometry_state(doc)
     require_full_model_view(doc)
     facts, bbox, signature = collect_facts(automation, doc, record, components, revision)
+    facts, bbox, bbox_method = framed_extents(automation, doc, facts, bbox)
     section_facts = measure_sections(automation, doc, record, sections)
     ensure_unchanged(automation, doc, state)
     facts_done = time.monotonic()
@@ -392,7 +494,7 @@ def _observe_bound(automation, target, doc, record, revision, components,
     return {'document': state['path'], 'revision': revision, 'configuration': state['configuration'],
             'update_stamp': state['update_stamp'], 'components': components, 'bodies': facts,
             'directory': str(target if flat else run_dir),
-            'bbox_mm': bbox, 'bbox_method': 'native_approximate_GetBodyBox',
+            'bbox_mm': bbox, 'bbox_method': bbox_method,
             'images': frames, 'sections': section_facts, 'camera_restored': True,
             'timings_sec': {'target_and_facts': round(facts_done-started,3),
                             'camera_capture_restore': round(time.monotonic()-facts_done,3)},

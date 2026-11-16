@@ -16,7 +16,7 @@ from pathlib import Path
 import numpy as np
 
 from .reference_measure import _load, _number
-from .shape_draft import VIEWS, silhouettes, view_mask
+from .shape_draft import VIEWS, outline_bounds, view_mask
 from .shape_program import ProgramError
 
 
@@ -30,29 +30,37 @@ OPPOSITE = {'front': 'back', 'back': 'front', 'right': 'left', 'left': 'right', 
 
 
 class DraftSilhouette:
-    """Silhouette predicted from the shape program; cuts are not subtracted."""
+    """Silhouette predicted from the shape program: exact Booleans when the draft has solids."""
 
-    method = ('draft silhouette of the shape program against the filled image foreground; x is measured '
-              'from the alignment axis, positive to the right of the image; cuts are not subtracted')
     kind = 'draft'
 
     def __init__(self, drafted):
         self.drafted = drafted
+        exact = bool((getattr(drafted, 'meta', None) or {}).get('engine'))
+        self.method = ('draft silhouette of the shape program against the filled image foreground; x is measured '
+                       'from the alignment axis, positive to the right of the image; ' +
+                       ('cuts are subtracted (Booleans on meshes); bodies listed as estimated are upper bounds'
+                        if exact else 'cuts are not subtracted'))
 
     def bounds(self, view):
-        from shapely.ops import unary_union
-        shapes = silhouettes(self.drafted, view)
-        if not shapes:
+        bounds = outline_bounds(self.drafted, view)
+        if bounds is None:
             raise ProgramError('DRAFT_EMPTY', 'The program has no body with a predictable shape')
-        return unary_union(list(shapes.values())).bounds          # min_x, min_y, max_x, max_y in mm
+        return bounds          # min_x, min_y, max_x, max_y in mm
 
     def mask(self, view, frame, size):
         return view_mask(self.drafted, view, frame, size)
 
 
-def _model_mask(source, view, box, scale, align, size):
-    """Model silhouette rasterised in the pixel grid of the reference; returns (mask, frame, bounds)."""
+def _model_mask(source, view, box, scale, align, size, frame=None):
+    """Model silhouette rasterised in the pixel grid of the reference; returns (mask, frame, bounds).
+
+    frame: the pixel frame of a reference rendered from a mesh in model coordinates; the model
+    is then drawn in that same frame, without any alignment.
+    """
     bounds = source.bounds(view)
+    if frame is not None:
+        return source.mask(view, frame, size), frame, bounds
     left, top, right, bottom = box
     scale = scale or (bottom - top) / (bounds[3] - bounds[1])
     center = 0. if align == 'origin' else (bounds[0] + bounds[2]) / 2
@@ -73,8 +81,12 @@ def _bbox(mask):
 
 
 def compare_reference(image_path, drafted, view='front', height_mm=None, levels=24, tolerance_mm=1.5,
-                      align='bbox', background=None, threshold=32, directory=None):
-    """drafted: the draft components of a program, or a silhouette source with bounds() and mask()."""
+                      align='bbox', background=None, threshold=32, directory=None, frames=None):
+    """drafted: the draft components of a program, or a silhouette source with bounds() and mask().
+
+    frames: {view: pixel frame} of a reference silhouette rendered from a mesh in model
+    coordinates (and of its opposite view); both silhouettes then share that frame exactly.
+    """
     source = DraftSilhouette(drafted) if isinstance(drafted, dict) else drafted
     if view not in VIEWS:
         raise ProgramError('INVALID_VIEWS', 'view is one of ' + ', '.join(VIEWS))
@@ -104,13 +116,14 @@ def compare_reference(image_path, drafted, view='front', height_mm=None, levels=
     size = (reference.shape[1], reference.shape[0])
     # Scale: the reference silhouette is height_mm tall; without it, as tall as the model.
     fixed_scale = (bottom - top) / height_mm if height_mm else None
-    model, frame, model_bounds = _model_mask(source, view, box, fixed_scale, align, size)
+    frames = frames or {}
+    model, frame, model_bounds = _model_mask(source, view, box, fixed_scale, align, size, frames.get(view))
     model_width, model_height = model_bounds[2] - model_bounds[0], model_bounds[3] - model_bounds[1]
     scale = frame['px_per_mm']
     iou = _iou(reference, model)
     # A side reference is easily drawn from the other side: say so instead of reporting noise.
     opposite = None
-    other, _, _ = _model_mask(source, OPPOSITE[view], box, fixed_scale, align, size)
+    other, _, _ = _model_mask(source, OPPOSITE[view], box, fixed_scale, align, size, frames.get(OPPOSITE[view]))
     other_iou = _iou(reference, other)
     if other_iou > iou + .03:
         opposite = {'view': OPPOSITE[view], 'iou': round(other_iou, 4)}
@@ -168,8 +181,8 @@ def compare_reference(image_path, drafted, view='front', height_mm=None, levels=
         'view': view, 'source': source.kind, 'reference': {'path': str(Path(image_path)), 'sha256': entry['sha256'],
                                     'size_px': [reference.shape[1], reference.shape[0]], 'bbox_px': list(box)},
         'scale_mm_per_px': round(1 / scale, 5),
-        'scale_source': 'height_mm' if height_mm else 'model_height',
-        'align': align, 'iou': round(iou, 4),
+        'scale_source': 'reference_mesh' if frames else ('height_mm' if height_mm else 'model_height'),
+        'align': 'model_coordinates' if frames else align, 'iou': round(iou, 4),
         **({'opposite_view': opposite} if opposite else {}),
         'reference_size_mm': reference_size, 'model_size_mm': model_size,
         'delta_size_mm': [round(model_size[0] - reference_size[0], 2), round(model_size[1] - reference_size[1], 2)],

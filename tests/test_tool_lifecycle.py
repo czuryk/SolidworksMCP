@@ -74,7 +74,9 @@ class ToolLifecycleTests(unittest.TestCase):
         self.assertIn('native', public['compare_reference'].description)
         self.assertIn('color', public['measure_reference'].description)
         self.assertIn('memory', public['get_executor_status'].description)
-        self.assertEqual(len(public), 13)
+        self.assertIn('reference 3D mesh', public['compare_mesh'].description)
+        self.assertIn('COM-free', public['probe_reference'].description)
+        self.assertEqual(len(public), 16)   # probe_reference joined the main tools (6.32.0)
 
     def test_lookup_matches_python_argument_kinds_and_defaults(self):
         for name, text in API['constructors'].items():

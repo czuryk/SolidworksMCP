@@ -1,5 +1,5 @@
 {
-  "server_version": "6.30.0rc1",
+  "server_version": "6.33.0rc1",
   "default_profile": [
     "get_model_context",
     "model_api_lookup",
@@ -9,6 +9,9 @@
     "compare_reference",
     "inspect_model",
     "export_model",
+    "compare_mesh",
+    "section_reference",
+    "probe_reference",
     "get_request_status",
     "wait_operation",
     "get_executor_status",
@@ -87,7 +90,7 @@
           "execution_timeout_sec": {
             "type": "number",
             "exclusiveMinimum": 0,
-            "maximum": 45.0,
+            "maximum": 1200.0,
             "description": "How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result."
           },
           "idempotency_key": {
@@ -228,7 +231,7 @@
           "execution_timeout_sec": {
             "type": "number",
             "exclusiveMinimum": 0,
-            "maximum": 45.0,
+            "maximum": 1200.0,
             "description": "How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result."
           },
           "idempotency_key": {
@@ -359,7 +362,7 @@
           "execution_timeout_sec": {
             "type": "number",
             "exclusiveMinimum": 0,
-            "maximum": 45.0,
+            "maximum": 1200.0,
             "description": "How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result."
           },
           "idempotency_key": {
@@ -397,7 +400,7 @@
           "execution_timeout_sec": {
             "type": "number",
             "exclusiveMinimum": 0,
-            "maximum": 45.0,
+            "maximum": 1200.0,
             "description": "How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result."
           }
         },
@@ -423,7 +426,7 @@
           "execution_timeout_sec": {
             "type": "number",
             "exclusiveMinimum": 0,
-            "maximum": 45.0,
+            "maximum": 1200.0,
             "description": "How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result."
           }
         },
@@ -488,7 +491,7 @@
           "execution_timeout_sec": {
             "type": "number",
             "exclusiveMinimum": 0,
-            "maximum": 45.0,
+            "maximum": 1200.0,
             "description": "How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result."
           },
           "idempotency_key": {
@@ -531,7 +534,7 @@
           "execution_timeout_sec": {
             "type": "number",
             "exclusiveMinimum": 0,
-            "maximum": 45.0,
+            "maximum": 1200.0,
             "description": "How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result."
           }
         },
@@ -613,7 +616,7 @@
           "execution_timeout_sec": {
             "type": "number",
             "exclusiveMinimum": 0,
-            "maximum": 45.0,
+            "maximum": 1200.0,
             "description": "How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result."
           },
           "idempotency_key": {
@@ -674,7 +677,7 @@
           "execution_timeout_sec": {
             "type": "number",
             "exclusiveMinimum": 0,
-            "maximum": 45.0,
+            "maximum": 1200.0,
             "description": "How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result."
           },
           "idempotency_key": {
@@ -728,7 +731,7 @@
           "execution_timeout_sec": {
             "type": "number",
             "exclusiveMinimum": 0,
-            "maximum": 45.0,
+            "maximum": 1200.0,
             "description": "How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result."
           },
           "idempotency_key": {
@@ -835,7 +838,7 @@
           "execution_timeout_sec": {
             "type": "number",
             "exclusiveMinimum": 0,
-            "maximum": 45.0,
+            "maximum": 1200.0,
             "description": "How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result."
           }
         },
@@ -846,15 +849,303 @@
         "additionalProperties": true
       }
     },
+    "compare_mesh": {
+      "name": "compare_mesh",
+      "description": "Compare the built bodies with a reference 3D mesh (STL/OBJ/PLY) both ways in model mm: mean/p95/max distance and clusters beyond tolerance_mm (MODEL_OUTSIDE_REFERENCE, REFERENCE_NOT_COVERED), plus what distances hide: ORIENTATION (turned face), DETAIL_MISMATCH, SUBTOL_SYSTEMATIC, CREASE_SHIFT/MISSING/EXTRA with section profile rows; each names body and components. accept keeps intended differences out of max and clusters; baseline=\"last\" says what improved or got worse. Everything in details_path; heat maps tint below tolerance. 15-40 s.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "document_path": {
+            "type": "string",
+            "description": "Absolute saved part path"
+          },
+          "expected_revision": {
+            "type": "string"
+          },
+          "reference_mesh": {
+            "type": "string",
+            "description": "Absolute path of the reference mesh"
+          },
+          "transform": {
+            "type": "object",
+            "additionalProperties": false,
+            "description": "Places the reference mesh in model mm (Y up, X width, Z depth): matrix (4x4 rows) or translate, rotate_deg [x,y,z] (extrinsic X, then Y, then Z) and scale (mm per mesh unit). A Z-up mesh facing -Y needs rotate_deg [-90,0,0]; omit for a mesh already in model coordinates.",
+            "properties": {
+              "matrix": {
+                "type": "array",
+                "items": {
+                  "type": "array",
+                  "items": {
+                    "type": "number"
+                  }
+                }
+              },
+              "translate": {
+                "type": "array",
+                "items": {
+                  "type": "number"
+                }
+              },
+              "rotate_deg": {
+                "type": "array",
+                "items": {
+                  "type": "number"
+                }
+              },
+              "scale": {
+                "type": "number",
+                "exclusiveMinimum": 0
+              }
+            }
+          },
+          "align": {
+            "type": "string",
+            "enum": [
+              "none",
+              "translation"
+            ],
+            "default": "none",
+            "description": "translation fits the remaining shift (fitted_alignment)"
+          },
+          "tolerance_mm": {
+            "type": "number",
+            "exclusiveMinimum": 0,
+            "maximum": 50,
+            "default": 0.3
+          },
+          "bodies": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "exclude": {
+            "type": "array",
+            "maxItems": 32,
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "bbox": {
+                  "type": "array",
+                  "items": {
+                    "type": "array",
+                    "items": {
+                      "type": "number"
+                    }
+                  }
+                },
+                "cylinder": {
+                  "type": "object"
+                },
+                "sphere": {
+                  "type": "object"
+                },
+                "component": {
+                  "type": "string"
+                },
+                "body": {
+                  "type": "string"
+                },
+                "label": {
+                  "type": "string"
+                }
+              },
+              "description": "One of bbox [[x,y,z],[x,y,z]], cylinder {axis or direction, center, radius, from, to}, sphere {center, radius}, component, body; label optional"
+            },
+            "description": "Zones left out on both surfaces, e.g. [{\"bbox\": [[-21,140,-27],[21,218,27]]}]"
+          },
+          "include": {
+            "type": "array",
+            "maxItems": 32,
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "bbox": {
+                  "type": "array",
+                  "items": {
+                    "type": "array",
+                    "items": {
+                      "type": "number"
+                    }
+                  }
+                },
+                "cylinder": {
+                  "type": "object"
+                },
+                "sphere": {
+                  "type": "object"
+                },
+                "component": {
+                  "type": "string"
+                },
+                "body": {
+                  "type": "string"
+                },
+                "label": {
+                  "type": "string"
+                }
+              },
+              "description": "One of bbox [[x,y,z],[x,y,z]], cylinder {axis or direction, center, radius, from, to}, sphere {center, radius}, component, body; label optional"
+            },
+            "description": "Compare only inside these zones"
+          },
+          "accept": {
+            "type": "array",
+            "maxItems": 32,
+            "items": {
+              "type": "object",
+              "description": "A zone as in exclude plus max_mm and reason"
+            },
+            "description": "Intended differences, e.g. [{\"component\": \"WaistBore\", \"max_mm\": 12, \"reason\": \"joint\"}]"
+          },
+          "metrics": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "enum": [
+                "distance",
+                "normal",
+                "subtolerance",
+                "creases"
+              ]
+            }
+          },
+          "normal_threshold_deg": {
+            "type": "number",
+            "minimum": 0.5,
+            "maximum": 60,
+            "default": 8
+          },
+          "crease_angle_deg": {
+            "type": "number",
+            "minimum": 5,
+            "maximum": 150,
+            "default": 25
+          },
+          "crease_step_mm": {
+            "type": "number",
+            "minimum": 0.2,
+            "maximum": 20
+          },
+          "sections": {
+            "type": "object",
+            "description": "Station table in details_path: {axis, from, to, step} or {axis, offsets}, optional zone, window_mm, min_turn_deg"
+          },
+          "baseline": {
+            "type": "string",
+            "description": "\"last\" or an earlier details_path"
+          },
+          "feature_images": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "enum": [
+                "normal",
+                "creases"
+              ]
+            }
+          },
+          "visible_only": {
+            "type": "boolean",
+            "default": false
+          },
+          "ignore_interfaces": {
+            "type": "boolean",
+            "default": false,
+            "description": "Leave out contacts between model bodies"
+          },
+          "views": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "enum": [
+                "front",
+                "back",
+                "right",
+                "left",
+                "top",
+                "bottom"
+              ]
+            },
+            "description": "Heat map views (default front, right, top; [] none)"
+          },
+          "directory": {
+            "type": "string"
+          },
+          "sample_spacing_mm": {
+            "type": "number",
+            "minimum": 0.05,
+            "maximum": 10,
+            "description": "Default 0.35, finer on small parts"
+          },
+          "max_clusters": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 100,
+            "default": 20
+          },
+          "verbose": {
+            "type": "boolean",
+            "default": false,
+            "description": "Return the complete answer instead of the compact one"
+          },
+          "execution_timeout_sec": {
+            "type": "number",
+            "exclusiveMinimum": 0,
+            "maximum": 1200.0,
+            "description": "How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result."
+          }
+        },
+        "required": [
+          "document_path",
+          "reference_mesh"
+        ],
+        "additionalProperties": false
+      }
+    },
     "compare_reference": {
       "name": "compare_reference",
-      "description": "Compare the model silhouette with a reference image in one call, seconds. The silhouette is drafted without SolidWorks from code (before any native build) or from the saved part at document_path; source=\"native\" with document_path uses the bodies as built (cuts, patches and anchored features included) and is the check before delivery. Returns IoU, size deltas and a level-by-level table of left/right extents in mm with the worst deviations first, plus an overlay image. Use it to fix proportions before create and as the numeric likeness check before delivery; one call per approved orthographic view.",
+      "description": "Compare the model silhouette with a reference image in seconds. The silhouette is drafted COM-free from code (before any native build) or from the saved part at document_path; source=\"native\" uses the bodies as built and is the check before delivery. Returns IoU, size deltas, a level table of left/right extents in mm (worst first) and an overlay image; one call per approved orthographic view. image_path may also be a reference mesh (.stl/.obj/.ply) rendered in the view (transform places it). A silhouette misses everything inside it: compare_mesh checks details in 3D.",
       "inputSchema": {
         "type": "object",
         "properties": {
           "image_path": {
             "type": "string",
-            "description": "Absolute path of the reference image; uniform background"
+            "description": "Absolute reference image (uniform background) or mesh .stl/.obj/.ply"
+          },
+          "transform": {
+            "type": "object",
+            "additionalProperties": false,
+            "description": "Places the reference mesh in model mm (Y up, X width, Z depth): matrix (4x4 rows) or translate, rotate_deg [x,y,z] (extrinsic X, then Y, then Z) and scale (mm per mesh unit). A Z-up mesh facing -Y needs rotate_deg [-90,0,0]; omit for a mesh already in model coordinates.",
+            "properties": {
+              "matrix": {
+                "type": "array",
+                "items": {
+                  "type": "array",
+                  "items": {
+                    "type": "number"
+                  }
+                }
+              },
+              "translate": {
+                "type": "array",
+                "items": {
+                  "type": "number"
+                }
+              },
+              "rotate_deg": {
+                "type": "array",
+                "items": {
+                  "type": "number"
+                }
+              },
+              "scale": {
+                "type": "number",
+                "exclusiveMinimum": 0
+              }
+            }
           },
           "view": {
             "type": "string",
@@ -872,11 +1163,11 @@
           "code": {
             "type": "string",
             "maxLength": 150000,
-            "description": "Shape program to draft; alternative to document_path"
+            "description": "Shape program to draft instead of document_path"
           },
           "document_path": {
             "type": "string",
-            "description": "Saved part: its embedded program is drafted, or with source=native its built bodies are measured"
+            "description": "Saved part: its program is drafted, or with source=native its bodies measured"
           },
           "source": {
             "type": "string",
@@ -885,7 +1176,7 @@
               "native"
             ],
             "default": "draft",
-            "description": "draft: predicted from the program, COM-free; native: tessellation of the built bodies of document_path"
+            "description": "native: tessellation of the built bodies"
           },
           "parameters": {
             "type": "object",
@@ -896,20 +1187,19 @@
           "height_mm": {
             "type": "number",
             "exclusiveMinimum": 0,
-            "description": "Real height of the reference silhouette in mm; default: the model height (then only proportions are compared)"
+            "description": "Real reference height; default the model height (proportions only)"
           },
           "levels": {
             "type": "integer",
             "minimum": 4,
             "maximum": 64,
-            "default": 24,
-            "description": "Number of height levels in the table"
+            "default": 24
           },
           "tolerance_mm": {
             "type": "number",
             "exclusiveMinimum": 0,
             "default": 1.5,
-            "description": "A level passes when the model matches within this distance, at a height within the same distance of the level"
+            "description": "A level passes when the model matches within this distance"
           },
           "align": {
             "type": "string",
@@ -918,7 +1208,7 @@
               "origin"
             ],
             "default": "bbox",
-            "description": "bbox: centre both silhouettes; origin: the reference centre is the model X=0 (Z=0 for side views)"
+            "description": "origin: the reference centre is model X=0 (Z=0 for side views)"
           },
           "background": {
             "type": "array",
@@ -943,7 +1233,7 @@
           "execution_timeout_sec": {
             "type": "number",
             "exclusiveMinimum": 0,
-            "maximum": 45.0,
+            "maximum": 1200.0,
             "description": "How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result."
           }
         },
@@ -990,7 +1280,7 @@
           "execution_timeout_sec": {
             "type": "number",
             "exclusiveMinimum": 0,
-            "maximum": 45.0,
+            "maximum": 1200.0,
             "description": "How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result."
           }
         },
@@ -1060,7 +1350,7 @@
           "execution_timeout_sec": {
             "type": "number",
             "exclusiveMinimum": 0,
-            "maximum": 45.0,
+            "maximum": 1200.0,
             "description": "How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result."
           }
         },
@@ -1100,7 +1390,7 @@
           "execution_timeout_sec": {
             "type": "number",
             "exclusiveMinimum": 0,
-            "maximum": 45.0,
+            "maximum": 1200.0,
             "description": "How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result."
           }
         },
@@ -1120,7 +1410,7 @@
           "execution_timeout_sec": {
             "type": "number",
             "exclusiveMinimum": 0,
-            "maximum": 45.0,
+            "maximum": 1200.0,
             "description": "How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result."
           }
         },
@@ -1204,7 +1494,7 @@
           "execution_timeout_sec": {
             "type": "number",
             "exclusiveMinimum": 0,
-            "maximum": 45.0,
+            "maximum": 1200.0,
             "description": "How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result."
           },
           "document_path": {
@@ -1259,7 +1549,7 @@
           "execution_timeout_sec": {
             "type": "number",
             "exclusiveMinimum": 0,
-            "maximum": 45.0,
+            "maximum": 1200.0,
             "description": "How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result."
           },
           "idempotency_key": {
@@ -1313,7 +1603,7 @@
           "execution_timeout_sec": {
             "type": "number",
             "exclusiveMinimum": 0,
-            "maximum": 45.0,
+            "maximum": 1200.0,
             "description": "How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result."
           },
           "idempotency_key": {
@@ -1447,7 +1737,7 @@
           "execution_timeout_sec": {
             "type": "number",
             "exclusiveMinimum": 0,
-            "maximum": 45.0,
+            "maximum": 1200.0,
             "description": "How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result."
           },
           "document_path": {
@@ -1523,7 +1813,7 @@
           "execution_timeout_sec": {
             "type": "number",
             "exclusiveMinimum": 0,
-            "maximum": 45.0,
+            "maximum": 1200.0,
             "description": "How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result."
           },
           "document_path": {
@@ -1587,7 +1877,7 @@
           "execution_timeout_sec": {
             "type": "number",
             "exclusiveMinimum": 0,
-            "maximum": 45.0,
+            "maximum": 1200.0,
             "description": "How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result."
           },
           "idempotency_key": {
@@ -1686,7 +1976,7 @@
           "execution_timeout_sec": {
             "type": "number",
             "exclusiveMinimum": 0,
-            "maximum": 45.0,
+            "maximum": 1200.0,
             "description": "How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result."
           },
           "idempotency_key": {
@@ -1756,7 +2046,7 @@
           "execution_timeout_sec": {
             "type": "number",
             "exclusiveMinimum": 0,
-            "maximum": 45.0,
+            "maximum": 1200.0,
             "description": "How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result."
           },
           "idempotency_key": {
@@ -1908,7 +2198,7 @@
           "execution_timeout_sec": {
             "type": "number",
             "exclusiveMinimum": 0,
-            "maximum": 45.0,
+            "maximum": 1200.0,
             "description": "How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result."
           },
           "document_path": {
@@ -1975,7 +2265,7 @@
           "execution_timeout_sec": {
             "type": "number",
             "exclusiveMinimum": 0,
-            "maximum": 45.0,
+            "maximum": 1200.0,
             "description": "How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result."
           },
           "idempotency_key": {
@@ -2049,7 +2339,7 @@
           "execution_timeout_sec": {
             "type": "number",
             "exclusiveMinimum": 0,
-            "maximum": 45.0,
+            "maximum": 1200.0,
             "description": "How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result."
           },
           "idempotency_key": {
@@ -2128,7 +2418,7 @@
           "execution_timeout_sec": {
             "type": "number",
             "exclusiveMinimum": 0,
-            "maximum": 45.0,
+            "maximum": 1200.0,
             "description": "How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result."
           },
           "idempotency_key": {
@@ -2197,7 +2487,7 @@
           "execution_timeout_sec": {
             "type": "number",
             "exclusiveMinimum": 0,
-            "maximum": 45.0,
+            "maximum": 1200.0,
             "description": "How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result."
           },
           "idempotency_key": {
@@ -2270,7 +2560,7 @@
           "execution_timeout_sec": {
             "type": "number",
             "exclusiveMinimum": 0,
-            "maximum": 45.0,
+            "maximum": 1200.0,
             "description": "How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result."
           },
           "idempotency_key": {
@@ -2343,7 +2633,7 @@
           "execution_timeout_sec": {
             "type": "number",
             "exclusiveMinimum": 0,
-            "maximum": 45.0,
+            "maximum": 1200.0,
             "description": "How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result."
           },
           "idempotency_key": {
@@ -2416,7 +2706,7 @@
           "execution_timeout_sec": {
             "type": "number",
             "exclusiveMinimum": 0,
-            "maximum": 45.0,
+            "maximum": 1200.0,
             "description": "How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result."
           },
           "idempotency_key": {
@@ -2499,7 +2789,7 @@
           "execution_timeout_sec": {
             "type": "number",
             "exclusiveMinimum": 0,
-            "maximum": 45.0,
+            "maximum": 1200.0,
             "description": "How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result."
           },
           "idempotency_key": {
@@ -2526,7 +2816,7 @@
     },
     "execute_model_code": {
       "name": "execute_model_code",
-      "description": "Build or edit native solids from Python using the injected model. Analyze is COM-free and returns the predicted extents of every resulting body in milliseconds (draft_views adds silhouette images): check proportions there before a native build that takes minutes; with document_path it previews the edit plan (would_rebuild/would_add/would_remove) without mutation. Create saves a new part. Edit needs document_path and a fresh expected_revision plus one of: patch (small exact replacements in the embedded program, preferred), code (a complete revised program), or only parameters; a failed edit restores the saved part. Revert undoes the last edit. Create and edit frame the working geometry and return views by default. Read warnings in every answer: TUBE_BEND_TOO_TIGHT and SURFACE_PATCH_WIDE_MASK predict a native failure, NATIVE_BODY_INVALID means export_model will refuse the body. Analyze includes component_count, max_components and remaining_components; read model_api_lookup(topic=\"limits\") for the active budgets.",
+      "description": "Build or edit native solids from Python using the injected model. Analyze is COM-free: predicted extents of every body in milliseconds (draft_views adds silhouettes; component_count and remaining_components show the budget, topic limits), so check proportions before a native build that takes minutes; with document_path it previews the edit plan. Create saves a new part. Edit needs document_path and a fresh expected_revision plus patch (exact replacements, preferred), code or code_path, or only parameters; a failed edit restores the saved part. Revert undoes the last edit. Preview (components=[names]) builds only those components and their inputs in a temporary part: seconds instead of a full build. Create and edit return views. Read warnings in every answer (stable warning_id, new=true when the last revision lacked it; topic warnings): TUBE_BEND_TOO_TIGHT, SURFACE_PATCH_*, LOFT_STEEP_SECTIONS and COPLANAR_UNION_CONTACT predict a native failure; NATIVE_BODY_INVALID means export_model will refuse the body.",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -2534,11 +2824,15 @@
             "type": "string",
             "maxLength": 150000
           },
+          "code_path": {
+            "type": "string",
+            "description": "Absolute UTF-8 program file read instead of code (exclusive with code and patch)"
+          },
           "patch": {
             "type": "array",
             "minItems": 1,
             "maxItems": 64,
-            "description": "Edit the embedded program in place: ordered replacements, each old must occur exactly once. Mutually exclusive with code.",
+            "description": "Ordered exact replacements in the embedded program; each old occurs exactly once",
             "items": {
               "type": "object",
               "properties": {
@@ -2563,10 +2857,29 @@
               "analyze",
               "create",
               "edit",
-              "revert"
+              "revert",
+              "preview"
             ],
             "default": "analyze",
-            "description": "revert restores the saved state before the last edit (document_path and expected_revision only; up to three edits back, seconds instead of a rebuild)"
+            "description": "revert restores the state before the last edit (up to three back, seconds); preview builds components and their inputs in a temporary unsaved part"
+          },
+          "components": {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 16,
+            "uniqueItems": true,
+            "items": {
+              "type": "string"
+            },
+            "description": "preview: components to build natively with their inputs"
+          },
+          "accept_warnings": {
+            "type": "array",
+            "maxItems": 256,
+            "items": {
+              "type": "object"
+            },
+            "description": "Known harmless warnings left out of the answer (listed in accepted_warnings): {warning_id} or {code, component, min_gap_mm, reason}"
           },
           "output_path": {
             "type": "string",
@@ -2579,28 +2892,45 @@
             }
           },
           "observe": {
+            "type": "boolean",
             "default": true,
-            "description": "Views returned after create/edit: true (front, right, isometric), false (none), or a list of views as in observe_model, e.g. [\"front\"]",
-            "oneOf": [
-              {
-                "type": "boolean"
-              },
-              {
-                "type": "array",
-                "minItems": 1,
-                "maxItems": 6,
-                "items": {
-                  "oneOf": [
-                    {
-                      "type": "string"
-                    },
-                    {
-                      "type": "object"
-                    }
-                  ]
-                }
-              }
-            ]
+            "description": "Views after create/edit: true (front, right, isometric) or false (none, saves 30-60 s on a large part)"
+          },
+          "observe_views": {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 6,
+            "uniqueItems": true,
+            "items": {
+              "type": "string",
+              "enum": [
+                "front",
+                "back",
+                "right",
+                "left",
+                "top",
+                "bottom",
+                "isometric"
+              ]
+            },
+            "description": "Other standard views after create/edit, e.g. [\"front\"]"
+          },
+          "observe_cameras": {
+            "type": "array",
+            "maxItems": 6,
+            "items": {
+              "type": "object"
+            },
+            "description": "Custom cameras after create/edit, as in observe_model"
+          },
+          "validation": {
+            "type": "string",
+            "enum": [
+              "full",
+              "fast"
+            ],
+            "default": "full",
+            "description": "edit: fast checks only the bodies this edit changed (kernel health, exact extents); full checks all, use it before delivery"
           },
           "draft_views": {
             "type": "array",
@@ -2628,29 +2958,29 @@
             "items": {
               "type": "string"
             },
-            "description": "analyze only: also return predicted extents of these components (consumed ones included)"
+            "description": "analyze: predicted extents of these components too"
           },
           "draft_directory": {
             "type": "string",
-            "description": "analyze only: absolute directory for draft images; a temporary one by default"
+            "description": "analyze: absolute directory for draft images"
           },
           "verbose": {
             "type": "boolean",
             "default": false,
-            "description": "Return the complete legacy answer instead of the compact one"
+            "description": "Return the complete answer instead of the compact one"
           },
           "document_path": {
             "type": "string",
-            "description": "Absolute saved part path; required for edit and revert, optional for analyze (edit plan). An open document is activated, a closed one is opened"
+            "description": "Absolute saved part path; required for edit and revert, optional for analyze (edit plan)"
           },
           "expected_revision": {
             "type": "string",
-            "description": "Fresh revision from get_model_context or the last answer; required for edit and revert"
+            "description": "Fresh revision; required for edit and revert"
           },
           "execution_timeout_sec": {
             "type": "number",
             "exclusiveMinimum": 0,
-            "maximum": 45.0,
+            "maximum": 1200.0,
             "description": "How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result."
           },
           "idempotency_key": {
@@ -2666,7 +2996,7 @@
     },
     "execute_python": {
       "name": "execute_python",
-      "description": "Run Python on the shared STA with sw, doc, automation and typed COM helpers; print returns output. Raw API units are metres. Prefer shape programs for supported geometry. A run longer than one call answers status RUNNING: collect it with wait_operation; waiting or a caller timeout never cancels COM.",
+      "description": "Run Python on the shared STA with sw, doc, automation and typed COM helpers; print returns output. Raw API units are metres. Helpers in mm: closest_point(face, xyz), extreme_point(body, direction), face_owner(face), body_by_name(name), surface_kind(face), doc_title(doc), robust_bbox(body), faces(body) (typed IFace2 list), set_rgb(face | body | feature, rgb), save_as_copy(path, prefs={\"swStepAP\": 214}), swconst.<name> (any SolidWorks enum), array_r8(values), VARIANT. MaterialPropertyValues assignments become verified VT_R8 writes (a plain list stores garbage on SW2026). Traps: a COM property is not called (doc.GetTitle, not doc.GetTitle()); ByRef out-parameters come back in a tuple (typed) or as VARIANT(VT_BYREF | VT_I4, 0) (dynamic); arrays of doubles go in as array_r8. A failed call carries details.call_hint. Prefer shape programs for supported geometry. A long run answers RUNNING: collect it with wait_operation; a timeout never cancels COM.",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -2700,7 +3030,7 @@
           "execution_timeout_sec": {
             "type": "number",
             "exclusiveMinimum": 0,
-            "maximum": 45.0,
+            "maximum": 1200.0,
             "description": "How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result."
           },
           "idempotency_key": {
@@ -2759,7 +3089,7 @@
           "execution_timeout_sec": {
             "type": "number",
             "exclusiveMinimum": 0,
-            "maximum": 45.0,
+            "maximum": 1200.0,
             "description": "How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result."
           },
           "idempotency_key": {
@@ -2797,7 +3127,7 @@
     },
     "expert_tools": {
       "name": "expert_tools",
-      "description": "Discover expert operations: list with optional query, describe one schema, then call with nested arguments. Covers document management (open_document, close_document), session care (restart_solidworks, get_session_report), custom features, tracing and raw API (execute_python). DEPRECATED entries include replacements; calls remain compatible.",
+      "description": "Discover expert operations: list with optional query (a word or a category: export, appearance, session, document, raw_api, measure, presentation), describe one schema, then call with nested arguments. Covers colours (set_face_colors, set_body_color), export_file, open/close_document, restart_solidworks, get_session_report, a turntable of the model for screen recording (present_model), custom features and raw API (execute_python). DEPRECATED entries name replacements.",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -2897,7 +3227,7 @@
           "execution_timeout_sec": {
             "type": "number",
             "exclusiveMinimum": 0,
-            "maximum": 45.0,
+            "maximum": 1200.0,
             "description": "How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result."
           },
           "idempotency_key": {
@@ -2960,7 +3290,7 @@
           "execution_timeout_sec": {
             "type": "number",
             "exclusiveMinimum": 0,
-            "maximum": 45.0,
+            "maximum": 1200.0,
             "description": "How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result."
           },
           "idempotency_key": {
@@ -3004,12 +3334,12 @@
           "verbose": {
             "type": "boolean",
             "default": false,
-            "description": "Return the complete legacy answer instead of the compact one"
+            "description": "Return the complete answer instead of the compact one"
           },
           "replace": {
             "type": "boolean",
             "default": false,
-            "description": "Atomically replace directory when it holds only an earlier export_model delivery (its manifest and listed files). Any other existing directory is still refused with OUTPUT_EXISTS."
+            "description": "Atomically replace a directory holding only an earlier export_model delivery; any other is refused (OUTPUT_EXISTS)"
           },
           "expected_bodies": {
             "type": "array",
@@ -3033,16 +3363,21 @@
               "bounded"
             ],
             "default": "none",
-            "description": "Optional bounded STL seam welding and local winding correction after strict validation fails. Never fills holes. Retains raw STL and audit; native geometry stays unchanged."
+            "description": "bounded: after strict validation fails, weld seams, fix local winding and drop duplicate or zero-area facets, only if the result is closed and manifold; never fills holes; raw STL and audit kept"
+          },
+          "appearance": {
+            "type": "boolean",
+            "default": false,
+            "description": "Colours: STEP AP214 with face colours and model.3mf with colours and objects named after the bodies; system options are restored"
           },
           "diagnostics_directory": {
             "type": "string",
-            "description": "Optional NEW absolute directory for the raw failed STL and bounded facet diagnostics. Separate from delivery; created only on mesh rejection."
+            "description": "NEW absolute directory for the raw failed STL and facet diagnostics (default a new temporary folder); created only on mesh rejection"
           },
           "execution_timeout_sec": {
             "type": "number",
             "exclusiveMinimum": 0,
-            "maximum": 45.0,
+            "maximum": 1200.0,
             "description": "How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result."
           }
         },
@@ -3087,7 +3422,7 @@
           "execution_timeout_sec": {
             "type": "number",
             "exclusiveMinimum": 0,
-            "maximum": 45.0,
+            "maximum": 1200.0,
             "description": "How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result."
           }
         },
@@ -3141,7 +3476,7 @@
           "execution_timeout_sec": {
             "type": "number",
             "exclusiveMinimum": 0,
-            "maximum": 45.0,
+            "maximum": 1200.0,
             "description": "How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result."
           },
           "idempotency_key": {
@@ -3228,7 +3563,7 @@
           "execution_timeout_sec": {
             "type": "number",
             "exclusiveMinimum": 0,
-            "maximum": 45.0,
+            "maximum": 1200.0,
             "description": "How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result."
           },
           "idempotency_key": {
@@ -3282,7 +3617,7 @@
           "execution_timeout_sec": {
             "type": "number",
             "exclusiveMinimum": 0,
-            "maximum": 45.0,
+            "maximum": 1200.0,
             "description": "How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result."
           },
           "idempotency_key": {
@@ -3313,7 +3648,7 @@
           "execution_timeout_sec": {
             "type": "number",
             "exclusiveMinimum": 0,
-            "maximum": 45.0,
+            "maximum": 1200.0,
             "description": "How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result."
           }
         },
@@ -3330,7 +3665,7 @@
           "execution_timeout_sec": {
             "type": "number",
             "exclusiveMinimum": 0,
-            "maximum": 45.0,
+            "maximum": 1200.0,
             "description": "How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result."
           }
         },
@@ -3346,7 +3681,7 @@
           "execution_timeout_sec": {
             "type": "number",
             "exclusiveMinimum": 0,
-            "maximum": 45.0,
+            "maximum": 1200.0,
             "description": "How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result."
           }
         },
@@ -3355,7 +3690,7 @@
     },
     "get_executor_status": {
       "name": "get_executor_status",
-      "description": "COM-free executor and durable quarantine status. Safe while SolidWorks is busy. busy=true is ordinary running work (use wait_operation); quarantined=true is an unknown outcome. Also reports server.version, server.code_changed_since_start (true: reconnect the MCP server to load the code on disk) and SolidWorks memory. With operation_id adds its status and result_summary; the full result comes from wait_operation.",
+      "description": "COM-free executor status, safe while SolidWorks is busy: busy=true is running work (use wait_operation), quarantined=true an unknown outcome. Reports server.version, code_changed_since_start (true: reconnect to load new code), the client and its wait limit, and SolidWorks memory. With operation_id adds its status and result_summary.",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -3383,7 +3718,7 @@
           "execution_timeout_sec": {
             "type": "number",
             "exclusiveMinimum": 0,
-            "maximum": 45.0,
+            "maximum": 1200.0,
             "description": "How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result."
           }
         },
@@ -3434,6 +3769,10 @@
             "type": "boolean",
             "default": false
           },
+          "source_path": {
+            "type": "string",
+            "description": "Absolute file for the embedded program; the answer then carries source_path and source_sha256 instead of the text. A file with other text is refused"
+          },
           "detail": {
             "type": "string",
             "enum": [
@@ -3456,17 +3795,17 @@
           "verbose": {
             "type": "boolean",
             "default": false,
-            "description": "Return the complete legacy answer instead of the compact one"
+            "description": "Return the complete answer instead of the compact one"
           },
           "check_edit_compatibility": {
             "type": "boolean",
             "default": false,
-            "description": "Optional native feature inventory check for unmanaged changes; adds a feature walk. Does not certify every native definition."
+            "description": "Native feature walk for unmanaged changes; does not certify every definition"
           },
           "execution_timeout_sec": {
             "type": "number",
             "exclusiveMinimum": 0,
-            "maximum": 45.0,
+            "maximum": 1200.0,
             "description": "How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result."
           }
         },
@@ -3502,7 +3841,7 @@
           "execution_timeout_sec": {
             "type": "number",
             "exclusiveMinimum": 0,
-            "maximum": 45.0,
+            "maximum": 1200.0,
             "description": "How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result."
           }
         },
@@ -3528,7 +3867,7 @@
           "execution_timeout_sec": {
             "type": "number",
             "exclusiveMinimum": 0,
-            "maximum": 45.0,
+            "maximum": 1200.0,
             "description": "How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result."
           }
         },
@@ -3544,7 +3883,7 @@
           "execution_timeout_sec": {
             "type": "number",
             "exclusiveMinimum": 0,
-            "maximum": 45.0,
+            "maximum": 1200.0,
             "description": "How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result."
           }
         },
@@ -3587,7 +3926,7 @@
           "execution_timeout_sec": {
             "type": "number",
             "exclusiveMinimum": 0,
-            "maximum": 45.0,
+            "maximum": 1200.0,
             "description": "How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result."
           },
           "idempotency_key": {
@@ -3814,26 +4153,15 @@
             "description": "Named image anchor and model placement",
             "properties": {
               "image_anchor": {
-                "oneOf": [
-                  {
-                    "type": "string",
-                    "enum": [
-                      "silhouette_bottom_center",
-                      "silhouette_bbox_center",
-                      "image_center",
-                      "centroid",
-                      "pixel_point"
-                    ]
-                  },
-                  {
-                    "type": "array",
-                    "minItems": 2,
-                    "maxItems": 2,
-                    "items": {
-                      "type": "number"
-                    }
-                  }
-                ]
+                "type": "string",
+                "enum": [
+                  "silhouette_bottom_center",
+                  "silhouette_bbox_center",
+                  "image_center",
+                  "centroid",
+                  "pixel_point"
+                ],
+                "description": "pixel_point uses pixel_point [x, y]"
               },
               "pixel_point": {
                 "type": "array",
@@ -4097,7 +4425,7 @@
           "execution_timeout_sec": {
             "type": "number",
             "exclusiveMinimum": 0,
-            "maximum": 45.0,
+            "maximum": 1200.0,
             "description": "How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result."
           },
           "document_path": {
@@ -4119,7 +4447,7 @@
     },
     "inspect_model": {
       "name": "inspect_model",
-      "description": "Measure native geometry without images or helper sketches. body_pairs checks a specific fit; read each passed=true/false/null. precision=delivery adds exact bounds and kernel/feature health. printability=true adds print checks on the built bodies: does the assembled model stand on its base (centre of mass over the footprint, tip angle) and the thinnest wall of every body.",
+      "description": "Measure native geometry without images or helper sketches. Only the requested checks come back; bodies=[names] (or no check at all) adds body facts. body_pairs checks fits (read each passed=true/false/null): zone limits a pair to a box, fit_check measures coaxial pin and hole faces (radial and end clearances), local_minima lists every separate near-contact place. precision=delivery adds exact bounds and kernel/feature health; precision=tessellation checks the STL of every body as export_model writes it. printability={} adds print checks: does the model stand on its base (centre of mass over the footprint) and the thinnest wall of every body.",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -4145,7 +4473,7 @@
             "type": "array",
             "minItems": 1,
             "maxItems": 4,
-            "description": "Optional targeted native radial sections; no CAD entities. Center must be inside the selected single-body component. Samples are first outward hits, not a full circularity certificate.",
+            "description": "Native radial samples (first outward hits) around center in the plane of normal, inside the single-body component",
             "items": {
               "type": "object",
               "properties": {
@@ -4154,19 +4482,19 @@
                 },
                 "center": {
                   "type": "array",
+                  "minItems": 3,
+                  "maxItems": 3,
                   "items": {
                     "type": "number"
-                  },
-                  "minItems": 3,
-                  "maxItems": 3
+                  }
                 },
                 "normal": {
                   "type": "array",
+                  "minItems": 3,
+                  "maxItems": 3,
                   "items": {
                     "type": "number"
-                  },
-                  "minItems": 3,
-                  "maxItems": 3
+                  }
                 },
                 "samples": {
                   "type": "integer",
@@ -4191,11 +4519,20 @@
               "additionalProperties": false
             }
           },
+          "bodies": {
+            "type": "array",
+            "maxItems": 64,
+            "uniqueItems": true,
+            "items": {
+              "type": "string"
+            },
+            "description": "Body facts (box, volume, area, surface types, components) for these bodies"
+          },
           "body_pairs": {
             "type": "array",
             "minItems": 1,
             "maxItems": 8,
-            "description": "Targeted global body-pair distances and native intersection volumes; no selections or sketches. Read relation and tri-state clearance_check.passed; UNKNOWN never certifies a gap.",
+            "description": "e.g. [{\"id\":\"pin\",\"a\":{\"body\":\"Stand\"},\"b\":{\"body\":\"FootL\"},\"min_clearance_mm\":0.2,\"fit_check\":true}]; relation and tri-state clearance_check.passed (UNKNOWN never certifies a gap)",
             "items": {
               "type": "object",
               "properties": {
@@ -4205,64 +4542,34 @@
                   "maxLength": 80
                 },
                 "a": {
-                  "oneOf": [
-                    {
-                      "type": "object",
-                      "properties": {
-                        "body": {
-                          "type": "string",
-                          "minLength": 1
-                        }
-                      },
-                      "required": [
-                        "body"
-                      ],
-                      "additionalProperties": false
+                  "type": "object",
+                  "additionalProperties": false,
+                  "description": "Exactly one of {\"body\": \"<solid body name>\"} or {\"component\": \"<single-body component>\"}",
+                  "properties": {
+                    "body": {
+                      "type": "string",
+                      "minLength": 1
                     },
-                    {
-                      "type": "object",
-                      "properties": {
-                        "component": {
-                          "type": "string",
-                          "minLength": 1
-                        }
-                      },
-                      "required": [
-                        "component"
-                      ],
-                      "additionalProperties": false
+                    "component": {
+                      "type": "string",
+                      "minLength": 1
                     }
-                  ]
+                  }
                 },
                 "b": {
-                  "oneOf": [
-                    {
-                      "type": "object",
-                      "properties": {
-                        "body": {
-                          "type": "string",
-                          "minLength": 1
-                        }
-                      },
-                      "required": [
-                        "body"
-                      ],
-                      "additionalProperties": false
+                  "type": "object",
+                  "additionalProperties": false,
+                  "description": "Exactly one of {\"body\": \"<solid body name>\"} or {\"component\": \"<single-body component>\"}",
+                  "properties": {
+                    "body": {
+                      "type": "string",
+                      "minLength": 1
                     },
-                    {
-                      "type": "object",
-                      "properties": {
-                        "component": {
-                          "type": "string",
-                          "minLength": 1
-                        }
-                      },
-                      "required": [
-                        "component"
-                      ],
-                      "additionalProperties": false
+                    "component": {
+                      "type": "string",
+                      "minLength": 1
                     }
-                  ]
+                  }
                 },
                 "min_clearance_mm": {
                   "type": "number",
@@ -4271,6 +4578,28 @@
                 "max_clearance_mm": {
                   "type": "number",
                   "minimum": 0
+                },
+                "scale": {
+                  "type": "number",
+                  "exclusiveMinimum": 0,
+                  "maximum": 100
+                },
+                "zone": {
+                  "type": "array",
+                  "items": {
+                    "type": "array",
+                    "items": {
+                      "type": "number"
+                    }
+                  }
+                },
+                "fit_check": {
+                  "type": "boolean",
+                  "default": false
+                },
+                "local_minima": {
+                  "type": "boolean",
+                  "default": false
                 }
               },
               "required": [
@@ -4285,47 +4614,58 @@
             "type": "string",
             "enum": [
               "summary",
-              "delivery"
+              "delivery",
+              "tessellation"
             ],
-            "default": "summary"
+            "default": "summary",
+            "description": "tessellation: open, non-manifold, duplicate and degenerate facets with their places"
           },
           "printability": {
-            "description": "true, or {min_wall_mm (default 1.2), up (default Y)}: support and wall thickness of the built bodies",
-            "oneOf": [
-              {
-                "type": "boolean"
+            "type": "object",
+            "additionalProperties": false,
+            "description": "{} or {min_wall_mm (1.2), up (Y), contact_tolerance_mm (0: gap to the plate that still supports), scale (print mm per model mm), accept: [{body | component | bbox, min_mm, label}] places meant to be thin}",
+            "properties": {
+              "min_wall_mm": {
+                "type": "number",
+                "exclusiveMinimum": 0,
+                "maximum": 50
               },
-              {
-                "type": "object",
-                "properties": {
-                  "min_wall_mm": {
-                    "type": "number",
-                    "exclusiveMinimum": 0,
-                    "maximum": 50
-                  },
-                  "up": {
-                    "type": "string",
-                    "enum": [
-                      "X",
-                      "Y",
-                      "Z"
-                    ]
-                  }
-                },
-                "required": [],
-                "additionalProperties": false
+              "scale": {
+                "type": "number",
+                "exclusiveMinimum": 0,
+                "maximum": 100
+              },
+              "up": {
+                "type": "string",
+                "enum": [
+                  "X",
+                  "Y",
+                  "Z"
+                ]
+              },
+              "contact_tolerance_mm": {
+                "type": "number",
+                "minimum": 0,
+                "maximum": 10
+              },
+              "accept": {
+                "type": "array",
+                "maxItems": 32,
+                "items": {
+                  "type": "object"
+                }
               }
-            ]
+            }
           },
           "verbose": {
             "type": "boolean",
             "default": false,
-            "description": "Return the complete legacy answer instead of the compact one"
+            "description": "Return the complete answer instead of the compact one"
           },
           "execution_timeout_sec": {
             "type": "number",
             "exclusiveMinimum": 0,
-            "maximum": 45.0,
+            "maximum": 1200.0,
             "description": "How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result."
           }
         },
@@ -4422,7 +4762,7 @@
           "execution_timeout_sec": {
             "type": "number",
             "exclusiveMinimum": 0,
-            "maximum": 45.0,
+            "maximum": 1200.0,
             "description": "How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result."
           },
           "idempotency_key": {
@@ -4461,7 +4801,7 @@
           "execution_timeout_sec": {
             "type": "number",
             "exclusiveMinimum": 0,
-            "maximum": 45.0,
+            "maximum": 1200.0,
             "description": "How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result."
           }
         },
@@ -4477,7 +4817,7 @@
           "execution_timeout_sec": {
             "type": "number",
             "exclusiveMinimum": 0,
-            "maximum": 45.0,
+            "maximum": 1200.0,
             "description": "How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result."
           }
         },
@@ -4515,7 +4855,7 @@
           "execution_timeout_sec": {
             "type": "number",
             "exclusiveMinimum": 0,
-            "maximum": 45.0,
+            "maximum": 1200.0,
             "description": "How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result."
           }
         },
@@ -4573,7 +4913,7 @@
                   },
                   "minItems": 4,
                   "maxItems": 4,
-                  "description": "[left,top,right,bottom] pixels; right/bottom exclusive; image origin top left"
+                  "description": "[left,top,right,bottom] px, right/bottom exclusive"
                 },
                 "y": {
                   "type": "integer",
@@ -4593,7 +4933,7 @@
                   "type": "object",
                   "minProperties": 1,
                   "additionalProperties": false,
-                  "description": "Model size of this element in mm: width/height/center_x/center_y for bbox, center_x/center_y for center, width for row measurements. Needs calibration",
+                  "description": "Model mm of this element (needs calibration)",
                   "properties": {
                     "width": {
                       "type": "number"
@@ -4612,7 +4952,7 @@
                 "tolerance_mm": {
                   "type": "number",
                   "exclusiveMinimum": 0,
-                  "description": "Allowed absolute deviation per expected value; without it passed stays null"
+                  "description": "Allowed deviation; without it passed is null"
                 },
                 "color": {
                   "type": "array",
@@ -4623,14 +4963,13 @@
                     "minimum": 0,
                     "maximum": 255
                   },
-                  "description": "Measure only pixels of this RGB colour (an eye, the teeth, a dark outline) instead of everything that differs from the background"
+                  "description": "Measure only pixels of this RGB colour (eye, teeth, outline)"
                 },
                 "color_tolerance": {
                   "type": "integer",
                   "minimum": 4,
                   "maximum": 120,
-                  "default": 30,
-                  "description": "Largest channel difference from color that still counts"
+                  "description": "Largest channel difference from color (default 30)"
                 }
               },
               "required": [
@@ -4659,7 +4998,7 @@
                 "items": {
                   "type": "number"
                 },
-                "description": "Pixel of the model origin; expected centers are then model coordinates with Y up"
+                "description": "Pixel of the model origin (centers become model coordinates, Y up)"
               }
             },
             "required": [
@@ -4762,7 +5101,7 @@
           "execution_timeout_sec": {
             "type": "number",
             "exclusiveMinimum": 0,
-            "maximum": 45.0,
+            "maximum": 1200.0,
             "description": "How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result."
           },
           "idempotency_key": {
@@ -4785,7 +5124,7 @@
     },
     "model_api_lookup": {
       "name": "model_api_lookup",
-      "description": "Look up shape constructor signatures, a topic or example; COM-free. topic='index' lists constructors and topics; topic='all' returns the whole reference in one call (cheaper than many lookups); 'workflow' is the recommended order of calls, 'pitfalls' behaviour worth knowing before the first model, 'examples' one working snippet per constructor, 'templates' vetted programs for typical joints (peg and socket, inlay, hinge, collar) and 'template:<name>' one of them as code. An unknown topic answers with did_you_mean. The limits topic gives numerical component, execution and draft budgets.",
+      "description": "Look up shape constructor signatures, topics and examples; COM-free. topic='all' returns the whole reference in one call; 'index' lists constructors and topics; also 'workflow', 'pitfalls', 'cheatsheet', 'examples' (one snippet per constructor), 'templates' (vetted joints: peg and socket, inlay, hinge, collar) and 'template:<name>' as code. An unknown topic answers did_you_mean. The limits topic gives numerical component, execution and draft budgets.",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -4821,7 +5160,7 @@
           "execution_timeout_sec": {
             "type": "number",
             "exclusiveMinimum": 0,
-            "maximum": 45.0,
+            "maximum": 1200.0,
             "description": "How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result."
           }
         },
@@ -4830,7 +5169,7 @@
     },
     "observe_model": {
       "name": "observe_model",
-      "description": "Capture revision-bound native views at shared scale; restores the working camera afterward. components gives a close-up with surrounding context. Defaults to Front, Right and Isometric; a view may also be a custom camera {name, direction, up}. flat=true writes <directory>/<view>.png instead of a random subfolder. sections adds targeted radial samples.",
+      "description": "Capture revision-bound native views at shared scale (default front, right, isometric); restores the working camera afterward. components gives a close-up with context; cameras adds custom views; fit=\"content\" crops empty margins; color_by=\"body\" paints every body its own colour; highlight=[components] tints their faces (colours are restored). flat=true writes <directory>/<view>.png. sections adds targeted radial samples.",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -4860,7 +5199,7 @@
             "type": "array",
             "minItems": 1,
             "maxItems": 4,
-            "description": "Optional targeted native radial sections; no CAD entities. Center must be inside the selected single-body component. Samples are first outward hits, not a full circularity certificate.",
+            "description": "Native radial samples (first outward hits) around center in the plane of normal, inside the single-body component",
             "items": {
               "type": "object",
               "properties": {
@@ -4869,19 +5208,19 @@
                 },
                 "center": {
                   "type": "array",
+                  "minItems": 3,
+                  "maxItems": 3,
                   "items": {
                     "type": "number"
-                  },
-                  "minItems": 3,
-                  "maxItems": 3
+                  }
                 },
                 "normal": {
                   "type": "array",
+                  "minItems": 3,
+                  "maxItems": 3,
                   "items": {
                     "type": "number"
-                  },
-                  "minItems": 3,
-                  "maxItems": 3
+                  }
                 },
                 "samples": {
                   "type": "integer",
@@ -4910,55 +5249,49 @@
             "type": "array",
             "minItems": 1,
             "maxItems": 6,
-            "description": "Standard view names and/or custom cameras, each with a unique name",
+            "uniqueItems": true,
             "items": {
-              "oneOf": [
-                {
-                  "type": "string",
-                  "enum": [
-                    "front",
-                    "back",
-                    "right",
-                    "left",
-                    "top",
-                    "bottom",
-                    "isometric"
-                  ]
-                },
-                {
-                  "type": "object",
-                  "properties": {
-                    "name": {
-                      "type": "string",
-                      "pattern": "^[A-Za-z][A-Za-z0-9_-]{0,39}$",
-                      "description": "File and view name; not a standard view name"
-                    },
-                    "direction": {
-                      "type": "array",
-                      "items": {
-                        "type": "number"
-                      },
-                      "minItems": 3,
-                      "maxItems": 3,
-                      "description": "Camera look direction in model coordinates, from the eye into the model; front is [0,0,-1], right is [-1,0,0]"
-                    },
-                    "up": {
-                      "type": "array",
-                      "items": {
-                        "type": "number"
-                      },
-                      "minItems": 3,
-                      "maxItems": 3,
-                      "description": "Screen-up vector; default [0,1,0]"
-                    }
-                  },
-                  "required": [
-                    "name",
-                    "direction"
-                  ],
-                  "additionalProperties": false
-                }
+              "type": "string",
+              "enum": [
+                "front",
+                "back",
+                "right",
+                "left",
+                "top",
+                "bottom",
+                "isometric"
               ]
+            }
+          },
+          "cameras": {
+            "type": "array",
+            "maxItems": 6,
+            "items": {
+              "type": "object"
+            },
+            "description": "Custom cameras {name, direction, up}: direction looks from the eye INTO the model (front [0,0,-1], right [-1,0,0], front-left with the eye at -X [0.55,-0.22,-1]); up defaults to [0,1,0]; views and cameras together at most 6"
+          },
+          "fit": {
+            "type": "string",
+            "enum": [
+              "model",
+              "content"
+            ],
+            "default": "model"
+          },
+          "color_by": {
+            "type": "string",
+            "enum": [
+              "none",
+              "body"
+            ],
+            "default": "none"
+          },
+          "highlight": {
+            "type": "array",
+            "maxItems": 16,
+            "items": {
+              "type": "string"
             }
           },
           "flat": {
@@ -4980,12 +5313,12 @@
           "verbose": {
             "type": "boolean",
             "default": false,
-            "description": "Return the complete legacy answer instead of the compact one"
+            "description": "Return the complete answer instead of the compact one"
           },
           "execution_timeout_sec": {
             "type": "number",
             "exclusiveMinimum": 0,
-            "maximum": 45.0,
+            "maximum": 1200.0,
             "description": "How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result."
           }
         },
@@ -5033,7 +5366,7 @@
           "execution_timeout_sec": {
             "type": "number",
             "exclusiveMinimum": 0,
-            "maximum": 45.0,
+            "maximum": 1200.0,
             "description": "How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result."
           },
           "idempotency_key": {
@@ -5054,6 +5387,147 @@
         "required": [
           "filepath"
         ]
+      }
+    },
+    "present_model": {
+      "name": "present_model",
+      "description": "Turntable presentation for screen recording: frames the model so it fills the viewport during the whole turn, gives it a 3D look (camera slightly above, SolidWorks perspective) and turns it about its vertical axis in small even steps. action=prepare shows the first frame only; start (default) frames and turns, reusing a prepared frame when nothing moved, so the recording does not jump; stop answers at once, also while a turn runs, and ends it after the current frame, as does Esc pressed in SolidWorks; restore returns the view saved before the first presentation of the document. The speed is step_deg per delay_ms: the default 0.5 degrees every 33 ms (30 frames per second, the rate of screen recorders) turns once in about 24 s. A turn longer than the call answers RUNNING: collect it with wait_operation; other CAD calls answer CAD_SESSION_BUSY meanwhile. Only the view changes: geometry, display mode and the file stay as they are; planes and sketches stay hidden until restore.",
+      "inputSchema": {
+        "type": "object",
+        "description": "Turntable presentation",
+        "additionalProperties": false,
+        "required": [],
+        "properties": {
+          "action": {
+            "type": "string",
+            "enum": [
+              "start",
+              "prepare",
+              "stop",
+              "restore"
+            ],
+            "default": "start"
+          },
+          "document_path": {
+            "type": "string",
+            "description": "Saved part or assembly to present; it is activated or opened first. Default: the active document"
+          },
+          "degrees": {
+            "type": "number",
+            "exclusiveMinimum": 0,
+            "maximum": 3600,
+            "default": 360,
+            "description": "Total turn; 720 turns twice"
+          },
+          "step_deg": {
+            "type": "number",
+            "minimum": 0.05,
+            "maximum": 10,
+            "default": 0.5,
+            "description": "Angle per frame"
+          },
+          "delay_ms": {
+            "type": "number",
+            "minimum": 0,
+            "maximum": 1000,
+            "default": 33,
+            "description": "Time from one frame to the next, drawing included (a frame usually takes 10-25 ms to draw). A slower frame is followed at once with the same step, so the turn takes longer; 0 draws as fast as SolidWorks can"
+          },
+          "direction": {
+            "type": "string",
+            "enum": [
+              "clockwise",
+              "counterclockwise"
+            ],
+            "default": "clockwise",
+            "description": "Turn of the model seen from above; clockwise moves its front to the left of the screen"
+          },
+          "start_yaw_deg": {
+            "type": "number",
+            "minimum": -3600,
+            "maximum": 3600,
+            "default": 25,
+            "description": "Camera azimuth of the first frame: 0 is the front view (from +Z when Y is up, from -Y when Z is up), 90 looks from +X"
+          },
+          "elevation_deg": {
+            "type": "number",
+            "minimum": -60,
+            "maximum": 60,
+            "default": 12,
+            "description": "Camera height above the horizontal plane of the model; negative looks from below"
+          },
+          "perspective": {
+            "type": "boolean",
+            "default": true,
+            "description": "SolidWorks perspective view; false keeps it orthographic"
+          },
+          "perspective_distance": {
+            "type": "number",
+            "minimum": 1,
+            "maximum": 50,
+            "default": 3,
+            "description": "Observer distance in object sizes as in SolidWorks View > Display > Perspective (3 is its default; larger is flatter)"
+          },
+          "fill": {
+            "type": "number",
+            "minimum": 0.3,
+            "maximum": 0.98,
+            "default": 0.9,
+            "description": "Largest share of the viewport width or height the bounding boxes of the bodies take at any moment of the turn"
+          },
+          "up_axis": {
+            "type": "string",
+            "enum": [
+              "y",
+              "z"
+            ],
+            "default": "y",
+            "description": "Vertical axis of the model: y (this server's convention) or z (Z-up imports)"
+          },
+          "pivot": {
+            "type": "string",
+            "enum": [
+              "center",
+              "origin"
+            ],
+            "default": "center",
+            "description": "Turn axis through the centre of the visible bodies or through the model origin"
+          },
+          "pivot_mm": {
+            "type": "array",
+            "items": {
+              "type": "number"
+            },
+            "minItems": 3,
+            "maxItems": 3,
+            "description": "A point of the turn axis [x, y, z] in model mm instead of pivot, e.g. the axis of a main body when parts stick out to one side; its height along the axis is ignored"
+          },
+          "hold_before_sec": {
+            "type": "number",
+            "minimum": 0,
+            "maximum": 30,
+            "default": 2,
+            "description": "Still first frame before the turn"
+          },
+          "hold_after_sec": {
+            "type": "number",
+            "minimum": 0,
+            "maximum": 30,
+            "default": 2,
+            "description": "Still last frame after the turn"
+          },
+          "hide_helpers": {
+            "type": "boolean",
+            "default": true,
+            "description": "Hide planes, sketches, axes and origins; restore shows them again"
+          },
+          "execution_timeout_sec": {
+            "type": "number",
+            "exclusiveMinimum": 0,
+            "maximum": 1200.0,
+            "description": "How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result."
+          }
+        }
       }
     },
     "probe_ray": {
@@ -5097,7 +5571,7 @@
           "execution_timeout_sec": {
             "type": "number",
             "exclusiveMinimum": 0,
-            "maximum": 45.0,
+            "maximum": 1200.0,
             "description": "How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result."
           }
         },
@@ -5140,13 +5614,220 @@
           "execution_timeout_sec": {
             "type": "number",
             "exclusiveMinimum": 0,
-            "maximum": 45.0,
+            "maximum": 1200.0,
             "description": "How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result."
           }
         },
         "required": [
           "rays"
         ]
+      }
+    },
+    "probe_reference": {
+      "name": "probe_reference",
+      "description": "Measure the reference mesh itself, COM-free. mode: render (shaded views and cameras, zone close-up; with document_path the model beside it), sections (per station creases with turn, straight runs with slope, crossings), height_map (zone and direction: heights, slopes, base plane, RECESS/BUMP with extent and depth, values at points), feature_lines (crease lines: length, turn, convex or valley), fit (plane/sphere/cylinder/cone/torus in a zone: parameters, rms, best), components, symmetry. Model mm after transform.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "reference_mesh": {
+            "type": "string",
+            "description": "Absolute path of the reference mesh"
+          },
+          "mode": {
+            "type": "string",
+            "enum": [
+              "render",
+              "sections",
+              "height_map",
+              "feature_lines",
+              "fit",
+              "components",
+              "symmetry"
+            ]
+          },
+          "transform": {
+            "type": "object",
+            "additionalProperties": false,
+            "description": "Places the reference mesh in model mm (Y up, X width, Z depth): matrix (4x4 rows) or translate, rotate_deg [x,y,z] (extrinsic X, then Y, then Z) and scale (mm per mesh unit). A Z-up mesh facing -Y needs rotate_deg [-90,0,0]; omit for a mesh already in model coordinates.",
+            "properties": {
+              "matrix": {
+                "type": "array",
+                "items": {
+                  "type": "array",
+                  "items": {
+                    "type": "number"
+                  }
+                }
+              },
+              "translate": {
+                "type": "array",
+                "items": {
+                  "type": "number"
+                }
+              },
+              "rotate_deg": {
+                "type": "array",
+                "items": {
+                  "type": "number"
+                }
+              },
+              "scale": {
+                "type": "number",
+                "exclusiveMinimum": 0
+              }
+            }
+          },
+          "zone": {
+            "type": "array",
+            "items": {
+              "type": "array",
+              "items": {
+                "type": "number"
+              }
+            },
+            "description": "[[min x,y,z],[max x,y,z]]; required for height_map and fit"
+          },
+          "views": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "enum": [
+                "front",
+                "back",
+                "right",
+                "left",
+                "top",
+                "bottom",
+                "isometric",
+                "iso_front_left",
+                "iso_front_right"
+              ]
+            }
+          },
+          "cameras": {
+            "type": "array",
+            "maxItems": 6,
+            "items": {
+              "type": "object"
+            },
+            "description": "Custom cameras {name, direction, up}: direction looks from the eye INTO the model (front [0,0,-1], right [-1,0,0], front-left with the eye at -X [0.55,-0.22,-1]); up defaults to [0,1,0]"
+          },
+          "size": {
+            "type": "integer",
+            "minimum": 256,
+            "maximum": 1600,
+            "default": 900
+          },
+          "sections": {
+            "type": "object",
+            "description": "{axis, from, to, step} or {axis, offsets}; optional window_mm, min_turn_deg, at {\"x\": [0]} (crossings), polylines, polyline_tolerance_mm, max_runs"
+          },
+          "direction": {
+            "type": "string",
+            "enum": [
+              "+X",
+              "-X",
+              "+Y",
+              "-Y",
+              "+Z",
+              "-Z"
+            ],
+            "default": "+Z"
+          },
+          "step_mm": {
+            "type": "number"
+          },
+          "points": {
+            "type": "array",
+            "items": {
+              "type": "array",
+              "items": {
+                "type": "number"
+              }
+            },
+            "description": "height_map: in-plane points to read"
+          },
+          "threshold_mm": {
+            "type": "number",
+            "description": "height_map: recess/bump depth; default scales with the zone"
+          },
+          "crease_angle_deg": {
+            "type": "number",
+            "minimum": 5,
+            "maximum": 150,
+            "default": 25
+          },
+          "max_lines": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 100,
+            "default": 20
+          },
+          "fit": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "enum": [
+                "plane",
+                "sphere",
+                "cylinder",
+                "cone",
+                "torus"
+              ]
+            }
+          },
+          "inlier_mm": {
+            "type": "number"
+          },
+          "limit": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 200,
+            "default": 30
+          },
+          "axes": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "enum": [
+                "X",
+                "Y",
+                "Z"
+              ]
+            }
+          },
+          "image": {
+            "type": "boolean",
+            "description": "Also return an image (render always does)"
+          },
+          "directory": {
+            "type": "string"
+          },
+          "document_path": {
+            "type": "string",
+            "description": "render: part drawn beside the reference"
+          },
+          "expected_revision": {
+            "type": "string"
+          },
+          "bodies": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "execution_timeout_sec": {
+            "type": "number",
+            "exclusiveMinimum": 0,
+            "maximum": 1200.0,
+            "description": "How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result."
+          }
+        },
+        "required": [
+          "reference_mesh",
+          "mode"
+        ],
+        "additionalProperties": false
       }
     },
     "probe_section": {
@@ -5209,7 +5890,7 @@
           "execution_timeout_sec": {
             "type": "number",
             "exclusiveMinimum": 0,
-            "maximum": 45.0,
+            "maximum": 1200.0,
             "description": "How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result."
           }
         },
@@ -5218,7 +5899,7 @@
     },
     "reconcile_session": {
       "name": "reconcile_session",
-      "description": "Only for an unknown outcome (quarantined session): inspect native state by the exact journal operation_id. Not needed after a long operation that finished. Never replays the original command; an orphaned or killed COM worker requires a verified SolidWorks restart.",
+      "description": "Only for an unknown outcome (quarantined session): inspect native state by the journal operation_id; not needed after a finished long operation. Never replays the command; an orphaned COM worker needs a verified SolidWorks restart.",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -5228,7 +5909,7 @@
           "execution_timeout_sec": {
             "type": "number",
             "exclusiveMinimum": 0,
-            "maximum": 45.0,
+            "maximum": 1200.0,
             "description": "How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result."
           }
         },
@@ -5284,7 +5965,7 @@
           "execution_timeout_sec": {
             "type": "number",
             "exclusiveMinimum": 0,
-            "maximum": 45.0,
+            "maximum": 1200.0,
             "description": "How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result."
           },
           "idempotency_key": {
@@ -5349,7 +6030,7 @@
           "execution_timeout_sec": {
             "type": "number",
             "exclusiveMinimum": 0,
-            "maximum": 45.0,
+            "maximum": 1200.0,
             "description": "How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result."
           },
           "idempotency_key": {
@@ -5427,7 +6108,7 @@
           "execution_timeout_sec": {
             "type": "number",
             "exclusiveMinimum": 0,
-            "maximum": 45.0,
+            "maximum": 1200.0,
             "description": "How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result."
           },
           "idempotency_key": {
@@ -5487,7 +6168,7 @@
           "execution_timeout_sec": {
             "type": "number",
             "exclusiveMinimum": 0,
-            "maximum": 45.0,
+            "maximum": 1200.0,
             "description": "How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result."
           },
           "idempotency_key": {
@@ -5550,7 +6231,7 @@
           "execution_timeout_sec": {
             "type": "number",
             "exclusiveMinimum": 0,
-            "maximum": 45.0,
+            "maximum": 1200.0,
             "description": "How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result."
           },
           "idempotency_key": {
@@ -5607,7 +6288,7 @@
           "execution_timeout_sec": {
             "type": "number",
             "exclusiveMinimum": 0,
-            "maximum": 45.0,
+            "maximum": 1200.0,
             "description": "How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result."
           }
         },
@@ -5657,7 +6338,7 @@
           "execution_timeout_sec": {
             "type": "number",
             "exclusiveMinimum": 0,
-            "maximum": 45.0,
+            "maximum": 1200.0,
             "description": "How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result."
           },
           "idempotency_key": {
@@ -5749,7 +6430,7 @@
           "execution_timeout_sec": {
             "type": "number",
             "exclusiveMinimum": 0,
-            "maximum": 45.0,
+            "maximum": 1200.0,
             "description": "How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result."
           },
           "idempotency_key": {
@@ -5846,7 +6527,7 @@
           "execution_timeout_sec": {
             "type": "number",
             "exclusiveMinimum": 0,
-            "maximum": 45.0,
+            "maximum": 1200.0,
             "description": "How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result."
           },
           "document_path": {
@@ -5902,7 +6583,7 @@
           "execution_timeout_sec": {
             "type": "number",
             "exclusiveMinimum": 0,
-            "maximum": 45.0,
+            "maximum": 1200.0,
             "description": "How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result."
           },
           "idempotency_key": {
@@ -5921,6 +6602,123 @@
           }
         },
         "required": []
+      }
+    },
+    "section_reference": {
+      "name": "section_reference",
+      "description": "Cut the built bodies and a reference 3D mesh with one plane in model coordinates: segment counts, how far each section is from the other (mean, max and where) and an overlay image (blue reference, red model).",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "document_path": {
+            "type": "string",
+            "description": "Absolute saved part path"
+          },
+          "expected_revision": {
+            "type": "string",
+            "description": "Optional fresh revision"
+          },
+          "reference_mesh": {
+            "type": "string",
+            "description": "Absolute path of the reference mesh"
+          },
+          "transform": {
+            "type": "object",
+            "additionalProperties": false,
+            "description": "Places the reference mesh in model mm (Y up, X width, Z depth): matrix (4x4 rows) or translate, rotate_deg [x,y,z] (extrinsic X, then Y, then Z) and scale (mm per mesh unit). A Z-up mesh facing -Y needs rotate_deg [-90,0,0]; omit for a mesh already in model coordinates.",
+            "properties": {
+              "matrix": {
+                "type": "array",
+                "items": {
+                  "type": "array",
+                  "items": {
+                    "type": "number"
+                  }
+                }
+              },
+              "translate": {
+                "type": "array",
+                "items": {
+                  "type": "number"
+                }
+              },
+              "rotate_deg": {
+                "type": "array",
+                "items": {
+                  "type": "number"
+                }
+              },
+              "scale": {
+                "type": "number",
+                "exclusiveMinimum": 0
+              }
+            }
+          },
+          "plane": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "axis": {
+                "type": "string",
+                "enum": [
+                  "X",
+                  "Y",
+                  "Z"
+                ]
+              },
+              "offset_mm": {
+                "type": "number",
+                "default": 0
+              },
+              "origin": {
+                "type": "array",
+                "minItems": 3,
+                "maxItems": 3,
+                "items": {
+                  "type": "number"
+                }
+              },
+              "normal": {
+                "type": "array",
+                "minItems": 3,
+                "maxItems": 3,
+                "items": {
+                  "type": "number"
+                }
+              }
+            },
+            "description": "{axis, offset_mm} or {origin, normal}, e.g. {\"axis\": \"Y\", \"offset_mm\": 190}"
+          },
+          "bodies": {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 64,
+            "uniqueItems": true,
+            "items": {
+              "type": "string"
+            }
+          },
+          "directory": {
+            "type": "string"
+          },
+          "verbose": {
+            "type": "boolean",
+            "default": false,
+            "description": "Return the complete answer instead of the compact one"
+          },
+          "execution_timeout_sec": {
+            "type": "number",
+            "exclusiveMinimum": 0,
+            "maximum": 1200.0,
+            "description": "How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result."
+          }
+        },
+        "required": [
+          "document_path",
+          "reference_mesh",
+          "plane"
+        ],
+        "additionalProperties": false
       }
     },
     "section_screenshot": {
@@ -5998,7 +6796,7 @@
           "execution_timeout_sec": {
             "type": "number",
             "exclusiveMinimum": 0,
-            "maximum": 45.0,
+            "maximum": 1200.0,
             "description": "How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result."
           }
         },
@@ -6043,7 +6841,7 @@
           "execution_timeout_sec": {
             "type": "number",
             "exclusiveMinimum": 0,
-            "maximum": 45.0,
+            "maximum": 1200.0,
             "description": "How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result."
           }
         },
@@ -6055,7 +6853,7 @@
     },
     "set_body_color": {
       "name": "set_body_color",
-      "description": "Set body colour, optionally transparency, preserving other material properties. rgb accepts 0-255 or 0-1 when all values are at most 1.",
+      "description": "Appearance: colour whole bodies, optionally with transparency, preserving other material properties; one body (name, rgb) or many in one call (colors: {body: rgb}). rgb accepts 0-255, 0-1 when all values are at most 1, or \"#rrggbb\". Writes are VT_R8 arrays and read back. Face-level colours: set_face_colors; colours in the program: model.appearance.",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -6063,11 +6861,14 @@
             "type": "string"
           },
           "rgb": {
-            "type": "array",
-            "items": {
-              "type": "number"
+            "description": "[r,g,b] 0-255 (or 0-1) or \"#rrggbb\""
+          },
+          "colors": {
+            "type": "object",
+            "additionalProperties": {
+              "description": "[r,g,b] or \"#rrggbb\""
             },
-            "description": "[r,g,b] 0-255 (or 0-1)"
+            "description": "Several bodies at once: {\"Torso\": [46,48,52], \"ChestPlate\": \"#4e7db6\"}"
           },
           "transparency": {
             "type": "number",
@@ -6100,7 +6901,7 @@
           "execution_timeout_sec": {
             "type": "number",
             "exclusiveMinimum": 0,
-            "maximum": 45.0,
+            "maximum": 1200.0,
             "description": "How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result."
           },
           "idempotency_key": {
@@ -6118,10 +6919,7 @@
             "description": "Starting revision from get_model_context; required with idempotency_key or plan_id"
           }
         },
-        "required": [
-          "name",
-          "rgb"
-        ]
+        "required": []
       }
     },
     "set_body_transparency": {
@@ -6164,7 +6962,7 @@
           "execution_timeout_sec": {
             "type": "number",
             "exclusiveMinimum": 0,
-            "maximum": 45.0,
+            "maximum": 1200.0,
             "description": "How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result."
           },
           "idempotency_key": {
@@ -6184,6 +6982,122 @@
         },
         "required": [
           "name"
+        ]
+      }
+    },
+    "set_face_colors": {
+      "name": "set_face_colors",
+      "description": "Appearance / colour / paint faces of the active part by rules, one call for the whole model: [{rgb, component | body | feature, surface_kind, bbox, transparency, label}]. component covers the faces made by that program component and by the components it consumed; later rules win; mirrored bodies copy the colour of the mirror-image face (propagate_mirror). Every write is a VT_R8 array read back; the answer counts faces per colour and body. Does not save: save_document keeps the colours. In a shape program, model.appearance does the same after every build.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "rules": {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 256,
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "rgb"
+              ],
+              "properties": {
+                "rgb": {
+                  "description": "[r,g,b] 0-255 or \"#rrggbb\""
+                },
+                "component": {
+                  "type": "string"
+                },
+                "body": {
+                  "type": "string"
+                },
+                "feature": {
+                  "type": "string"
+                },
+                "surface_kind": {
+                  "type": "string",
+                  "enum": [
+                    "plane",
+                    "cylinder",
+                    "cone",
+                    "sphere",
+                    "torus",
+                    "bspline",
+                    "other"
+                  ]
+                },
+                "bbox": {
+                  "type": "array",
+                  "items": {
+                    "type": "array",
+                    "items": {
+                      "type": "number"
+                    }
+                  },
+                  "description": "[[min x,y,z],[max x,y,z]] mm: face centre inside"
+                },
+                "transparency": {
+                  "type": "number",
+                  "minimum": 0,
+                  "maximum": 1
+                },
+                "label": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "propagate_mirror": {
+            "type": "boolean",
+            "default": true
+          },
+          "document_path": {
+            "type": "string",
+            "description": "Saved part to colour; default the active document"
+          },
+          "allow_unsaved_document": {
+            "type": "boolean",
+            "default": false,
+            "description": "Explicitly allow first geometry in an unsaved document"
+          },
+          "save_path": {
+            "type": "string",
+            "description": "Save unsaved document before first geometry"
+          },
+          "budget": {
+            "type": "object",
+            "additionalProperties": true,
+            "description": "Stop-loss limits"
+          },
+          "ui_guard": {
+            "type": "object",
+            "additionalProperties": true,
+            "description": "Watchdog and known-dialog policy"
+          },
+          "recovery": {
+            "type": "object",
+            "additionalProperties": true,
+            "description": "Finite recovery policy; auto retry is capped at one"
+          },
+          "execution_timeout_sec": {
+            "type": "number",
+            "exclusiveMinimum": 0,
+            "maximum": 1200.0,
+            "description": "How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result."
+          },
+          "idempotency_key": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 256,
+            "description": "Durable request identity; shape mutations derive it from document, starting revision and payload when omitted. An identical request is answered from its receipt (request_receipt.replayed) instead of running twice. It runs again when nothing would be duplicated: a create that left no file, or the same edit after mode=revert. An identical edit that FAILED is not run again: pass a new key to repeat it."
+          },
+          "expected_revision": {
+            "type": "string",
+            "description": "Starting revision from get_model_context; required with idempotency_key or plan_id"
+          }
+        },
+        "required": [
+          "rules"
         ]
       }
     },
@@ -6229,7 +7143,7 @@
           "execution_timeout_sec": {
             "type": "number",
             "exclusiveMinimum": 0,
-            "maximum": 45.0,
+            "maximum": 1200.0,
             "description": "How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result."
           },
           "idempotency_key": {
@@ -6281,7 +7195,7 @@
           "execution_timeout_sec": {
             "type": "number",
             "exclusiveMinimum": 0,
-            "maximum": 45.0,
+            "maximum": 1200.0,
             "description": "How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result."
           }
         },
@@ -6346,7 +7260,7 @@
           "execution_timeout_sec": {
             "type": "number",
             "exclusiveMinimum": 0,
-            "maximum": 45.0,
+            "maximum": 1200.0,
             "description": "How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result."
           },
           "idempotency_key": {
@@ -6403,7 +7317,7 @@
           "execution_timeout_sec": {
             "type": "number",
             "exclusiveMinimum": 0,
-            "maximum": 45.0,
+            "maximum": 1200.0,
             "description": "How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result."
           },
           "idempotency_key": {
@@ -6505,7 +7419,7 @@
           "execution_timeout_sec": {
             "type": "number",
             "exclusiveMinimum": 0,
-            "maximum": 45.0,
+            "maximum": 1200.0,
             "description": "How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result."
           },
           "idempotency_key": {
@@ -6584,7 +7498,7 @@
           "execution_timeout_sec": {
             "type": "number",
             "exclusiveMinimum": 0,
-            "maximum": 45.0,
+            "maximum": 1200.0,
             "description": "How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result."
           },
           "idempotency_key": {
@@ -6673,7 +7587,7 @@
           "execution_timeout_sec": {
             "type": "number",
             "exclusiveMinimum": 0,
-            "maximum": 45.0,
+            "maximum": 1200.0,
             "description": "How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result."
           }
         },
@@ -6684,7 +7598,7 @@
     },
     "wait_operation": {
       "name": "wait_operation",
-      "description": "Collect a long operation: COM-free bounded wait by operation_id. While it runs returns status RUNNING with elapsed_sec and stage; once it finishes returns exactly the result of the original tool, including views. Never cancels, repeats or alters the operation.",
+      "description": "Collect a long operation: COM-free bounded wait by operation_id. While it runs returns a short status RUNNING (elapsed_sec, stage, progress); once it finishes returns exactly the result of the original tool, including views. Never cancels, repeats or alters the operation. Sends MCP progress notifications while it waits.",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -6695,9 +7609,8 @@
           "wait_sec": {
             "type": "number",
             "minimum": 0,
-            "maximum": 45.0,
-            "default": 45.0,
-            "description": "How long this call waits; call again while status is RUNNING"
+            "maximum": 1200.0,
+            "description": "Seconds this call waits: at most 45 for most clients, up to 1200 (default 600) for clients known to hold long calls (get_executor_status: client). Call again while RUNNING"
           }
         },
         "required": [
@@ -6738,7 +7651,7 @@
           "execution_timeout_sec": {
             "type": "number",
             "exclusiveMinimum": 0,
-            "maximum": 45.0,
+            "maximum": 1200.0,
             "description": "How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result."
           }
         },

@@ -52,6 +52,14 @@ ERROR_DEFAULTS = {
     "CAPABILITY_UNAVAILABLE": ("capability", False),
 }
 
+# Errors of the document state: the call is right, the document is not ready for it. They are
+# fixed by the recommended actions (refresh the revision, save, close a sketch), not by new code.
+STATE_CODES = {
+    'STALE_REVISION', 'DOCUMENT_DIRTY', 'REBUILD_REQUIRED', 'ACTIVE_SKETCH', 'DOCUMENT_MISMATCH',
+    'DOCUMENT_NOT_FOUND', 'NO_ACTIVE_DOCUMENT', 'DOCUMENT_ACTIVATION_FAILED', 'NATIVE_REBUILD_PENDING',
+    'HIDDEN_BODY', 'OUTPUT_EXISTS', 'CAD_SESSION_BUSY', 'IDEMPOTENCY_STATE_CHANGED', 'DOCUMENT_UNSAVED',
+    'OBSERVATION_TARGET_REQUIRED', 'ACTIVE_SECTION_VIEW'}
+
 
 def structured_error(code: str, message: str, *, stage: Optional[str] = None,
                      recoverable: Optional[bool] = None,
@@ -59,9 +67,14 @@ def structured_error(code: str, message: str, *, stage: Optional[str] = None,
                      com_hresult: Optional[int] = None,
                      likely_causes=None, conflicting_entities=None,
                      recommended_actions=None, debug_artifacts=None,
-                     details=None) -> Dict[str, Any]:
+                     details=None, fix: Optional[str] = None) -> Dict[str, Any]:
     default_stage, default_recoverable = ERROR_DEFAULTS.get(
         code, ("unknown", False))
+    if fix is None and code in STATE_CODES:
+        fix = 'state'
+    if fix in {'code', 'state'} and recoverable is None:
+        # Changing the program or the document state resolves it; nothing is lost by the failure.
+        default_recoverable = True
     payload = {
         "code": code,
         "message": message,
@@ -75,6 +88,9 @@ def structured_error(code: str, message: str, *, stage: Optional[str] = None,
         "recommended_actions": list(recommended_actions or []),
         "debug_artifacts": list(debug_artifacts or []),
     }
+    if fix:
+        # What resolves the error: 'code' (change the shape program) or 'state' (the document).
+        payload["fix"] = fix
     if details:
         payload["details"] = details
     return payload
@@ -125,9 +141,10 @@ def error_result(owner, code: str, message: str, **kwargs) -> Dict[str, Any]:
     data = dict(kwargs.pop("data", {}) or {})
     data["error"] = structured_error(code, message, **kwargs)
     result = owner._result(False, message, SwErrors.swUnknownError, data)
-    if code in {'PROGRAM_LIMIT', 'DRAFT_COMPLEXITY_LIMIT', 'NATIVE_BOOLEAN_FAILED',
-                'NATIVE_BOOLEAN_DISCONNECTED', 'RPC_CONNECTION_LOST', 'TESSELLATION_READ_FAILED'}:
-        result['error_name'] = code
+    # The domain code is the error at the top level (Error Code: SECTION_ORDER); the numeric
+    # swUnknownError stays reserved for real unknown failures of legacy COM tools.
+    result['error_name'] = code
+    result['error_code'] = -1
     return result
 
 
@@ -251,6 +268,8 @@ class RuntimeState:
                     "arguments_hash": token["arguments_hash"]}
                 self.last_progress_at = time.time()
             self.active_operation = None
+            # The expected duration belongs to the operation that published it.
+            self.operation_expectation = None
         return elapsed
 
     def increment(self, name: str, amount=1):
@@ -258,11 +277,35 @@ class RuntimeState:
             self.metrics[name] = self.metrics.get(name, 0) + amount
             self.last_progress_at = time.time()
 
+    def _sample_cpu(self, now):
+        """CPU time of SolidWorks into the progress, at most every 2 s: a busy rebuild is not a stall."""
+        if not self.progress or now - getattr(self, '_cpu_sampled_at', 0.) < 2.:
+            return
+        self._cpu_sampled_at = now
+        try:
+            from .session_identity import solidworks_cpu_seconds
+            value = solidworks_cpu_seconds()
+        except Exception:
+            value = None
+        if value is None:
+            return
+        previous = self.progress.get('cpu_seconds')
+        if previous is None:
+            # The first sample is a baseline, not evidence of work.
+            self.progress['cpu_seconds'] = round(value, 2)
+        elif value - previous >= .5:
+            self.progress['cpu_seconds'] = round(value, 2)
+            self.progress['last_cpu_advance_at'] = now
+
     def record_progress(self, stage: str, **details):
         """Publish bounded stage telemetry for one long-running operation."""
         with self._lock:
             now = time.time()
+            expectation = getattr(self, 'operation_expectation', None)
+            if expectation:
+                details = {**expectation, **details}
             self.progress = update_progress(self.progress, {"stage": str(stage), **details}, now)
+            self._sample_cpu(now)
             event = progress_snapshot(self.progress, now)
             self.last_progress_at = now
             if self.active_operation is not None:
@@ -292,6 +335,7 @@ class RuntimeState:
 
     def reader_snapshot(self):
         with self._lock:
+            self._sample_cpu(time.time())
             current = copy.deepcopy(self.current_com_call)
             if current:
                 current['elapsed_sec'] = round(time.time() - current['started_at'], 6)

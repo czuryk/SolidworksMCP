@@ -24,6 +24,12 @@ shapely>=2.0
 Pillow>=10.2
 sympy>=1.13,<2
 
+# Exact draft Booleans (analyze, compare_reference draft) and reference-mesh comparison.
+# Without manifold3d the draft falls back to convex upper bounds.
+manifold3d>=3.0
+trimesh>=4.0
+rtree>=1.0
+
 # Verified deep silhouette vectorization backend.  A CUDA build of PyTorch is
 # required; get_capabilities reports the active GPU and cached model state.
 torch>=2.6,<2.8

@@ -232,7 +232,8 @@ The exporter:
 For multibody output, treat per-body STL counts and bboxes as acceptance data.
 Do not infer that a non-empty STL contains the correct body.
 
-A call waits at most 45 s; a longer export answers `RUNNING` and
+A call waits as long as the MCP client allows (45 s through the desktop app
+bridge, up to 10 minutes with Claude Code); a longer export answers `RUNNING` and
 `wait_operation` reports its `stage` until the result arrives.
 `get_session_metrics.active_operation.progress` exposes the current bounded
 stage, and the returned manifest/result includes `progress_events`. Expected

@@ -8,6 +8,8 @@ reasons are in the pitfalls topic of the API lookup.
 
 from __future__ import annotations
 
+import math
+
 import numpy as np
 from .shape_limits import expansion_warnings
 
@@ -42,6 +44,141 @@ def bend_radii(points):
     return result
 
 
+def union_connectivity(program, drafted):
+    """Single-body unions whose drafted inputs cannot touch: the native combine fails (minutes later).
+
+    The drafted extents are exact or upper bounds, so inputs whose boxes are apart (more than
+    0.01 mm) are apart in the built part too. An exact draft union that falls into more pieces
+    than expected_bodies is reported as well.
+    """
+    from .shape_draft import item_bounds
+    warnings = []
+    for node in program.get('nodes') or []:
+        geometry = node.get('geometry') or {}
+        if node.get('kind') != 'combine' or geometry.get('operation') != 'union':
+            continue
+        expected = int(geometry.get('expected_bodies', 1) or 1)
+        seeds = geometry.get('seeds') or []
+        boxes = {}
+        for seed in seeds:
+            item = drafted.get(seed) if drafted else None
+            bounds = item_bounds(item) if item else None
+            if bounds is not None:
+                boxes[seed] = (np.asarray(bounds[0], float), np.asarray(bounds[1], float))
+        if len(boxes) < 2:
+            continue
+        groups = {seed: {seed} for seed in boxes}
+        names = list(boxes)
+        for i, a in enumerate(names):
+            for b in names[i + 1:]:
+                (la, ha), (lb, hb) = boxes[a], boxes[b]
+                if np.all(la <= hb + .01) and np.all(lb <= ha + .01):
+                    merged = groups[a] | groups[b]
+                    for member in merged:
+                        groups[member] = merged
+        parts = {frozenset(group) for group in groups.values()}
+        if len(parts) > expected:
+            gaps = []
+            ordered = sorted(parts, key=len, reverse=True)
+            for part in ordered[1:3]:
+                other = ordered[0]
+                best = None
+                for a in part:
+                    for b in other:
+                        (la, ha), (lb, hb) = boxes[a], boxes[b]
+                        gap = float(np.max(np.maximum(lb - ha, la - hb)))
+                        if best is None or gap < best[0]:
+                            best = (gap, a, b)
+                if best:
+                    gaps.append({'between': [best[1], best[2]], 'box_gap_mm': round(best[0], 3)})
+            warnings.append({'code': 'UNION_DISCONNECTED_PREDICTED', 'component': node['id'],
+                             'expected_bodies': expected, 'predicted_pieces': len(parts),
+                             'groups': [sorted(part) for part in ordered][:4], 'gaps': gaps,
+                             'action': 'the inputs do not touch: move them into contact, add a bridging component, '
+                                       'or set expected_bodies to the number of separate pieces'})
+            continue
+        item = drafted.get(node['id'])
+        solid = item.get('solid') if item else None
+        if solid is not None:
+            try:
+                pieces = len(solid.decompose())
+            except Exception:
+                pieces = None
+            if pieces is not None and pieces > expected:
+                warnings.append({'code': 'UNION_DISCONNECTED_PREDICTED', 'component': node['id'],
+                                 'expected_bodies': expected, 'predicted_pieces': pieces,
+                                 'evidence': 'the exact draft union falls into separate solids',
+                                 'action': 'the inputs touch only by their boxes: move them into contact or raise '
+                                           'expected_bodies'})
+    return warnings
+
+
+def edge_feature_room(program, drafted):
+    """Fillets and chamfers larger than the body leaves room for (native EDGE_FEATURE_FAILED).
+
+    FILLET_EXCEEDS_GEOMETRY (certain): with edges='all' the size is at least half the smallest
+    extent of the body, with another selector at least the smallest extent. FILLET_ROOM_TIGHT
+    (possible, edges='all'): a face of the drafted body (a smooth patch between creases) is
+    narrower than twice the size; the native fillet often absorbs such a face, so it is a hint.
+    """
+    from .mesh_features import smooth_patches
+    from .shape_draft import item_bounds, item_triangles
+    warnings = []
+    for node in program.get('nodes') or []:
+        if node.get('kind') not in {'fillet', 'chamfer'}:
+            continue
+        geometry = node.get('geometry') or {}
+        try:
+            size = float(geometry.get('size'))
+        except (TypeError, ValueError):
+            continue
+        seed = (geometry.get('seeds') or [None])[0]
+        item = drafted.get(seed) if drafted and seed else None
+        if not item or size <= 0:
+            continue
+        edges = geometry.get('edges') or {}
+        every_edge = isinstance(edges, dict) and bool(edges.get('all'))
+        bounds = item_bounds(item)
+        if bounds is not None:
+            smallest = float(np.min(np.asarray(bounds[1], float) - np.asarray(bounds[0], float)))
+            # Rounding every edge eats the size from both sides of the thinnest extent; one loop from one side.
+            limit = smallest / 2 if every_edge else smallest
+            if size >= limit:
+                warnings.append({'code': 'FILLET_EXCEEDS_GEOMETRY', 'component': node['id'], 'size_mm': size,
+                                 'body_min_extent_mm': round(smallest, 3),
+                                 'largest_suggested_mm': round(.9 * limit, 3), 'certainty': 'certain',
+                                 'action': 'reduce the size below ' + ('half ' if every_edge else '') +
+                                           'the thinnest extent of the body'})
+                continue
+        if not every_edge:
+            continue
+        triangles = item_triangles(item)
+        if triangles is None or len(triangles) < 4:
+            continue
+        labels = smooth_patches(triangles, 20.)
+        narrowest = None
+        for label in np.unique(labels):
+            points = triangles[labels == label].reshape(-1, 3)
+            if len(points) < 6:
+                continue
+            centred = points - points.mean(axis=0)
+            _, _, axes = np.linalg.svd(centred, full_matrices=False)
+            spans = np.ptp(centred @ axes.T, axis=0)
+            width = float(spans[1])
+            if width > 1e-6 and (narrowest is None or width < narrowest[0]):
+                narrowest = (width, points.mean(axis=0))
+        if narrowest is not None and 2 * size > 1.05 * narrowest[0]:
+            # Often still buildable (a narrow face between tangent faces is absorbed): a hint, not a verdict.
+            warnings.append({'code': 'FILLET_ROOM_TIGHT', 'component': node['id'], 'size_mm': size,
+                             'narrowest_face_mm': round(narrowest[0], 3),
+                             'near_mm': [round(float(v), 2) for v in narrowest[1]],
+                             'certainty': 'possible',
+                             'action': f"a face of the drafted body is {narrowest[0]:.2f} mm wide, under twice the size: "
+                                       "if the native fillet fails, reduce the size or round only some edges; "
+                                       "mode='preview' with components=[name] answers in seconds"})
+    return warnings
+
+
 def tube_bends(program):
     """Tubes whose path bends tighter than the tube is thick: the native sweep self-intersects."""
     warnings = []
@@ -68,7 +205,7 @@ def tube_bends(program):
     return warnings
 
 
-def wide_masks(program):
+def wide_masks(program, drafted=None):
     """Surface patches whose mask is almost as wide as the curved host it is projected onto.
 
     The mask walls then leave the host surface at a shallow angle: the pocket breaks out in
@@ -76,7 +213,6 @@ def wide_masks(program):
     """
     from .shape_draft import _bounds, draft_components
     from .shape_program import AXES
-    drafted = None
     warnings = []
     for node in program['nodes']:
         if node['kind'] != 'surface_patch':
@@ -104,9 +240,177 @@ def wide_masks(program):
     return warnings
 
 
-def program_warnings(program):
+STEEP_SLOPE = 10.       # mm of radius per mm of height between neighbouring loft stations, or...
+STEEP_LOG_RATE = .4     # ...this change of ln(radius) per mm together with...
+STEEP_LOG_SLOPE = 5.    # ...at least this slope. Calibrated on test lofts: failed ones 12.1-21.8 mm/mm;
+                        # built ones up to 6.7 mm/mm, and a canopy tail (0.57 -> 0.23 mm, 1.1 /mm, 1 mm/mm) built.
+
+
+def steep_lofts(program):
+    """Smooth lofts whose radii change too fast between neighbouring stations: LOFT_STEEP_SECTIONS.
+
+    SolidWorks rejected smooth lofts (no feature, 'neighbouring sections cross') with a width step of
+    18.4 mm/mm while the draft accepted them; every loft that built stayed under 6.7 mm/mm.
+    """
+    import math
+    warnings = []
+    for node in program['nodes']:
+        g = node['geometry']
+        if node['kind'] != 'sectioned_solid' or g.get('spans') == 'linear' or len(g['sections']) < 3:
+            continue
+        spans = []
+        for index, (a, b) in enumerate(zip(g['sections'], g['sections'][1:])):
+            step = b[0] - a[0]
+            if step <= 0:
+                continue
+            slope = max(abs(b[1] - a[1]), abs(b[2] - a[2])) / step
+            rate = max(abs(math.log(b[1] / a[1])), abs(math.log(b[2] / a[2]))) / step
+            if slope > STEEP_SLOPE or (rate > STEEP_LOG_RATE and slope > STEEP_LOG_SLOPE):
+                spans.append({'stations': [index + 1, index + 2], 'section_indices': [index, index + 1],
+                              'at': [round(a[0], 4), round(b[0], 4)],
+                              'radii': [[round(a[1], 4), round(a[2], 4)], [round(b[1], 4), round(b[2], 4)]],
+                              'slope_mm_per_mm': round(slope, 2), 'log_rate_per_mm': round(rate, 3)})
+        if spans:
+            worst = max(spans, key=lambda item: item['slope_mm_per_mm'])
+            auto = g.get('spans') == 'auto'
+            warnings.append({
+                'code': 'LOFT_STEEP_SECTIONS', 'component': node['id'], 'stations': worst['stations'],
+                'section_indices': worst['section_indices'], 'at': worst['at'], 'radii': worst['radii'],
+                'slope_mm_per_mm': worst['slope_mm_per_mm'], 'log_rate_per_mm': worst['log_rate_per_mm'],
+                'spans': spans[:6],
+                'action': ((f"spans='auto' splits the loft at stations {worst['stations']} if the smooth loft "
+                            'fails natively; ' if auto else '') +
+                           f"radii change {worst['slope_mm_per_mm']} mm per mm between stations {worst['stations']} "
+                           f"(at {worst['at']}): a smooth native loft usually fails above 10 mm/mm. Spread these "
+                           "stations, smooth the change over more length, use spans='linear' (or 'auto'), or "
+                           'split the loft into two components')})
+    return warnings
+
+
+def contact_warnings(program, drafted):
+    """COPLANAR_UNION_CONTACT: inputs of a union or intersection that overlap and touch in one plane."""
+    meta = getattr(drafted, 'meta', None) or {}
+    lines = program.get('component_lines') or {}
+    grouped = {}
+    for item in meta.get('contacts') or []:
+        key = (item['combine'], tuple(sorted(item['components'])))
+        grouped.setdefault(key, []).append(item)
+    warnings = []
+    for (combine, names), items in grouped.items():
+        planes = list(dict.fromkeys(item['plane']['text'] for item in items))
+        warnings.append({
+            'code': 'COPLANAR_UNION_CONTACT', 'component': combine, 'components': list(names),
+            'operation': items[0]['operation'], 'kind': items[0]['kind'], 'plane': planes[0], 'planes': planes,
+            'at_mm': items[0]['at_mm'],
+            'contacts': [{key: item[key] for key in ('kind', 'plane', 'at_mm', 'area_mm2', 'edge_length_mm')
+                          if key in item} for item in items[:6]],
+            **({'line': lines[combine]} if combine in lines else {}),
+            'action': (f"{' and '.join(names)} overlap in {combine} and also touch in the plane "
+                       f"{', '.join(planes)}: the native {items[0]['operation']} leaves an invalid body there. "
+                       'Separate the faces by at least 0.01 mm or make the intersection transversal')})
+    return warnings
+
+
+CURVATURE_SHARE = .5    # A patch thickness from half the surface radius on fails to thicken.
+
+
+def patch_curvature(program, drafted):
+    """SURFACE_PATCH_CURVATURE: a patch zone curved tighter than twice its thickness, or across a face seam.
+
+    The radius comes from the draft mesh of the host in the zone of the mask (normal turn between
+    neighbouring facets); a sectioned_solid loft has native face seams at its four quarter meridians.
+    """
+    import numpy as np
+    from .shape_draft import item_bounds, item_triangles
+    warnings = []
+    nodes = {node['id']: node for node in program['nodes']}
+    for node in program['nodes']:
+        if node['kind'] != 'surface_patch':
+            continue
+        g = node['geometry']
+        host_name, mask_name = g['seeds'][:2]
+        host, mask = drafted.get(host_name), drafted.get(mask_name)
+        if not host or not mask:
+            continue
+        triangles = item_triangles(host)
+        bounds = item_bounds(mask)
+        if triangles is None or bounds is None:
+            continue
+        low, high = np.asarray(bounds[0]) - 1., np.asarray(bounds[1]) + 1.
+        centers = triangles.mean(axis=1)
+        zone = np.all((centers >= low) & (centers <= high), axis=1)
+        if zone.sum() < 2:
+            continue
+        corners = triangles[zone]
+        normals = np.cross(corners[:, 1] - corners[:, 0], corners[:, 2] - corners[:, 0])
+        length = np.linalg.norm(normals, axis=1)
+        valid = length > 1e-12
+        corners, normals, middle = corners[valid], normals[valid] / length[valid][:, None], centers[zone][valid]
+        if len(corners) < 2:
+            continue
+        # Neighbouring facets share an edge; compare each facet with its nearest facets.
+        from scipy.spatial import cKDTree
+        tree = cKDTree(middle)
+        distance, index = tree.query(middle, k=min(4, len(middle)))
+        thickness = float(g['thickness']) + abs(float(g.get('offset', 0.)))
+        inward = bool(g.get('inward')) or float(g.get('offset', 0.)) < 0
+        smallest, sharp = None, 0
+        for i in range(len(middle)):
+            for d, j in zip(distance[i][1:], index[i][1:]):
+                if d <= 1e-9:
+                    continue
+                cos = float(np.clip(np.dot(normals[i], normals[j]), -1., 1.))
+                angle = math.acos(cos)
+                if angle > math.radians(30):
+                    sharp += 1
+                    continue
+                if angle < 1e-6:
+                    continue
+                convex = float(np.dot(normals[j] - normals[i], middle[j] - middle[i])) > 0
+                # Inward thickening collapses on convex surfaces, outward on concave ones.
+                if convex != inward:
+                    continue
+                radius = float(d) / angle
+                if smallest is None or radius < smallest:
+                    smallest = radius
+        seams = []
+        host_node = nodes.get(host_name) or {}
+        if host_node.get('kind') == 'sectioned_solid':
+            from .shape_draft import _axis_base
+            from .shape_program import AXES, CROSS_AXES
+            axis = host_node['geometry'].get('axis', 'Y')
+            _, ca, cb = _axis_base(host_node['geometry'], axis)
+            for name, center in zip(CROSS_AXES[axis], (ca, cb)):
+                k = AXES.index(name)
+                if bounds[0][k] < center < bounds[1][k]:
+                    seams.append(f'{name} = {round(float(center), 4):g}')
+        tight = smallest is not None and thickness >= CURVATURE_SHARE * smallest
+        # A seam alone is no cause: patches across the X = 0 seam of a loft build (a loft test fixture).
+        if tight or sharp:
+            warnings.append({
+                'code': 'SURFACE_PATCH_CURVATURE', 'component': node['id'], 'host': host_name, 'mask': mask_name,
+                **({'min_radius_mm': round(smallest, 3)} if smallest is not None else {}),
+                'thickness_mm': round(thickness, 4), **({'crosses_seams': seams} if seams else {}),
+                **({'crosses_face_edges': True} if sharp else {}),
+                'action': ('the patch zone ' + ' and '.join(filter(None, [
+                    f'curves with a radius of {round(smallest, 3)} mm, under twice the thickness' if tight else '',
+                    'crosses an edge between host faces' if sharp else ''])) +
+                    ': the native offset and thicken can fail. Keep the mask on one face, reduce the '
+                    'thickness, or use surface_panel on a cylinder or sphere')})
+    return warnings
+
+
+def program_warnings(program, drafted=None):
+    """Warnings that predict native failures; drafted (draft_components) is shared when the caller has it.
+
+    Without a draft only the checks that do not need one run (tube bends, steep lofts, limits).
+    """
     found = []
-    for check in (tube_bends, wide_masks, expansion_warnings):
+    checks = [tube_bends, steep_lofts, expansion_warnings, lambda p: wide_masks(p, drafted)]
+    if drafted is not None:
+        checks += [lambda p: contact_warnings(p, drafted), lambda p: patch_curvature(p, drafted),
+                   lambda p: union_connectivity(p, drafted), lambda p: edge_feature_room(p, drafted)]
+    for check in checks:
         try:
             found.extend(check(program))
         except Exception:

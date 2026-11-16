@@ -77,12 +77,18 @@ class ExtentTests(unittest.TestCase):
         self.assertEqual(list(extents['bodies']), ['C'])
         self.assertEqual(extents['estimated'], [])
         self.assertTrue(near(extents['bodies']['C'], [-4, 0, -4, 14, 2, 4]))
-        # A hole inside the target keeps its extents exact; a cut across its end is only an upper bound.
+        # Holes and cuts across an end are evaluated on meshes: exact, not an upper bound.
         inner = ('a = model.rounded_prism("A", 20, 20, 10, 2)\nb = model.tube("B", [(0, 0, -3), (0, 0, 3)], 2)\n'
                  'model.combine("C", [a, b], operation="difference")')
         self.assertEqual(draft_extents(run_program(inner))['estimated'], [])
         end = inner.replace('(0, 0, -3), (0, 0, 3)', '(0, 0, 0), (0, 0, 30)')
-        self.assertEqual(draft_extents(run_program(end))['estimated'], ['C'])
+        self.assertEqual(draft_extents(run_program(end))['estimated'], [])
+        across = inner.replace('model.tube("B", [(0, 0, -3), (0, 0, 3)], 2)',
+                               'model.rounded_prism("B", 30, 30, 10, 0, center=(0, 15, 0))')
+        self.assertTrue(near(draft_extents(run_program(across))['bodies']['C'], [-10, -10, -5, 10, 0, 5]))
+        # Without draft solids the old convex bound stays, and says so.
+        program = run_program(end)
+        self.assertEqual(draft_extents(program, draft_components(program, solids=False))['estimated'], ['C'])
         patch = ('h = model.sectioned_solid("H", [(0, 10, 10), (30, 10, 10)])\n'
                  'm = model.rounded_prism("M", 12, 6, 16, 2, center=(0, 12, 8))\n'
                  'model.surface_patch("P", h, m, 2, inward=True)')
@@ -173,7 +179,7 @@ class ToolTests(unittest.TestCase):
         plain = dispatch_new_tool(server.sw_automation, 'execute_model_code', {'code': FIXTURE})
         self.assertEqual(len(plain['data']['draft']['bodies']), 9)
         self.assertNotIn('images', plain['data'])
-        self.assertLessEqual(len(json.dumps(plain['data'], separators=(',', ':'))), 2700)   # Includes warnings and three numerical budget fields.
+        self.assertLessEqual(len(json.dumps(plain['data'], separators=(',', ':'))), 2950)   # Includes warnings (with warning_id), source_sha256 and three numerical budget fields.
 
     def test_draft_options_are_validated(self):
         bad = dispatch_new_tool(server.sw_automation, 'execute_model_code', {'code': FIGURE, 'draft_views': ['iso']})

@@ -9,9 +9,12 @@ rebuilt and have all 1–64 solid bodies visible. Optional `expected_bodies` gua
 the exact body-name set. The tool preserves source bytes and publishes native
 SLDPRT, STEP, one STL per body and a manifest only after structural acceptance.
 Default tessellation deviation is 0.02 mm; choose a different value for a concrete
-requirement, not as a response to every visual discrepancy. On a nine-body model
-the export takes 100-115 s: the call answers `RUNNING` and `wait_operation`
-returns the result.
+requirement, not as a response to every visual discrepancy. On a 297-component,
+four-body part the export takes about 60 s, most of it writing the STL: the call
+answers `RUNNING` and `wait_operation` returns the result. The kernel and feature
+check is cached per revision (`preflight_cache`: hit after
+`inspect_model(precision="delivery")` of the same revision, partial after an edit
+that left some bodies unchanged).
 
 ## What acceptance means
 

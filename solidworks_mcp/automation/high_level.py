@@ -1534,8 +1534,19 @@ print(json.dumps({"coordinates": list(offset.exterior.coords),
 
     @staticmethod
     def _ordered_facet_vertices(tessellation, fin_ids, fin_reader=None):
+        fin_ids = list(fin_ids or [])
+        if len(fin_ids) == 3 and fin_reader is not None:
+            # Two fins of a triangle already name its three vertices: one COM read less per facet
+            # (a third of the fin reads). Anything unusual falls back to all three fins.
+            first = list(fin_reader(int(fin_ids[0])) or [])
+            second = list(fin_reader(int(fin_ids[1])) or [])
+            if len(first) == 2 and len(second) == 2:
+                a, b = int(first[0]), int(first[1])
+                rest = {int(second[0]), int(second[1])} - {a, b}
+                if a != b and len(rest) == 1 and len({int(second[0]), int(second[1])} & {a, b}) == 1:
+                    return [a, b, rest.pop()]
         edges = []
-        for fin_id in list(fin_ids or []):
+        for fin_id in fin_ids:
             vertices = list((fin_reader(int(fin_id)) if fin_reader else com_get(
                 tessellation, "GetFinVertices", int(fin_id), default=None)) or [])
             if len(vertices) != 2:

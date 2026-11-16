@@ -42,6 +42,28 @@ def sync_wait_limit():
     return value if math.isfinite(value) and value > 0 else DEFAULT_SYNC_WAIT_SEC
 
 
+def _seconds(name, default):
+    try:
+        value = float(os.environ.get(name, default))
+    except ValueError:
+        return default
+    return value if math.isfinite(value) and value > 0 else default
+
+
+def max_wait_limit():
+    """Longest wait a caller may ask for (wait_sec, execution_timeout_sec).
+
+    20 minutes stays below the 30-minute idle timeout of Claude Code even if no progress
+    notification reached it.
+    """
+    return _seconds('SOLIDWORKS_MCP_MAX_WAIT_SEC', 1200.)
+
+
+def long_wait_default():
+    """Default wait for clients that keep a tool call open for minutes: a whole build or export."""
+    return _seconds('SOLIDWORKS_MCP_LONG_WAIT_SEC', 600.)
+
+
 def failure(code, message, **data):
     return {'success': False, 'message': message, 'error_code': -1,
             'error_name': code, 'data': data}
@@ -70,11 +92,35 @@ def snapshot(op):
             'progress': progress_snapshot(op.progress), 'next': 'wait_operation'}
 
 
+def compact_progress(progress):
+    """The counters a caller reads in a RUNNING answer: phase, done of total, percent, ETA, stall."""
+    if not progress:
+        return None
+    result = {'phase': progress.get('phase'), 'completed': progress.get('completed'), 'total': progress.get('total'),
+              'percent': progress.get('phase_percent'), 'eta_sec': progress.get('eta_sec'),
+              'warning': progress.get('warning')}
+    if progress.get('component'):
+        result['at'] = progress['component']
+    return {key: value for key, value in result.items() if value is not None}
+
+
 def running(op):
-    """Not an error: the caller stopped waiting, the operation did not stop."""
+    """Not an error: the caller stopped waiting, the operation did not stop.
+
+    About 300 bytes: every RUNNING answer lands in the caller's context, a long build can
+    produce several, and the full progress record is one get_executor_status away.
+    """
+    progress = compact_progress(progress_snapshot(op.progress))
+    data = {'status': 'RUNNING', 'operation_id': op.id, 'tool': op.name,
+            'elapsed_sec': round(time.time() - op.created_at, 1), 'stage': op.stage}
+    if progress:
+        if progress.get('phase') == op.stage:
+            progress.pop('phase')
+        if progress:
+            data['progress'] = progress
+    data['next'] = 'wait_operation'
     return {'success': True, 'error_code': 0, 'error_name': 'swSuccess',
-            'message': f'{op.name} is still running; call wait_operation with this operation_id',
-            'data': snapshot(op)}
+            'message': 'Still running: collect it with wait_operation(operation_id)', 'data': data}
 
 
 def busy(message, op=None):
@@ -415,10 +461,11 @@ class StaExecutor:
                     op.record.update(status=op.status, returned_at=time.time(), result_summary=summary(result))
                     self._write(op.record)
                 op.result = result
-                result.setdefault('data', {})['executor'] = {
-                    'operation_id': op.id, 'status': op.status,
-                    'progress': progress_snapshot(op.progress),
-                    'sta_thread_id': threading.get_ident()}
+                executor = {'operation_id': op.id, 'status': op.status}
+                progress = compact_progress(progress_snapshot(op.progress))
+                if progress:
+                    executor['progress'] = progress
+                result.setdefault('data', {})['executor'] = executor
                 if not result.get('success'):
                     result['data'].setdefault('operation_id', op.id)
                     result['data'].setdefault('stage', op.progress.get('phase', 'running'))

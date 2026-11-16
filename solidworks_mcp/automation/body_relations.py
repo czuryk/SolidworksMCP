@@ -6,6 +6,9 @@ from .com_utils import com_get, typed, resolve_solidworks_constant
 
 CONTACT_MM = 1e-5
 NUMERIC_MM = 1e-7
+# ClosestDistance agrees with the nominal geometry to about 1e-4 mm: a 0.2 mm clearance built
+# exactly came back as 0.199769. A limit is met when the measured value is within this slack.
+CLEARANCE_SLACK_MM = 1e-3
 
 
 def validate_pairs(queries):
@@ -15,9 +18,20 @@ def validate_pairs(queries):
         raise ProgramError('INVALID_BODY_PAIRS', 'Supply one to eight targeted body pairs')
     ids = set()
     for q in queries:
-        allowed = {'id', 'a', 'b', 'min_clearance_mm', 'max_clearance_mm'}
+        # scale: the model is printed this many times larger; clearance limits are then print mm.
+        allowed = {'id', 'a', 'b', 'min_clearance_mm', 'max_clearance_mm', 'scale', 'zone', 'fit_check',
+                   'local_minima'}
         if not isinstance(q, dict) or set(q)-allowed or not {'id', 'a', 'b'} <= set(q):
             raise ProgramError('INVALID_BODY_PAIRS', 'Each pair needs id, a and b')
+        for key in ('fit_check', 'local_minima'):
+            if key in q and not isinstance(q[key], bool):
+                raise ProgramError('INVALID_BODY_PAIRS', f'{key} is true or false')
+        if 'zone' in q:
+            zone = q['zone']
+            if (not isinstance(zone, list) or len(zone) != 2 or
+                    any(not isinstance(p, list) or len(p) != 3 or
+                        any(isinstance(v, bool) or not isinstance(v, (int, float)) for v in p) for p in zone)):
+                raise ProgramError('INVALID_BODY_PAIRS', 'zone is [[min x, y, z], [max x, y, z]] in mm')
         if not isinstance(q['id'], str) or not 1 <= len(q['id']) <= 80 or q['id'] in ids:
             raise ProgramError('INVALID_BODY_PAIRS', 'Pair ids must be unique nonempty strings')
         ids.add(q['id'])
@@ -145,18 +159,74 @@ def measure_pair(doc, a, b, query=None):
     query = query or {}
     if 'min_clearance_mm' in query or 'max_clearance_mm' in query:
         passed = None
+        strict = None
+        low, high = query.get('min_clearance_mm', 0), query.get('max_clearance_mm', math.inf)
         if evidence['interference'] is True:
             passed = False
         elif evidence['relation'] != 'UNKNOWN':
-            passed = (distance + NUMERIC_MM >= query.get('min_clearance_mm', 0) and
-                      distance - NUMERIC_MM <= query.get('max_clearance_mm', math.inf))
+            strict = low <= distance <= high
+            passed = distance + CLEARANCE_SLACK_MM >= low and distance - CLEARANCE_SLACK_MM <= high
         evidence['clearance_check'] = {
             **{k: query[k] for k in ('min_clearance_mm', 'max_clearance_mm') if k in query},
-            'passed': passed, 'numeric_slack_mm': NUMERIC_MM}
+            'passed': passed, 'numeric_slack_mm': CLEARANCE_SLACK_MM,
+            **({'raw_mm': round(distance, 6)} if distance is not None else {}),
+            **({'within_numeric_tolerance': True} if passed and strict is False else {})}
     return evidence
 
 
-def measure_pairs(automation, doc, record, queries):
+def local_evidence(automation, doc, query, a, b, bodies, cache_key=None):
+    """fit_check, zone and local_minima of one pair: analytic fits and tessellation places."""
+    from .fit_checks import analytic_faces, coaxial_fits, near_places
+    result = {}
+    if query.get('fit_check'):
+        try:
+            fits = coaxial_fits(analytic_faces(bodies[a]), analytic_faces(bodies[b]))
+            low = query.get('min_clearance_mm')
+            high = query.get('max_clearance_mm')
+            for fit in fits:
+                if low is not None or high is not None:
+                    radial = fit['radial_clearance_mm']
+                    fit['passed'] = ((low is None or radial + CLEARANCE_SLACK_MM >= low) and
+                                     (high is None or radial - CLEARANCE_SLACK_MM <= high))
+            result['fit_check'] = {'fits': fits, 'method': 'analytic cylinders (ISurface.CylinderParams), coaxial within '
+                                                            '0.25 mm and 1 deg; radial = hole minus pin radius',
+                                   **({} if fits else {'note': 'no coaxial pin and hole faces between these bodies'})}
+        except Exception as exc:
+            result['fit_check'] = {'error': _failure('fit_check', exc)}
+    if query.get('zone') or query.get('local_minima'):
+        try:
+            from .native_mesh import document_meshes
+            meshes = document_meshes(automation, doc, {a, b}, detail=True, cache_key=cache_key)
+            threshold = max(1., 3 * float(query.get('min_clearance_mm') or 0), float(query.get('max_clearance_mm') or 0) + .5)
+            places, best = near_places(meshes[a]['triangles'], meshes[b]['triangles'], threshold_mm=threshold,
+                                       zone=query.get('zone'), normals_a=meshes[a].get('normals'),
+                                       normals_b=meshes[b].get('normals'))
+            if query.get('zone'):
+                zone_check = {'zone': query['zone'],
+                              'method': 'tessellation of both bodies, samples every 0.12 mm; tolerance_mm bounds the '
+                                        'chord error of the facets there',
+                              **(best or {'note': 'no faces of both bodies inside the zone'})}
+                if best and ('min_clearance_mm' in query or 'max_clearance_mm' in query):
+                    value, error = best['min_distance_mm'], best['tolerance_mm'] + CLEARANCE_SLACK_MM
+                    low, high = query.get('min_clearance_mm', -math.inf), query.get('max_clearance_mm', math.inf)
+                    # Tri-state: a limit inside the error band of the measurement is not decided.
+                    if value - error >= low and value + error <= high:
+                        zone_check['passed'] = True
+                    elif value + error < low or value - error > high:
+                        zone_check['passed'] = False
+                    else:
+                        zone_check['passed'] = None
+                result['zone_check'] = zone_check
+            if query.get('local_minima'):
+                result['local_minima'] = {'threshold_mm': round(threshold, 4), 'places': places,
+                                          'method': 'tessellation; negative distance: inside the other body; within '
+                                                    'tolerance_mm (chord error of the facets) the state is contact'}
+        except Exception as exc:
+            result['local_error'] = _failure('local', exc)
+    return result
+
+
+def measure_pairs(automation, doc, record, queries, cache_key=None):
     if not queries:
         return []
     bodies = {str(com_get(b, 'Name')): b for b in automation._get_solid_bodies(doc)}
@@ -183,5 +253,14 @@ def measure_pairs(automation, doc, record, queries):
     resolved = [(q, resolve(q['a']), resolve(q['b'])) for q in queries]
     if any(a == b for _, a, b in resolved):
         raise ProgramError('BODY_PAIR_SCOPE', 'Choose two distinct bodies')
-    return [{'id': q['id'], 'a': q['a'], 'b': q['b'], 'body_a': a, 'body_b': b,
-             **measure_pair(doc, bodies[a], bodies[b], q)} for q, a, b in resolved]
+    result = []
+    for q, a, b in resolved:
+        item = {'id': q['id'], 'a': q['a'], 'b': q['b'], 'body_a': a, 'body_b': b,
+                **measure_pair(doc, bodies[a], bodies[b], q)}
+        if q.get('fit_check') or q.get('zone') or q.get('local_minima'):
+            item.update(local_evidence(automation, doc, q, a, b, bodies, cache_key))
+            if item.get('relation') == 'CONTACT_OR_NEAR' and (item.get('fit_check') or {}).get('fits'):
+                item['coverage'] = ('Global minimum: the bodies touch somewhere; fit_check gives the clearance of '
+                                    'each coaxial pin and hole')
+        result.append(item)
+    return result

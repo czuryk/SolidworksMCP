@@ -83,10 +83,17 @@ class CleanupTests(unittest.TestCase):
         self.assertTrue(inspect_mesh(output,1/6,BOX,.02)['passed'])
 
     def test_holes_duplicates_nonmanifold_and_inward_shell_rejected(self):
-        bad=[TETRA[:-1],np.concatenate([TETRA,TETRA[:1]]),TETRA[:,::-1],
+        # Two duplicates are beyond the removal limit of a small mesh; one is removed (next test).
+        bad=[TETRA[:-1],np.concatenate([TETRA,TETRA[:1],TETRA[1:2]]),TETRA[:,::-1],
              np.concatenate([TETRA,-TETRA[:,::-1]])]
         for tri in bad:
             with self.subTest(facets=len(tri)),self.assertRaises(ProgramError):self.cleanup(tri)
+
+    def test_one_exact_duplicate_facet_is_removed_and_audited(self):
+        output,audit=self.cleanup(np.concatenate([TETRA,TETRA[:1]]))
+        self.assertEqual(audit['removed_duplicate_facet_indices'],[4])
+        self.assertEqual(len(output),4)
+        self.assertTrue(inspect_mesh(output,1/6,BOX,.02)['passed'])
 
     def test_multiple_and_inner_shells_are_never_globally_reoriented(self):
         for tri,volume in [(np.concatenate([TETRA,TETRA+2]),1/3),

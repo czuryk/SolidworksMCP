@@ -24,7 +24,18 @@ def decode(value):
 
 
 def emit(expr, symbols):
-    value = symbolic(scalar(expr))
+    """Native equation text of an expression; memoised on the expression and the symbol names.
+
+    Factoring with sympy dominates recipe planning (7 s for a 300-component program), and an
+    edit plans the same recipes three times: the cache makes every plan after the first cheap.
+    """
+    return _emit(scalar(expr), tuple(sorted(symbols.items())))
+
+
+@lru_cache(maxsize=65536)
+def _emit(expr, symbol_items):
+    symbols = dict(symbol_items)
+    value = symbolic(expr)
     t = sp.Symbol('t', real=True)
     if value.has(t) and value.is_polynomial(t):
         # Factoring an almost linear polynomial can produce a tiny common
@@ -45,7 +56,13 @@ def emit_dimension(expr, symbols):
     Curve emission is deliberately separate to preserve stored native recipes.
     Non-affine expressions retain their established representation.
     """
-    value = symbolic(scalar(expr))
+    return _emit_dimension(scalar(expr), tuple(sorted(symbols.items())))
+
+
+@lru_cache(maxsize=65536)
+def _emit_dimension(expr, symbol_items):
+    symbols = dict(symbol_items)
+    value = symbolic(expr)
     variables = sorted(value.free_symbols, key=str)
     if variables and value.is_polynomial(*variables):
         polynomial = sp.Poly(value, *variables)
@@ -70,7 +87,7 @@ def retained_native_curve(planned, stored):
     return reverse_native_curve(planned) if stored.get('parameter_reversed') else planned
 
 
-@lru_cache(maxsize=16384)
+@lru_cache(maxsize=65536)
 def symbolic(expr):
     op,args=expr.op,expr.args
     if op=='literal':
@@ -211,6 +228,59 @@ def orient_path_chord(curve,values):
     return orient_path_curve(curve,values)
 
 
+def segment(a, b):
+    """Straight equation curve from point a to point b, t in 0..1."""
+    return (add(a, scale(sub(b, a), T)), 0., 1.)
+
+
+def panel_curves(geometry, sector, values):
+    """(path, profile curves) of one swept sector of a surface_panel.
+
+    The path is the arc of the sector through the middle of its section. The section is drawn in
+    the half-plane through the axis where the path starts: a rectangle, or on a sphere the band
+    between two arcs. Angles are degrees about the axis (Y: 0 = +Z toward +X; X: 0 = +Y toward
+    +Z; Z: 0 = +X toward +Y), turning right-handed. No native dimension and no body move: the
+    curves carry every value, so a definition edit rewrites them in place.
+    """
+    axis = geometry.get('axis', 'Y')
+    origin = list(geometry.get('origin') or (scalar(0),) * 3)
+    along = [scalar(1. if k == axis else 0.) for k in AXES]
+    zero = scalar(0)
+
+    def radial(angle):
+        turn = angle * (math.pi / 180)
+        s, c = sin(turn), cos(turn)
+        return {'Y': [s, zero, c], 'X': [zero, c, s], 'Z': [c, s, zero]}[axis]
+
+    def at(radius, height, angle):
+        return add(origin, add(scale(radial(angle), radius), scale(along, height)))
+
+    sphere = geometry['host'] == 'sphere'
+
+    def across(radius, height):
+        """Distance from the axis of the section edge of that radius at a height."""
+        return sqrt(radius * radius - height * height) if sphere else radius
+
+    inner, outer = sector['inner'], sector['outer']
+    (h0, h1), (a0, a1) = sector['heights'], sector['angles']
+    middle = (h0 + h1) / 2
+    path = (at((across(inner, middle) + across(outer, middle)) / 2, middle, a0 + (a1 - a0) * T), 0., 1.)
+    oriented = orient_path_chord(path, values)
+    angle = a0 if oriented is path else a1      # The section stands where the drawn path starts.
+    if sphere:
+        def arc(radius, start, end):
+            height = start + (end - start) * T
+            return orient_path_curve((at(across(radius, height), height, angle), 0., 1.), values)
+        profile = [arc(outer, h0, h1),
+                   segment(at(across(outer, h1), h1, angle), at(across(inner, h1), h1, angle)),
+                   arc(inner, h1, h0),
+                   segment(at(across(inner, h0), h0, angle), at(across(outer, h0), h0, angle))]
+    else:
+        corners = [at(r, h, angle) for r, h in ((inner, h0), (outer, h0), (outer, h1), (inner, h1))]
+        profile = [segment(p, q) for p, q in zip(corners, corners[1:] + corners[:1])]
+    return oriented, profile
+
+
 def placement_steps(name, geometry, values, globals_map):
     """Keep rotation and translation separate: the SW API ignores one if mixed."""
     steps=[]
@@ -273,6 +343,10 @@ def plan_recipes(program, dimensions):
         edge_feature = None
         pattern = None
         spans = None
+        panel = None
+        loft_auto = False      # spans='auto': split the smooth loft where the native one fails.
+        loft_stations = None   # Resolved (height, ra, rb[, ca, cb]) of a sectioned_solid, for loft diagnosis.
+        loft_vertex0 = None    # Polygon loft: section sketch -> model point (m) of its first vertex.
         if kind == 'anchored_extrude':
             direction = resolve(g['direction'], values)
             origin = resolve(g['origin'], values)
@@ -324,7 +398,13 @@ def plan_recipes(program, dimensions):
             if g.get('spans') == 'linear':
                 spans = 'linear'
                 variant.append('spans=linear')
-            for i,(y,rx,rz) in enumerate(g['sections']):
+            elif g.get('spans') == 'auto':
+                # One smooth loft; split natively only where SolidWorks rejects it.
+                variant.append('spans=auto')
+                loft_auto = True
+            loft_stations = [list(resolve(section, values)) for section in g['sections']]
+            for i,section in enumerate(g['sections']):
+                y,rx,rz = section[:3]
                 if g.get('profile_representation')=='rational_quarters_v2':
                     # Share each emitted radius across adjacent quarter endpoints.
                     # Folding 2*radius independently can leave a rounding seam.
@@ -334,6 +414,9 @@ def plan_recipes(program, dimensions):
                         along,ca,cb = y,cx,cz
                     else:
                         along,ca,cb = y,scalar(0),scalar(0)
+                    if len(section)==5:
+                        # A section with its own centre: a leaning or curved loft axis.
+                        ca,cb = ca+section[3],cb+section[4]
                     center = [emit_dimension(v,dimensions) for v in (ca,along,cb)]
                     radii = [emit_dimension(v,dimensions) for v in (rx,rz)]
                     c='((1-t^2)/(1+t^2))';s='((2*t)/(1+t^2))'
@@ -348,6 +431,10 @@ def plan_recipes(program, dimensions):
                         # Each ruled span owns both of its sections: an interior station is drawn twice.
                         sketches.append({'name':name+f'_Section{i+1}b','mode':'3d','axis':False,
                                          'curves':[dict(curve) for curve in curves]})
+                elif len(section)==5:
+                    raise ProgramError('INVALID_SECTIONS',
+                        'Centre offsets need the current section recipe; rebuild this component under a new name',
+                        component=name)
                 elif g.get('profile_representation')=='rational_quarters':
                     c=(1-T*T)/(1+T*T);s=2*T/(1+T*T)
                     curves=[([cx+rx*(ux*c-uz*s),y,cz+rz*(uz*c+ux*s)],0.,1.)
@@ -357,6 +444,30 @@ def plan_recipes(program, dimensions):
                     # Retain the native curve topology of previously saved parts.
                     xyz=[cx+rx*cos(T),y,cz+rz*sin(T)]
                     sketch(f'_Section{i+1}',[(xyz,0.,math.pi),(xyz,math.pi,2*math.pi)])
+        elif kind == 'loft':
+            # Polygon sections as closed chains of straight equation curves in 3D sketches; the
+            # connector of every section starts at its first vertex, so vertex k joins vertex k.
+            build_axis = g.get('axis','Z')
+            cross_a,cross_b = CROSS_AXES[build_axis]
+            base = dict(zip(AXES,g['origin'])) if g.get('origin') is not None else {k:scalar(0) for k in AXES}
+            if build_axis != 'Z':
+                variant.append('axis='+build_axis)
+            if g.get('spans') == 'linear':
+                spans = 'linear'
+                variant.append('spans=linear')
+            elif g.get('spans') == 'smooth':
+                variant.append('spans=smooth')
+            loft_vertex0 = {}
+            count = len(g['sections'])
+            for i,(at,points) in enumerate(g['sections']):
+                corners=[list(from_axis_frame(build_axis,base[build_axis]+at,base[cross_a]+a,base[cross_b]+b))
+                         for a,b in points]
+                curves=[line(p,q) for p,q in zip(corners,corners[1:]+corners[:1])]
+                first=[resolve(v,values)*.001 for v in corners[0]]
+                # Each ruled span owns both of its sections: an interior station is drawn twice.
+                for suffix in [f'_Section{i+1}']+([f'_Section{i+1}b'] if spans and 0<i<count-1 else []):
+                    sketch(suffix,curves)
+                    loft_vertex0[name+suffix]=first
         elif kind in {'tube','variable_tube'}:
             points = g['points']
             curves=[]
@@ -618,6 +729,20 @@ def plan_recipes(program, dimensions):
                      'offset_expression':emit_dimension(g['offset']*direction,globals_map),
                      'thickness':resolve(g['thickness'],values),
                      'thickness_expression':emit_dimension(g['thickness'],globals_map)}
+        elif kind=='surface_panel':
+            # One sweep per sector along its arc; a frame cuts its opening from its outline natively.
+            panel={'outline':g['outline'],'sweeps':[]}
+            single=len(g['sectors'])==1
+            for index,sector in enumerate(g['sectors'],start=1):
+                path,profile=panel_curves(g,sector,values)
+                sketch(f'_Path{index}',[path])
+                sketches[-1]['role']='path'
+                sketch(f'_Profile{index}',profile)
+                sketches[-1]['role']='profile'
+                body=name if single else name+('_Outer' if index==1 else '_Opening')
+                panel['sweeps'].append({'path':name+f'_Path{index}','profile':name+f'_Profile{index}',
+                                        'feature':body,'body':body})
+            variant.append(f"panel:{g['host']}:{g['outline']}")
         elif kind=='place':
             transform=placement_steps(name,g,values,globals_map)
         elif kind in {'fillet','chamfer'}:
@@ -651,9 +776,13 @@ def plan_recipes(program, dimensions):
                       **({'transform':transform,'consumes':g['seeds']} if transform is not None else {}),
                       **({'edge_feature':edge_feature,'consumes':g['seeds']} if edge_feature is not None else {}),
                       **({'pattern':pattern} if pattern is not None else {}),
+                      **({'panel':panel} if panel is not None else {}),
                       **({'variant':'|'.join(variant)} if variant else {}),
                       **({'dimensions':driven} if driven else {}),
                       **({'spans':spans} if spans else {}),
+                      **({'spans_auto':True} if loft_auto else {}),
+                      **({'loft_stations':loft_stations} if loft_stations is not None else {}),
+                      **({'loft_vertex0':loft_vertex0} if loft_vertex0 else {}),
                       **({'operation':g['operation'],'expected_bodies':g['expected_bodies']} if kind=='combine' else {})})
     native_names=list(dict.fromkeys(value.split('@')[-1] for value in dimensions.values()))
     for node in specs:
@@ -663,6 +792,8 @@ def plan_recipes(program, dimensions):
             if any(s['kind']=='rotate' for s in node['transform']):native_names.append(node['id']+'_Axes')
         if node['kind']=='surface_patch':
             native_names.extend([node['id']+'_Surface',node['id']+'_Thicken'])
+        if node.get('panel') and len(node['panel']['sweeps'])>1:
+            native_names.extend(sweep['feature'] for sweep in node['panel']['sweeps'])
         if node['kind']=='anchored_extrude':
             native_names.extend(node['id']+s for s in ['_Axis','_Anchor','_Frame'])
         if node['placement'] or (node['kind']=='ellipsoid' and not node.get('guided_ellipsoid')):

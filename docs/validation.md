@@ -4,7 +4,12 @@
 
 ## Current candidate
 
-Installed candidate: **6.30.0rc1**, ready for user acceptance. The native qualification
+Current candidate: **6.33.0rc1**. Its changes since 6.30.0rc1 (see the
+[changelog](../CHANGELOG.md)) passed the unit and regression suite below and were
+exercised in live modeling sessions on SOLIDWORKS 2026; the full native
+qualification matrix was last run for 6.30.0rc1.
+
+The 6.30.0rc1 native qualification
 matrix passed on **SOLIDWORKS 2026 SP2.1** on October 12–13, 2026: all 12 fixture
 lifecycles at 128/256/512 nodes across straight, curved, loft and lattice families;
 16 Boolean/contact/scope cases; and all three full-tower union orders with strict
@@ -74,6 +79,10 @@ schemas and writer exclusion, creates another native part and decodes the
 inline images. Neither replaces the final short-prompt reconstruction benchmark.
 
 ## Publication checks
+
+The 6.33.0rc1 snapshot passed all **884** unit and regression tests on November 17,
+2026, with the generated tool reference and the bundled skill checked against the
+server (commands below).
 
 The code snapshot with optional model handling on October 19, 2026 passed all
 **731** unit and regression tests, including 17 optional-weight tests. These

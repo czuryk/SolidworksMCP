@@ -20,6 +20,7 @@ re-apply them by hand inside `execute_python`.
 12. [Modal dialogs](#13-modal-dialogs-swallow-api-calls)
 13. [Long operations](#14-long-operations--the-mcp-timeout)
 14. [Native tessellation](#15-native-tessellation-for-body-silhouettes)
+15. [Traps in `execute_python` and their helpers](#16-traps-in-execute_python-and-their-helpers)
 
 ---
 
@@ -343,7 +344,8 @@ guard contract and post-recovery invariants.
 
 ## 14. Long operations & the MCP timeout
 
-A tool call waits at most 45 s. A longer operation keeps running on the single
+A tool call waits up to 10 minutes with Claude Code as the MCP client and at most
+45 s through the Claude desktop app bridge. A longer operation keeps running on the single
 STA owner and the call answers `status: RUNNING` with an `operation_id`;
 `wait_operation(operation_id)` returns the original result. This applies to
 `execute_python` as well, so `execute_python_async`, `get_job_result` and
@@ -363,3 +365,25 @@ set mesh deviation below the acceptance tolerance. Do not derive the production
 silhouette from a viewport screenshot or mutate the user's global tessellation
 preferences. See
 [`verification-and-export.md`](verification-and-export.md#compare-a-body-silhouette).
+
+---
+
+## 16. Traps in `execute_python` and their helpers
+
+Seen in real sessions, each one a failed `expert_tools` call:
+
+| Symptom | Cause | Form that works |
+|---|---|---|
+| `'str' object is not callable` on `doc.GetTitle()` | a property in dynamic dispatch | `doc.GetTitle`, `com_get(doc, 'GetTitle')` or `doc_title(doc)` |
+| `Member not found` on `face.GetClosestPointOn(...)` | not exposed by dynamic dispatch | `typed(face, 'IFace2').GetClosestPointOn(x, y, z)` (metres) or `closest_point(face, xyz_mm)` |
+| `Member not found` on `surface.Identity()` | same | `typed(surface, 'ISurface').Identity()` or `surface_kind(face)` |
+| `'tuple' object is not callable` after `GetExtremePoint` | it returns `(ok, x, y, z)` once | `typed(body, 'IBody2').GetExtremePoint(0, 1, 0)` and index it, or `extreme_point(body, (0, 1, 0))` (mm) |
+
+The `execute_python` namespace has these helpers, all in millimetres:
+`closest_point(face, xyz)`, `extreme_point(body, direction)`, `face_owner(face, ownership=None)`,
+`body_by_name(name)`, `surface_kind(face)`, `doc_title(doc)` and `robust_bbox(body)` (exact extents:
+`GetExtremePoint` checked against the body's tessellation). A failed call carries
+`details.call_hint` with the form that works.
+
+`IBody2.GetExtremePoint` alone can miss an extreme next to a trim or groove edge by tenths of a
+millimetre (Y 11.91 instead of 12.30 on a lofted canopy): use `robust_bbox` when a size matters.

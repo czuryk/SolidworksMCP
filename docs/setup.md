@@ -57,6 +57,28 @@ Start SOLIDWORKS and reconnect the MCP client. Begin ordinary modeling with
 `get_model_context`. For environment diagnostics, discover and call
 `get_capabilities` or `get_environment_status` through `expert_tools`.
 
+### Waits and client settings
+
+A tool call returns within the time its client allows. A longer operation keeps
+running and answers `status: RUNNING` with an `operation_id`; `wait_operation`
+collects the original result. Claude Code (client `claude-code`) holds a call for
+up to 600 s by default and receives a progress notification every 10 s. Other
+clients wait at most 45 s: the MCP bridge of the Claude desktop app ends a call
+after about 60 s. `get_executor_status` reports the client and the limit in effect.
+
+Optional environment variables in the MCP server entry:
+
+| Variable | Effect |
+|---|---|
+| `SOLIDWORKS_MCP_LONG_WAIT_CLIENTS` | Comma-separated client names that may hold long calls, besides `claude-code` |
+| `SOLIDWORKS_MCP_LONG_WAIT` | `1` gives every client long waits, `0` none |
+| `SOLIDWORKS_MCP_LONG_WAIT_SEC`, `SOLIDWORKS_MCP_MAX_WAIT_SEC` | Default (600 s) and longest (1200 s) wait of long-wait clients |
+| `SOLIDWORKS_MCP_SYNC_WAIT_SEC` | Wait of the other clients (45 s) |
+| `SOLIDWORKS_MCP_SCHEMA_PROFILE` | `portable` serves the tool schemas in a strict function-calling subset, `full` the complete ones; `auto` (default) chooses `portable` for the clients in `SOLIDWORKS_MCP_PORTABLE_CLIENTS` (default: Gemini) |
+| `SOLIDWORKS_MCP_INLINE_IMAGES` | `0` returns view files instead of inline images, for clients without image input |
+| `SOLIDWORKS_MCP_TOOL_PROFILE` | `expert` lists every tool directly instead of behind `expert_tools` |
+| `SOLIDWORKS_MCP_AUTO_RESTART_ABOVE_GB` | Restart SOLIDWORKS between builds when it holds more memory (default 10 GB; `0` disables) |
+
 ### Stable compatibility identifiers
 
 `SolidworksMCP` is the public project and MCP handshake name. The Python package
@@ -212,6 +234,10 @@ if (Test-Path -LiteralPath $skillTarget) { throw 'Review the existing skill befo
 New-Item -ItemType Directory -Force -Path $skillRoot | Out-Null
 Copy-Item -LiteralPath .\skills\solidworks-mcp -Destination $skillTarget -Recurse
 ```
+
+For Claude Code, copy the same folder to the user skills directory
+(`$HOME\.claude\skills\solidworks-mcp`) or to `.claude\skills\solidworks-mcp`
+inside a project; the same existence check applies.
 
 Keep the `reference/` directory beside `SKILL.md`. In other skill-aware clients,
 use the client's supported skill directory and preserve this folder structure.

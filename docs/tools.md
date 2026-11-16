@@ -1,6 +1,6 @@
 # Tool reference
 
-Generated from SolidworksMCP **6.30.0rc1**: **97 tools**, **13 in the default profile**, **84 expert operations**, including **7 deprecated compatibility calls**.
+Generated from SolidworksMCP **6.33.0rc1**: **102 tools**, **16 in the default profile**, **86 expert operations**, including **7 deprecated compatibility calls**.
 
 [Project overview](../README.md) · [Companion skill](../skills/solidworks-mcp/SKILL.md) · [Complete JSON schemas](tool-schemas.json)
 
@@ -24,18 +24,21 @@ A long call can return `RUNNING`. Collect it with `wait_operation`; do not submi
 | Tool | Purpose |
 |---|---|
 | [`get_model_context`](#get_model_context) | Start here: connect and read the active document, revision, parameters and bodies. Compact summary by default; components=[names] adds those component records, detail=full the whole map. include_source retrieves its editable program; check_edit_compatibility optionally checks unmanaged features. |
-| [`model_api_lookup`](#model_api_lookup) | Look up shape constructor signatures, a topic or example; COM-free. topic='index' lists constructors and topics; topic='all' returns the whole reference in one call (cheaper than many lookups); 'workflow' is the recommended order of calls, 'pitfalls' behaviour worth knowing before the first model, 'examples' one working snippet per constructor, 'templates' vetted programs for typical joints (peg and socket, inlay, hinge, collar) and 'template:&lt;name&gt;' one of them as code. An unknown topic answers with did_you_mean. The limits topic gives numerical component, execution and draft budgets. |
-| [`execute_model_code`](#execute_model_code) | Build or edit native solids from Python using the injected model. Analyze is COM-free and returns the predicted extents of every resulting body in milliseconds (draft_views adds silhouette images): check proportions there before a native build that takes minutes; with document_path it previews the edit plan (would_rebuild/would_add/would_remove) without mutation. Create saves a new part. Edit needs document_path and a fresh expected_revision plus one of: patch (small exact replacements in the embedded program, preferred), code (a complete revised program), or only parameters; a failed edit restores the saved part. Revert undoes the last edit. Create and edit frame the working geometry and return views by default. Read warnings in every answer: TUBE_BEND_TOO_TIGHT and SURFACE_PATCH_WIDE_MASK predict a native failure, NATIVE_BODY_INVALID means export_model will refuse the body. Analyze includes component_count, max_components and remaining_components; read model_api_lookup(topic="limits") for the active budgets. |
-| [`observe_model`](#observe_model) | Capture revision-bound native views at shared scale; restores the working camera afterward. components gives a close-up with surrounding context. Defaults to Front, Right and Isometric; a view may also be a custom camera {name, direction, up}. flat=true writes &lt;directory&gt;/&lt;view&gt;.png instead of a random subfolder. sections adds targeted radial samples. |
+| [`model_api_lookup`](#model_api_lookup) | Look up shape constructor signatures, topics and examples; COM-free. topic='all' returns the whole reference in one call; 'index' lists constructors and topics; also 'workflow', 'pitfalls', 'cheatsheet', 'examples' (one snippet per constructor), 'templates' (vetted joints: peg and socket, inlay, hinge, collar) and 'template:&lt;name&gt;' as code. An unknown topic answers did_you_mean. The limits topic gives numerical component, execution and draft budgets. |
+| [`execute_model_code`](#execute_model_code) | Build or edit native solids from Python using the injected model. Analyze is COM-free: predicted extents of every body in milliseconds (draft_views adds silhouettes; component_count and remaining_components show the budget, topic limits), so check proportions before a native build that takes minutes; with document_path it previews the edit plan. Create saves a new part. Edit needs document_path and a fresh expected_revision plus patch (exact replacements, preferred), code or code_path, or only parameters; a failed edit restores the saved part. Revert undoes the last edit. Preview (components=[names]) builds only those components and their inputs in a temporary part: seconds instead of a full build. Create and edit return views. Read warnings in every answer (stable warning_id, new=true when the last revision lacked it; topic warnings): TUBE_BEND_TOO_TIGHT, SURFACE_PATCH_*, LOFT_STEEP_SECTIONS and COPLANAR_UNION_CONTACT predict a native failure; NATIVE_BODY_INVALID means export_model will refuse the body. |
+| [`observe_model`](#observe_model) | Capture revision-bound native views at shared scale (default front, right, isometric); restores the working camera afterward. components gives a close-up with context; cameras adds custom views; fit="content" crops empty margins; color_by="body" paints every body its own colour; highlight=[components] tints their faces (colours are restored). flat=true writes &lt;directory&gt;/&lt;view&gt;.png. sections adds targeted radial samples. |
 | [`measure_reference`](#measure_reference) | Measure visible image extents in explicit pixel ROIs; COM-free, no CAD entities. With calibration, expected_mm and tolerance_mm each query returns check {delta_mm, passed: true/false/null}: batch 5-10 landmarks per approved view before delivery. Mark occluded boundaries unknown. A query with color measures one coloured element inside the figure (eyes, teeth). Not needed to start the first volume; this is not semantic segmentation. |
-| [`compare_reference`](#compare_reference) | Compare the model silhouette with a reference image in one call, seconds. The silhouette is drafted without SolidWorks from code (before any native build) or from the saved part at document_path; source="native" with document_path uses the bodies as built (cuts, patches and anchored features included) and is the check before delivery. Returns IoU, size deltas and a level-by-level table of left/right extents in mm with the worst deviations first, plus an overlay image. Use it to fix proportions before create and as the numeric likeness check before delivery; one call per approved orthographic view. |
-| [`inspect_model`](#inspect_model) | Measure native geometry without images or helper sketches. body_pairs checks a specific fit; read each passed=true/false/null. precision=delivery adds exact bounds and kernel/feature health. printability=true adds print checks on the built bodies: does the assembled model stand on its base (centre of mass over the footprint, tip angle) and the thinnest wall of every body. |
+| [`compare_reference`](#compare_reference) | Compare the model silhouette with a reference image in seconds. The silhouette is drafted COM-free from code (before any native build) or from the saved part at document_path; source="native" uses the bodies as built and is the check before delivery. Returns IoU, size deltas, a level table of left/right extents in mm (worst first) and an overlay image; one call per approved orthographic view. image_path may also be a reference mesh (.stl/.obj/.ply) rendered in the view (transform places it). A silhouette misses everything inside it: compare_mesh checks details in 3D. |
+| [`inspect_model`](#inspect_model) | Measure native geometry without images or helper sketches. Only the requested checks come back; bodies=[names] (or no check at all) adds body facts. body_pairs checks fits (read each passed=true/false/null): zone limits a pair to a box, fit_check measures coaxial pin and hole faces (radial and end clearances), local_minima lists every separate near-contact place. precision=delivery adds exact bounds and kernel/feature health; precision=tessellation checks the STL of every body as export_model writes it. printability={} adds print checks: does the model stand on its base (centre of mass over the footprint) and the thinnest wall of every body. |
 | [`export_model`](#export_model) | Publish checked SLDPRT, STEP, per-body STL (stl/&lt;BodyName&gt;.stl, stable across rebuilds) and manifest to a new directory from a saved clean part; replace=true republishes over its own earlier delivery. Preserves source; strict raw STL validation by default. Export success does not certify likeness, parameter cycling or print-process readiness. |
+| [`compare_mesh`](#compare_mesh) | Compare the built bodies with a reference 3D mesh (STL/OBJ/PLY) both ways in model mm: mean/p95/max distance and clusters beyond tolerance_mm (MODEL_OUTSIDE_REFERENCE, REFERENCE_NOT_COVERED), plus what distances hide: ORIENTATION (turned face), DETAIL_MISMATCH, SUBTOL_SYSTEMATIC, CREASE_SHIFT/MISSING/EXTRA with section profile rows; each names body and components. accept keeps intended differences out of max and clusters; baseline="last" says what improved or got worse. Everything in details_path; heat maps tint below tolerance. 15-40 s. |
+| [`section_reference`](#section_reference) | Cut the built bodies and a reference 3D mesh with one plane in model coordinates: segment counts, how far each section is from the other (mean, max and where) and an overlay image (blue reference, red model). |
+| [`probe_reference`](#probe_reference) | Measure the reference mesh itself, COM-free. mode: render (shaded views and cameras, zone close-up; with document_path the model beside it), sections (per station creases with turn, straight runs with slope, crossings), height_map (zone and direction: heights, slopes, base plane, RECESS/BUMP with extent and depth, values at points), feature_lines (crease lines: length, turn, convex or valley), fit (plane/sphere/cylinder/cone/torus in a zone: parameters, rms, best), components, symmetry. Model mm after transform. |
 | [`get_request_status`](#get_request_status) | COM-free durable receipt lookup by idempotency_key (request_receipt.key of a mutation answer). Historical evidence only; never executes or retries CAD. |
-| [`wait_operation`](#wait_operation) | Collect a long operation: COM-free bounded wait by operation_id. While it runs returns status RUNNING with elapsed_sec and stage; once it finishes returns exactly the result of the original tool, including views. Never cancels, repeats or alters the operation. |
-| [`get_executor_status`](#get_executor_status) | COM-free executor and durable quarantine status. Safe while SolidWorks is busy. busy=true is ordinary running work (use wait_operation); quarantined=true is an unknown outcome. Also reports server.version, server.code_changed_since_start (true: reconnect the MCP server to load the code on disk) and SolidWorks memory. With operation_id adds its status and result_summary; the full result comes from wait_operation. |
-| [`reconcile_session`](#reconcile_session) | Only for an unknown outcome (quarantined session): inspect native state by the exact journal operation_id. Not needed after a long operation that finished. Never replays the original command; an orphaned or killed COM worker requires a verified SolidWorks restart. |
-| [`expert_tools`](#expert_tools) | Discover expert operations: list with optional query, describe one schema, then call with nested arguments. Covers document management (open_document, close_document), session care (restart_solidworks, get_session_report), custom features, tracing and raw API (execute_python). DEPRECATED entries include replacements; calls remain compatible. |
+| [`wait_operation`](#wait_operation) | Collect a long operation: COM-free bounded wait by operation_id. While it runs returns a short status RUNNING (elapsed_sec, stage, progress); once it finishes returns exactly the result of the original tool, including views. Never cancels, repeats or alters the operation. Sends MCP progress notifications while it waits. |
+| [`get_executor_status`](#get_executor_status) | COM-free executor status, safe while SolidWorks is busy: busy=true is running work (use wait_operation), quarantined=true an unknown outcome. Reports server.version, code_changed_since_start (true: reconnect to load new code), the client and its wait limit, and SolidWorks memory. With operation_id adds its status and result_summary. |
+| [`reconcile_session`](#reconcile_session) | Only for an unknown outcome (quarantined session): inspect native state by the journal operation_id; not needed after a finished long operation. Never replays the command; an orphaned COM worker needs a verified SolidWorks restart. |
+| [`expert_tools`](#expert_tools) | Discover expert operations: list with optional query (a word or a category: export, appearance, session, document, raw_api, measure, presentation), describe one schema, then call with nested arguments. Covers colours (set_face_colors, set_body_color), export_file, open/close_document, restart_solidworks, get_session_report, a turntable of the model for screen recording (present_model), custom features and raw API (execute_python). DEPRECATED entries name replacements. |
 
 ## Expert index
 
@@ -100,6 +103,7 @@ A long call can return `RUNNING`. Collect it with `wait_operation`; do not submi
 | [`mirror_feature`](#mirror_feature) | Supported |
 | [`normal_to_sketch`](#normal_to_sketch) | Supported |
 | [`open_document`](#open_document) | Supported |
+| [`present_model`](#present_model) | Supported |
 | [`probe_ray`](#probe_ray) | Supported |
 | [`probe_rays`](#probe_rays) | Supported |
 | [`probe_section`](#probe_section) | Supported |
@@ -117,6 +121,7 @@ A long call can return `RUNNING`. Collect it with `wait_operation`; do not submi
 | [`select_face_by_ray`](#select_face_by_ray) | Supported |
 | [`set_body_color`](#set_body_color) | Supported |
 | [`set_body_transparency`](#set_body_transparency) | Supported |
+| [`set_face_colors`](#set_face_colors) | Supported |
 | [`set_units`](#set_units) | Supported |
 | [`set_view_orientation`](#set_view_orientation) | Supported |
 | [`shell`](#shell) | Supported |
@@ -135,15 +140,16 @@ Start here: connect and read the active document, revision, parameters and bodie
 | Input | Type | Required | Default | Description and constraints |
 |---|---|---|---|---|
 | `include_source` | boolean | No | `false` |  |
+| `source_path` | string | No | — | Absolute file for the embedded program; the answer then carries source_path and source_sha256 instead of the text. A file with other text is refused |
 | `detail` | string | No | `"summary"` | full adds the complete component map and static API fields enum: `["summary", "full"]` |
 | `components` | array | No | — | Component names whose records are added to the summary minItems: `1` maxItems: `32` uniqueItems: `true` Nested definition: see complete JSON schema. |
-| `verbose` | boolean | No | `false` | Return the complete legacy answer instead of the compact one |
-| `check_edit_compatibility` | boolean | No | `false` | Optional native feature inventory check for unmanaged changes; adds a feature walk. Does not certify every native definition. |
-| `execution_timeout_sec` | number | No | — | How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result. maximum: `45.0` exclusiveMinimum: `0` |
+| `verbose` | boolean | No | `false` | Return the complete answer instead of the compact one |
+| `check_edit_compatibility` | boolean | No | `false` | Native feature walk for unmanaged changes; does not certify every definition |
+| `execution_timeout_sec` | number | No | — | How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result. maximum: `1200.0` exclusiveMinimum: `0` |
 
 ### model_api_lookup
 
-Look up shape constructor signatures, a topic or example; COM-free. topic='index' lists constructors and topics; topic='all' returns the whole reference in one call (cheaper than many lookups); 'workflow' is the recommended order of calls, 'pitfalls' behaviour worth knowing before the first model, 'examples' one working snippet per constructor, 'templates' vetted programs for typical joints (peg and socket, inlay, hinge, collar) and 'template:&lt;name&gt;' one of them as code. An unknown topic answers with did_you_mean. The limits topic gives numerical component, execution and draft budgets.
+Look up shape constructor signatures, topics and examples; COM-free. topic='all' returns the whole reference in one call; 'index' lists constructors and topics; also 'workflow', 'pitfalls', 'cheatsheet', 'examples' (one snippet per constructor), 'templates' (vetted joints: peg and socket, inlay, hinge, collar) and 'template:&lt;name&gt;' as code. An unknown topic answers did_you_mean. The limits topic gives numerical component, execution and draft budgets.
 
 | Input | Type | Required | Default | Description and constraints |
 |---|---|---|---|---|
@@ -151,28 +157,34 @@ Look up shape constructor signatures, a topic or example; COM-free. topic='index
 
 ### execute_model_code
 
-Build or edit native solids from Python using the injected model. Analyze is COM-free and returns the predicted extents of every resulting body in milliseconds (draft_views adds silhouette images): check proportions there before a native build that takes minutes; with document_path it previews the edit plan (would_rebuild/would_add/would_remove) without mutation. Create saves a new part. Edit needs document_path and a fresh expected_revision plus one of: patch (small exact replacements in the embedded program, preferred), code (a complete revised program), or only parameters; a failed edit restores the saved part. Revert undoes the last edit. Create and edit frame the working geometry and return views by default. Read warnings in every answer: TUBE_BEND_TOO_TIGHT and SURFACE_PATCH_WIDE_MASK predict a native failure, NATIVE_BODY_INVALID means export_model will refuse the body. Analyze includes component_count, max_components and remaining_components; read model_api_lookup(topic="limits") for the active budgets.
+Build or edit native solids from Python using the injected model. Analyze is COM-free: predicted extents of every body in milliseconds (draft_views adds silhouettes; component_count and remaining_components show the budget, topic limits), so check proportions before a native build that takes minutes; with document_path it previews the edit plan. Create saves a new part. Edit needs document_path and a fresh expected_revision plus patch (exact replacements, preferred), code or code_path, or only parameters; a failed edit restores the saved part. Revert undoes the last edit. Preview (components=[names]) builds only those components and their inputs in a temporary part: seconds instead of a full build. Create and edit return views. Read warnings in every answer (stable warning_id, new=true when the last revision lacked it; topic warnings): TUBE_BEND_TOO_TIGHT, SURFACE_PATCH_*, LOFT_STEEP_SECTIONS and COPLANAR_UNION_CONTACT predict a native failure; NATIVE_BODY_INVALID means export_model will refuse the body.
 
 | Input | Type | Required | Default | Description and constraints |
 |---|---|---|---|---|
 | `code` | string | No | — | maxLength: `150000` |
-| `patch` | array | No | — | Edit the embedded program in place: ordered replacements, each old must occur exactly once. Mutually exclusive with code. minItems: `1` maxItems: `64` Nested definition: see complete JSON schema. |
-| `mode` | string | No | `"analyze"` | revert restores the saved state before the last edit (document_path and expected_revision only; up to three edits back, seconds instead of a rebuild) enum: `["analyze", "create", "edit", "revert"]` |
+| `code_path` | string | No | — | Absolute UTF-8 program file read instead of code (exclusive with code and patch) |
+| `patch` | array | No | — | Ordered exact replacements in the embedded program; each old occurs exactly once minItems: `1` maxItems: `64` Nested definition: see complete JSON schema. |
+| `mode` | string | No | `"analyze"` | revert restores the state before the last edit (up to three back, seconds); preview builds components and their inputs in a temporary unsaved part enum: `["analyze", "create", "edit", "revert", "preview"]` |
+| `components` | array | No | — | preview: components to build natively with their inputs minItems: `1` maxItems: `16` uniqueItems: `true` Nested definition: see complete JSON schema. |
+| `accept_warnings` | array | No | — | Known harmless warnings left out of the answer (listed in accepted_warnings): {warning_id} or {code, component, min_gap_mm, reason} maxItems: `256` Nested definition: see complete JSON schema. |
 | `output_path` | string | No | — | New absolute .SLDPRT path; required for create |
 | `parameters` | object | No | — |  |
-| `observe` | boolean / array | No | `true` | Views returned after create/edit: true (front, right, isometric), false (none), or a list of views as in observe_model, e.g. ["front"] Nested definition: see complete JSON schema. |
+| `observe` | boolean | No | `true` | Views after create/edit: true (front, right, isometric) or false (none, saves 30-60 s on a large part) |
+| `observe_views` | array | No | — | Other standard views after create/edit, e.g. ["front"] minItems: `1` maxItems: `6` uniqueItems: `true` Nested definition: see complete JSON schema. |
+| `observe_cameras` | array | No | — | Custom cameras after create/edit, as in observe_model maxItems: `6` Nested definition: see complete JSON schema. |
+| `validation` | string | No | `"full"` | edit: fast checks only the bodies this edit changed (kernel health, exact extents); full checks all, use it before delivery enum: `["full", "fast"]` |
 | `draft_views` | array | No | — | analyze only: COM-free silhouette images of the program in these views minItems: `1` maxItems: `6` uniqueItems: `true` Nested definition: see complete JSON schema. |
-| `draft_components` | array | No | — | analyze only: also return predicted extents of these components (consumed ones included) minItems: `1` maxItems: `32` uniqueItems: `true` Nested definition: see complete JSON schema. |
-| `draft_directory` | string | No | — | analyze only: absolute directory for draft images; a temporary one by default |
-| `verbose` | boolean | No | `false` | Return the complete legacy answer instead of the compact one |
-| `document_path` | string | No | — | Absolute saved part path; required for edit and revert, optional for analyze (edit plan). An open document is activated, a closed one is opened |
-| `expected_revision` | string | No | — | Fresh revision from get_model_context or the last answer; required for edit and revert |
-| `execution_timeout_sec` | number | No | — | How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result. maximum: `45.0` exclusiveMinimum: `0` |
+| `draft_components` | array | No | — | analyze: predicted extents of these components too minItems: `1` maxItems: `32` uniqueItems: `true` Nested definition: see complete JSON schema. |
+| `draft_directory` | string | No | — | analyze: absolute directory for draft images |
+| `verbose` | boolean | No | `false` | Return the complete answer instead of the compact one |
+| `document_path` | string | No | — | Absolute saved part path; required for edit and revert, optional for analyze (edit plan) |
+| `expected_revision` | string | No | — | Fresh revision; required for edit and revert |
+| `execution_timeout_sec` | number | No | — | How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result. maximum: `1200.0` exclusiveMinimum: `0` |
 | `idempotency_key` | string | No | — | Durable request identity; shape mutations derive it from document, starting revision and payload when omitted. An identical request is answered from its receipt (request_receipt.replayed) instead of running twice. It runs again when nothing would be duplicated: a create that left no file, or the same edit after mode=revert. An identical edit that FAILED is not run again: pass a new key to repeat it. minLength: `1` maxLength: `256` |
 
 ### observe_model
 
-Capture revision-bound native views at shared scale; restores the working camera afterward. components gives a close-up with surrounding context. Defaults to Front, Right and Isometric; a view may also be a custom camera {name, direction, up}. flat=true writes &lt;directory&gt;/&lt;view&gt;.png instead of a random subfolder. sections adds targeted radial samples.
+Capture revision-bound native views at shared scale (default front, right, isometric); restores the working camera afterward. components gives a close-up with context; cameras adds custom views; fit="content" crops empty margins; color_by="body" paints every body its own colour; highlight=[components] tints their faces (colours are restored). flat=true writes &lt;directory&gt;/&lt;view&gt;.png. sections adds targeted radial samples.
 
 | Input | Type | Required | Default | Description and constraints |
 |---|---|---|---|---|
@@ -180,13 +192,17 @@ Capture revision-bound native views at shared scale; restores the working camera
 | `document_path` | string | Yes | — | Absolute saved part path; an open document is activated, a closed one is opened |
 | `expected_revision` | string | Yes | — | Fresh revision from get_model_context or the last answer |
 | `components` | array | No | — | Shape component names to frame; consumed components must be addressed through their result minItems: `1` maxItems: `32` uniqueItems: `true` Nested definition: see complete JSON schema. |
-| `sections` | array | No | — | Optional targeted native radial sections; no CAD entities. Center must be inside the selected single-body component. Samples are first outward hits, not a full circularity certificate. minItems: `1` maxItems: `4` Nested definition: see complete JSON schema. |
-| `views` | array | No | — | Standard view names and/or custom cameras, each with a unique name minItems: `1` maxItems: `6` Nested definition: see complete JSON schema. |
+| `sections` | array | No | — | Native radial samples (first outward hits) around center in the plane of normal, inside the single-body component minItems: `1` maxItems: `4` Nested definition: see complete JSON schema. |
+| `views` | array | No | — | minItems: `1` maxItems: `6` uniqueItems: `true` Nested definition: see complete JSON schema. |
+| `cameras` | array | No | — | Custom cameras {name, direction, up}: direction looks from the eye INTO the model (front [0,0,-1], right [-1,0,0], front-left with the eye at -X [0.55,-0.22,-1]); up defaults to [0,1,0]; views and cameras together at most 6 maxItems: `6` Nested definition: see complete JSON schema. |
+| `fit` | string | No | `"model"` | enum: `["model", "content"]` |
+| `color_by` | string | No | `"none"` | enum: `["none", "body"]` |
+| `highlight` | array | No | — | maxItems: `16` Nested definition: see complete JSON schema. |
 | `flat` | boolean | No | `false` | Write &lt;directory&gt;/&lt;view&gt;.png directly; existing files are refused unless overwrite=true |
 | `overwrite` | boolean | No | `false` | With flat=true, replace existing view files |
 | `width` | integer | No | `1000` | minimum: `256` maximum: `2000` |
-| `verbose` | boolean | No | `false` | Return the complete legacy answer instead of the compact one |
-| `execution_timeout_sec` | number | No | — | How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result. maximum: `45.0` exclusiveMinimum: `0` |
+| `verbose` | boolean | No | `false` | Return the complete answer instead of the compact one |
+| `execution_timeout_sec` | number | No | — | How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result. maximum: `1200.0` exclusiveMinimum: `0` |
 
 ### measure_reference
 
@@ -204,40 +220,42 @@ Measure visible image extents in explicit pixel ROIs; COM-free, no CAD entities.
 
 ### compare_reference
 
-Compare the model silhouette with a reference image in one call, seconds. The silhouette is drafted without SolidWorks from code (before any native build) or from the saved part at document_path; source="native" with document_path uses the bodies as built (cuts, patches and anchored features included) and is the check before delivery. Returns IoU, size deltas and a level-by-level table of left/right extents in mm with the worst deviations first, plus an overlay image. Use it to fix proportions before create and as the numeric likeness check before delivery; one call per approved orthographic view.
+Compare the model silhouette with a reference image in seconds. The silhouette is drafted COM-free from code (before any native build) or from the saved part at document_path; source="native" uses the bodies as built and is the check before delivery. Returns IoU, size deltas, a level table of left/right extents in mm (worst first) and an overlay image; one call per approved orthographic view. image_path may also be a reference mesh (.stl/.obj/.ply) rendered in the view (transform places it). A silhouette misses everything inside it: compare_mesh checks details in 3D.
 
 | Input | Type | Required | Default | Description and constraints |
 |---|---|---|---|---|
-| `image_path` | string | Yes | — | Absolute path of the reference image; uniform background |
+| `image_path` | string | Yes | — | Absolute reference image (uniform background) or mesh .stl/.obj/.ply |
+| `transform` | object | No | — | Places the reference mesh in model mm (Y up, X width, Z depth): matrix (4x4 rows) or translate, rotate_deg [x,y,z] (extrinsic X, then Y, then Z) and scale (mm per mesh unit). A Z-up mesh facing -Y needs rotate_deg [-90,0,0]; omit for a mesh already in model coordinates. Nested definition: see complete JSON schema. |
 | `view` | string | No | `"front"` | Orthographic view the reference shows enum: `["front", "back", "right", "left", "top", "bottom"]` |
-| `code` | string | No | — | Shape program to draft; alternative to document_path maxLength: `150000` |
-| `document_path` | string | No | — | Saved part: its embedded program is drafted, or with source=native its built bodies are measured |
-| `source` | string | No | `"draft"` | draft: predicted from the program, COM-free; native: tessellation of the built bodies of document_path enum: `["draft", "native"]` |
+| `code` | string | No | — | Shape program to draft instead of document_path maxLength: `150000` |
+| `document_path` | string | No | — | Saved part: its program is drafted, or with source=native its bodies measured |
+| `source` | string | No | `"draft"` | native: tessellation of the built bodies enum: `["draft", "native"]` |
 | `parameters` | object | No | — |  |
-| `height_mm` | number | No | — | Real height of the reference silhouette in mm; default: the model height (then only proportions are compared) exclusiveMinimum: `0` |
-| `levels` | integer | No | `24` | Number of height levels in the table minimum: `4` maximum: `64` |
-| `tolerance_mm` | number | No | `1.5` | A level passes when the model matches within this distance, at a height within the same distance of the level exclusiveMinimum: `0` |
-| `align` | string | No | `"bbox"` | bbox: centre both silhouettes; origin: the reference centre is the model X=0 (Z=0 for side views) enum: `["bbox", "origin"]` |
+| `height_mm` | number | No | — | Real reference height; default the model height (proportions only) exclusiveMinimum: `0` |
+| `levels` | integer | No | `24` | minimum: `4` maximum: `64` |
+| `tolerance_mm` | number | No | `1.5` | A level passes when the model matches within this distance exclusiveMinimum: `0` |
+| `align` | string | No | `"bbox"` | origin: the reference centre is model X=0 (Z=0 for side views) enum: `["bbox", "origin"]` |
 | `background` | array | No | — | minItems: `3` maxItems: `3` Nested definition: see complete JSON schema. |
 | `threshold` | integer | No | `32` | minimum: `9` maximum: `246` |
 | `directory` | string | No | — | Absolute directory for the overlay image; defaults beside the part |
-| `execution_timeout_sec` | number | No | — | How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result. maximum: `45.0` exclusiveMinimum: `0` |
+| `execution_timeout_sec` | number | No | — | How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result. maximum: `1200.0` exclusiveMinimum: `0` |
 
 ### inspect_model
 
-Measure native geometry without images or helper sketches. body_pairs checks a specific fit; read each passed=true/false/null. precision=delivery adds exact bounds and kernel/feature health. printability=true adds print checks on the built bodies: does the assembled model stand on its base (centre of mass over the footprint, tip angle) and the thinnest wall of every body.
+Measure native geometry without images or helper sketches. Only the requested checks come back; bodies=[names] (or no check at all) adds body facts. body_pairs checks fits (read each passed=true/false/null): zone limits a pair to a box, fit_check measures coaxial pin and hole faces (radial and end clearances), local_minima lists every separate near-contact place. precision=delivery adds exact bounds and kernel/feature health; precision=tessellation checks the STL of every body as export_model writes it. printability={} adds print checks: does the model stand on its base (centre of mass over the footprint) and the thinnest wall of every body.
 
 | Input | Type | Required | Default | Description and constraints |
 |---|---|---|---|---|
 | `document_path` | string | Yes | — | Absolute saved part path; an open document is activated, a closed one is opened |
 | `expected_revision` | string | Yes | — | Fresh revision from get_model_context or the last answer |
 | `components` | array | No | — | Shape component names to frame; consumed components must be addressed through their result minItems: `1` maxItems: `32` uniqueItems: `true` Nested definition: see complete JSON schema. |
-| `sections` | array | No | — | Optional targeted native radial sections; no CAD entities. Center must be inside the selected single-body component. Samples are first outward hits, not a full circularity certificate. minItems: `1` maxItems: `4` Nested definition: see complete JSON schema. |
-| `body_pairs` | array | No | — | Targeted global body-pair distances and native intersection volumes; no selections or sketches. Read relation and tri-state clearance_check.passed; UNKNOWN never certifies a gap. minItems: `1` maxItems: `8` Nested definition: see complete JSON schema. |
-| `precision` | string | No | `"summary"` | enum: `["summary", "delivery"]` |
-| `printability` | boolean / object | No | — | true, or {min_wall_mm (default 1.2), up (default Y)}: support and wall thickness of the built bodies Nested definition: see complete JSON schema. |
-| `verbose` | boolean | No | `false` | Return the complete legacy answer instead of the compact one |
-| `execution_timeout_sec` | number | No | — | How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result. maximum: `45.0` exclusiveMinimum: `0` |
+| `sections` | array | No | — | Native radial samples (first outward hits) around center in the plane of normal, inside the single-body component minItems: `1` maxItems: `4` Nested definition: see complete JSON schema. |
+| `bodies` | array | No | — | Body facts (box, volume, area, surface types, components) for these bodies maxItems: `64` uniqueItems: `true` Nested definition: see complete JSON schema. |
+| `body_pairs` | array | No | — | e.g. [{"id":"pin","a":{"body":"Stand"},"b":{"body":"FootL"},"min_clearance_mm":0.2,"fit_check":true}]; relation and tri-state clearance_check.passed (UNKNOWN never certifies a gap) minItems: `1` maxItems: `8` Nested definition: see complete JSON schema. |
+| `precision` | string | No | `"summary"` | tessellation: open, non-manifold, duplicate and degenerate facets with their places enum: `["summary", "delivery", "tessellation"]` |
+| `printability` | object | No | — | {} or {min_wall_mm (1.2), up (Y), contact_tolerance_mm (0: gap to the plate that still supports), scale (print mm per model mm), accept: [{body \| component \| bbox, min_mm, label}] places meant to be thin} Nested definition: see complete JSON schema. |
+| `verbose` | boolean | No | `false` | Return the complete answer instead of the compact one |
+| `execution_timeout_sec` | number | No | — | How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result. maximum: `1200.0` exclusiveMinimum: `0` |
 
 ### export_model
 
@@ -248,13 +266,93 @@ Publish checked SLDPRT, STEP, per-body STL (stl/&lt;BodyName&gt;.stl, stable acr
 | `document_path` | string | Yes | — | Absolute saved part path; an open document is activated, a closed one is opened |
 | `expected_revision` | string | Yes | — | Fresh revision from get_model_context or the last answer |
 | `directory` | string | Yes | — | New absolute delivery directory, or with replace=true an earlier export_model delivery |
-| `verbose` | boolean | No | `false` | Return the complete legacy answer instead of the compact one |
-| `replace` | boolean | No | `false` | Atomically replace directory when it holds only an earlier export_model delivery (its manifest and listed files). Any other existing directory is still refused with OUTPUT_EXISTS. |
+| `verbose` | boolean | No | `false` | Return the complete answer instead of the compact one |
+| `replace` | boolean | No | `false` | Atomically replace a directory holding only an earlier export_model delivery; any other is refused (OUTPUT_EXISTS) |
 | `expected_bodies` | array | No | — | minItems: `1` maxItems: `64` uniqueItems: `true` Nested definition: see complete JSON schema. |
 | `deviation_mm` | number | No | `0.02` | minimum: `0.001` maximum: `0.1` |
-| `mesh_cleanup` | string | No | `"none"` | Optional bounded STL seam welding and local winding correction after strict validation fails. Never fills holes. Retains raw STL and audit; native geometry stays unchanged. enum: `["none", "bounded"]` |
-| `diagnostics_directory` | string | No | — | Optional NEW absolute directory for the raw failed STL and bounded facet diagnostics. Separate from delivery; created only on mesh rejection. |
-| `execution_timeout_sec` | number | No | — | How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result. maximum: `45.0` exclusiveMinimum: `0` |
+| `mesh_cleanup` | string | No | `"none"` | bounded: after strict validation fails, weld seams, fix local winding and drop duplicate or zero-area facets, only if the result is closed and manifold; never fills holes; raw STL and audit kept enum: `["none", "bounded"]` |
+| `appearance` | boolean | No | `false` | Colours: STEP AP214 with face colours and model.3mf with colours and objects named after the bodies; system options are restored |
+| `diagnostics_directory` | string | No | — | NEW absolute directory for the raw failed STL and facet diagnostics (default a new temporary folder); created only on mesh rejection |
+| `execution_timeout_sec` | number | No | — | How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result. maximum: `1200.0` exclusiveMinimum: `0` |
+
+### compare_mesh
+
+Compare the built bodies with a reference 3D mesh (STL/OBJ/PLY) both ways in model mm: mean/p95/max distance and clusters beyond tolerance_mm (MODEL_OUTSIDE_REFERENCE, REFERENCE_NOT_COVERED), plus what distances hide: ORIENTATION (turned face), DETAIL_MISMATCH, SUBTOL_SYSTEMATIC, CREASE_SHIFT/MISSING/EXTRA with section profile rows; each names body and components. accept keeps intended differences out of max and clusters; baseline="last" says what improved or got worse. Everything in details_path; heat maps tint below tolerance. 15-40 s.
+
+| Input | Type | Required | Default | Description and constraints |
+|---|---|---|---|---|
+| `document_path` | string | Yes | — | Absolute saved part path |
+| `expected_revision` | string | No | — |  |
+| `reference_mesh` | string | Yes | — | Absolute path of the reference mesh |
+| `transform` | object | No | — | Places the reference mesh in model mm (Y up, X width, Z depth): matrix (4x4 rows) or translate, rotate_deg [x,y,z] (extrinsic X, then Y, then Z) and scale (mm per mesh unit). A Z-up mesh facing -Y needs rotate_deg [-90,0,0]; omit for a mesh already in model coordinates. Nested definition: see complete JSON schema. |
+| `align` | string | No | `"none"` | translation fits the remaining shift (fitted_alignment) enum: `["none", "translation"]` |
+| `tolerance_mm` | number | No | `0.3` | maximum: `50` exclusiveMinimum: `0` |
+| `bodies` | array | No | — | Nested definition: see complete JSON schema. |
+| `exclude` | array | No | — | Zones left out on both surfaces, e.g. [{"bbox": [[-21,140,-27],[21,218,27]]}] maxItems: `32` Nested definition: see complete JSON schema. |
+| `include` | array | No | — | Compare only inside these zones maxItems: `32` Nested definition: see complete JSON schema. |
+| `accept` | array | No | — | Intended differences, e.g. [{"component": "WaistBore", "max_mm": 12, "reason": "joint"}] maxItems: `32` Nested definition: see complete JSON schema. |
+| `metrics` | array | No | — | Nested definition: see complete JSON schema. |
+| `normal_threshold_deg` | number | No | `8` | minimum: `0.5` maximum: `60` |
+| `crease_angle_deg` | number | No | `25` | minimum: `5` maximum: `150` |
+| `crease_step_mm` | number | No | — | minimum: `0.2` maximum: `20` |
+| `sections` | object | No | — | Station table in details_path: {axis, from, to, step} or {axis, offsets}, optional zone, window_mm, min_turn_deg |
+| `baseline` | string | No | — | "last" or an earlier details_path |
+| `feature_images` | array | No | — | Nested definition: see complete JSON schema. |
+| `visible_only` | boolean | No | `false` |  |
+| `ignore_interfaces` | boolean | No | `false` | Leave out contacts between model bodies |
+| `views` | array | No | — | Heat map views (default front, right, top; [] none) Nested definition: see complete JSON schema. |
+| `directory` | string | No | — |  |
+| `sample_spacing_mm` | number | No | — | Default 0.35, finer on small parts minimum: `0.05` maximum: `10` |
+| `max_clusters` | integer | No | `20` | minimum: `1` maximum: `100` |
+| `verbose` | boolean | No | `false` | Return the complete answer instead of the compact one |
+| `execution_timeout_sec` | number | No | — | How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result. maximum: `1200.0` exclusiveMinimum: `0` |
+
+### section_reference
+
+Cut the built bodies and a reference 3D mesh with one plane in model coordinates: segment counts, how far each section is from the other (mean, max and where) and an overlay image (blue reference, red model).
+
+| Input | Type | Required | Default | Description and constraints |
+|---|---|---|---|---|
+| `document_path` | string | Yes | — | Absolute saved part path |
+| `expected_revision` | string | No | — | Optional fresh revision |
+| `reference_mesh` | string | Yes | — | Absolute path of the reference mesh |
+| `transform` | object | No | — | Places the reference mesh in model mm (Y up, X width, Z depth): matrix (4x4 rows) or translate, rotate_deg [x,y,z] (extrinsic X, then Y, then Z) and scale (mm per mesh unit). A Z-up mesh facing -Y needs rotate_deg [-90,0,0]; omit for a mesh already in model coordinates. Nested definition: see complete JSON schema. |
+| `plane` | object | Yes | — | {axis, offset_mm} or {origin, normal}, e.g. {"axis": "Y", "offset_mm": 190} Nested definition: see complete JSON schema. |
+| `bodies` | array | No | — | minItems: `1` maxItems: `64` uniqueItems: `true` Nested definition: see complete JSON schema. |
+| `directory` | string | No | — |  |
+| `verbose` | boolean | No | `false` | Return the complete answer instead of the compact one |
+| `execution_timeout_sec` | number | No | — | How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result. maximum: `1200.0` exclusiveMinimum: `0` |
+
+### probe_reference
+
+Measure the reference mesh itself, COM-free. mode: render (shaded views and cameras, zone close-up; with document_path the model beside it), sections (per station creases with turn, straight runs with slope, crossings), height_map (zone and direction: heights, slopes, base plane, RECESS/BUMP with extent and depth, values at points), feature_lines (crease lines: length, turn, convex or valley), fit (plane/sphere/cylinder/cone/torus in a zone: parameters, rms, best), components, symmetry. Model mm after transform.
+
+| Input | Type | Required | Default | Description and constraints |
+|---|---|---|---|---|
+| `reference_mesh` | string | Yes | — | Absolute path of the reference mesh |
+| `mode` | string | Yes | — | enum: `["render", "sections", "height_map", "feature_lines", "fit", "components", "symmetry"]` |
+| `transform` | object | No | — | Places the reference mesh in model mm (Y up, X width, Z depth): matrix (4x4 rows) or translate, rotate_deg [x,y,z] (extrinsic X, then Y, then Z) and scale (mm per mesh unit). A Z-up mesh facing -Y needs rotate_deg [-90,0,0]; omit for a mesh already in model coordinates. Nested definition: see complete JSON schema. |
+| `zone` | array | No | — | [[min x,y,z],[max x,y,z]]; required for height_map and fit Nested definition: see complete JSON schema. |
+| `views` | array | No | — | Nested definition: see complete JSON schema. |
+| `cameras` | array | No | — | Custom cameras {name, direction, up}: direction looks from the eye INTO the model (front [0,0,-1], right [-1,0,0], front-left with the eye at -X [0.55,-0.22,-1]); up defaults to [0,1,0] maxItems: `6` Nested definition: see complete JSON schema. |
+| `size` | integer | No | `900` | minimum: `256` maximum: `1600` |
+| `sections` | object | No | — | {axis, from, to, step} or {axis, offsets}; optional window_mm, min_turn_deg, at {"x": [0]} (crossings), polylines, polyline_tolerance_mm, max_runs |
+| `direction` | string | No | `"+Z"` | enum: `["+X", "-X", "+Y", "-Y", "+Z", "-Z"]` |
+| `step_mm` | number | No | — |  |
+| `points` | array | No | — | height_map: in-plane points to read Nested definition: see complete JSON schema. |
+| `threshold_mm` | number | No | — | height_map: recess/bump depth; default scales with the zone |
+| `crease_angle_deg` | number | No | `25` | minimum: `5` maximum: `150` |
+| `max_lines` | integer | No | `20` | minimum: `1` maximum: `100` |
+| `fit` | array | No | — | Nested definition: see complete JSON schema. |
+| `inlier_mm` | number | No | — |  |
+| `limit` | integer | No | `30` | minimum: `1` maximum: `200` |
+| `axes` | array | No | — | Nested definition: see complete JSON schema. |
+| `image` | boolean | No | — | Also return an image (render always does) |
+| `directory` | string | No | — |  |
+| `document_path` | string | No | — | render: part drawn beside the reference |
+| `expected_revision` | string | No | — |  |
+| `bodies` | array | No | — | Nested definition: see complete JSON schema. |
+| `execution_timeout_sec` | number | No | — | How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result. maximum: `1200.0` exclusiveMinimum: `0` |
 
 ### get_request_status
 
@@ -266,16 +364,16 @@ COM-free durable receipt lookup by idempotency_key (request_receipt.key of a mut
 
 ### wait_operation
 
-Collect a long operation: COM-free bounded wait by operation_id. While it runs returns status RUNNING with elapsed_sec and stage; once it finishes returns exactly the result of the original tool, including views. Never cancels, repeats or alters the operation.
+Collect a long operation: COM-free bounded wait by operation_id. While it runs returns a short status RUNNING (elapsed_sec, stage, progress); once it finishes returns exactly the result of the original tool, including views. Never cancels, repeats or alters the operation. Sends MCP progress notifications while it waits.
 
 | Input | Type | Required | Default | Description and constraints |
 |---|---|---|---|---|
 | `operation_id` | string | Yes | — | minLength: `1` |
-| `wait_sec` | number | No | `45.0` | How long this call waits; call again while status is RUNNING minimum: `0` maximum: `45.0` |
+| `wait_sec` | number | No | — | Seconds this call waits: at most 45 for most clients, up to 1200 (default 600) for clients known to hold long calls (get_executor_status: client). Call again while RUNNING minimum: `0` maximum: `1200.0` |
 
 ### get_executor_status
 
-COM-free executor and durable quarantine status. Safe while SolidWorks is busy. busy=true is ordinary running work (use wait_operation); quarantined=true is an unknown outcome. Also reports server.version, server.code_changed_since_start (true: reconnect the MCP server to load the code on disk) and SolidWorks memory. With operation_id adds its status and result_summary; the full result comes from wait_operation.
+COM-free executor status, safe while SolidWorks is busy: busy=true is running work (use wait_operation), quarantined=true an unknown outcome. Reports server.version, code_changed_since_start (true: reconnect to load new code), the client and its wait limit, and SolidWorks memory. With operation_id adds its status and result_summary.
 
 | Input | Type | Required | Default | Description and constraints |
 |---|---|---|---|---|
@@ -284,16 +382,16 @@ COM-free executor and durable quarantine status. Safe while SolidWorks is busy. 
 
 ### reconcile_session
 
-Only for an unknown outcome (quarantined session): inspect native state by the exact journal operation_id. Not needed after a long operation that finished. Never replays the original command; an orphaned or killed COM worker requires a verified SolidWorks restart.
+Only for an unknown outcome (quarantined session): inspect native state by the journal operation_id; not needed after a finished long operation. Never replays the command; an orphaned COM worker needs a verified SolidWorks restart.
 
 | Input | Type | Required | Default | Description and constraints |
 |---|---|---|---|---|
 | `operation_id` | string | Yes | — |  |
-| `execution_timeout_sec` | number | No | — | How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result. maximum: `45.0` exclusiveMinimum: `0` |
+| `execution_timeout_sec` | number | No | — | How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result. maximum: `1200.0` exclusiveMinimum: `0` |
 
 ### expert_tools
 
-Discover expert operations: list with optional query, describe one schema, then call with nested arguments. Covers document management (open_document, close_document), session care (restart_solidworks, get_session_report), custom features, tracing and raw API (execute_python). DEPRECATED entries include replacements; calls remain compatible.
+Discover expert operations: list with optional query (a word or a category: export, appearance, session, document, raw_api, measure, presentation), describe one schema, then call with nested arguments. Covers colours (set_face_colors, set_body_color), export_file, open/close_document, restart_solidworks, get_session_report, a turntable of the model for screen recording (present_model), custom features and raw API (execute_python). DEPRECATED entries name replacements.
 
 | Input | Type | Required | Default | Description and constraints |
 |---|---|---|---|---|
@@ -323,7 +421,7 @@ Add driving dimensions in one rebuild with verified values and atomic rollback. 
 | `budget` | object | No | — | Stop-loss limits |
 | `ui_guard` | object | No | — | Watchdog and known-dialog policy |
 | `recovery` | object | No | — | Finite recovery policy; auto retry is capped at one |
-| `execution_timeout_sec` | number | No | — | How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result. maximum: `45.0` exclusiveMinimum: `0` |
+| `execution_timeout_sec` | number | No | — | How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result. maximum: `1200.0` exclusiveMinimum: `0` |
 | `idempotency_key` | string | No | — | Durable request identity; shape mutations derive it from document, starting revision and payload when omitted. An identical request is answered from its receipt (request_receipt.replayed) instead of running twice. It runs again when nothing would be duplicated: a create that left no file, or the same edit after mode=revert. An identical edit that FAILED is not run again: pass a new key to repeat it. minLength: `1` maxLength: `256` |
 | `document_path` | string | No | — | Active saved part path; required with idempotency_key or plan_id |
 | `expected_revision` | string | No | — | Starting revision from get_model_context; required with idempotency_key or plan_id |
@@ -359,7 +457,7 @@ Create a verified Cut-Extrude; scope_bodies confines multibody cuts. Ray referen
 | `budget` | object | No | — | Stop-loss limits |
 | `ui_guard` | object | No | — | Watchdog and known-dialog policy |
 | `recovery` | object | No | — | Finite recovery policy; auto retry is capped at one |
-| `execution_timeout_sec` | number | No | — | How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result. maximum: `45.0` exclusiveMinimum: `0` |
+| `execution_timeout_sec` | number | No | — | How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result. maximum: `1200.0` exclusiveMinimum: `0` |
 | `idempotency_key` | string | No | — | Durable request identity; shape mutations derive it from document, starting revision and payload when omitted. An identical request is answered from its receipt (request_receipt.replayed) instead of running twice. It runs again when nothing would be duplicated: a create that left no file, or the same edit after mode=revert. An identical edit that FAILED is not run again: pass a new key to repeat it. minLength: `1` maxLength: `256` |
 | `document_path` | string | No | — | Active saved part path; required with idempotency_key or plan_id |
 | `expected_revision` | string | No | — | Starting revision from get_model_context; required with idempotency_key or plan_id |
@@ -393,7 +491,7 @@ Create a verified Boss-Extrude with explicit start/end conditions. merge=false c
 | `budget` | object | No | — | Stop-loss limits |
 | `ui_guard` | object | No | — | Watchdog and known-dialog policy |
 | `recovery` | object | No | — | Finite recovery policy; auto retry is capped at one |
-| `execution_timeout_sec` | number | No | — | How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result. maximum: `45.0` exclusiveMinimum: `0` |
+| `execution_timeout_sec` | number | No | — | How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result. maximum: `1200.0` exclusiveMinimum: `0` |
 | `idempotency_key` | string | No | — | Durable request identity; shape mutations derive it from document, starting revision and payload when omitted. An identical request is answered from its receipt (request_receipt.replayed) instead of running twice. It runs again when nothing would be duplicated: a create that left no file, or the same edit after mode=revert. An identical edit that FAILED is not run again: pass a new key to repeat it. minLength: `1` maxLength: `256` |
 | `document_path` | string | No | — | Active saved part path; required with idempotency_key or plan_id |
 | `expected_revision` | string | No | — | Starting revision from get_model_context; required with idempotency_key or plan_id |
@@ -406,7 +504,7 @@ Explain under/over-definition per entity: coordinates, free motions, connectivit
 |---|---|---|---|---|
 | `sketch_name` | string | Yes | — |  |
 | `include_recommendations` | boolean | No | `true` |  |
-| `execution_timeout_sec` | number | No | — | How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result. maximum: `45.0` exclusiveMinimum: `0` |
+| `execution_timeout_sec` | number | No | — | How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result. maximum: `1200.0` exclusiveMinimum: `0` |
 
 ### body_volume
 
@@ -416,7 +514,7 @@ Read native volume, surface area and centre of mass for one body, or all bodies 
 |---|---|---|---|---|
 | `name` | string | No | — | Body name (all bodies if omitted) |
 | `unit` | string | No | — |  |
-| `execution_timeout_sec` | number | No | — | How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result. maximum: `45.0` exclusiveMinimum: `0` |
+| `execution_timeout_sec` | number | No | — | How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result. maximum: `1200.0` exclusiveMinimum: `0` |
 
 ### chamfer_edges
 
@@ -435,7 +533,7 @@ Distance-angle chamfer. Edges picked by rays (edge_rays, hit only VISIBLE bodies
 | `budget` | object | No | — | Stop-loss limits |
 | `ui_guard` | object | No | — | Watchdog and known-dialog policy |
 | `recovery` | object | No | — | Finite recovery policy; auto retry is capped at one |
-| `execution_timeout_sec` | number | No | — | How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result. maximum: `45.0` exclusiveMinimum: `0` |
+| `execution_timeout_sec` | number | No | — | How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result. maximum: `1200.0` exclusiveMinimum: `0` |
 | `idempotency_key` | string | No | — | Durable request identity; shape mutations derive it from document, starting revision and payload when omitted. An identical request is answered from its receipt (request_receipt.replayed) instead of running twice. It runs again when nothing would be duplicated: a create that left no file, or the same edit after mode=revert. An identical edit that FAILED is not run again: pass a new key to repeat it. minLength: `1` maxLength: `256` |
 | `document_path` | string | No | — | Active saved part path; required with idempotency_key or plan_id |
 | `expected_revision` | string | No | — | Starting revision from get_model_context; required with idempotency_key or plan_id |
@@ -450,7 +548,7 @@ Measure two named bodies in user units; containment counts as overlap. min_clear
 | `body_b` | string | Yes | — |  |
 | `min_clearance` | number | No | — | Required clearance in user units; below it -&gt; success=false |
 | `unit` | string | No | — |  |
-| `execution_timeout_sec` | number | No | — | How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result. maximum: `45.0` exclusiveMinimum: `0` |
+| `execution_timeout_sec` | number | No | — | How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result. maximum: `1200.0` exclusiveMinimum: `0` |
 
 ### circular_pattern
 
@@ -473,7 +571,7 @@ Circular pattern of feature(s) about an axis (axis_entity name or axis_edge_ray)
 | `budget` | object | No | — | Stop-loss limits |
 | `ui_guard` | object | No | — | Watchdog and known-dialog policy |
 | `recovery` | object | No | — | Finite recovery policy; auto retry is capped at one |
-| `execution_timeout_sec` | number | No | — | How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result. maximum: `45.0` exclusiveMinimum: `0` |
+| `execution_timeout_sec` | number | No | — | How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result. maximum: `1200.0` exclusiveMinimum: `0` |
 | `idempotency_key` | string | No | — | Durable request identity; shape mutations derive it from document, starting revision and payload when omitted. An identical request is answered from its receipt (request_receipt.replayed) instead of running twice. It runs again when nothing would be duplicated: a create that left no file, or the same edit after mode=revert. An identical edit that FAILED is not run again: pass a new key to repeat it. minLength: `1` maxLength: `256` |
 | `document_path` | string | No | — | Active saved part path; required with idempotency_key or plan_id |
 | `expected_revision` | string | No | — | Starting revision from get_model_context; required with idempotency_key or plan_id |
@@ -490,7 +588,7 @@ Close the active document; save=false discards unsaved changes. Reopen the saved
 | `budget` | object | No | — | Stop-loss limits |
 | `ui_guard` | object | No | — | Watchdog and known-dialog policy |
 | `recovery` | object | No | — | Finite recovery policy; auto retry is capped at one |
-| `execution_timeout_sec` | number | No | — | How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result. maximum: `45.0` exclusiveMinimum: `0` |
+| `execution_timeout_sec` | number | No | — | How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result. maximum: `1200.0` exclusiveMinimum: `0` |
 | `idempotency_key` | string | No | — | Durable request identity; shape mutations derive it from document, starting revision and payload when omitted. An identical request is answered from its receipt (request_receipt.replayed) instead of running twice. It runs again when nothing would be duplicated: a create that left no file, or the same edit after mode=revert. An identical edit that FAILED is not run again: pass a new key to repeat it. minLength: `1` maxLength: `256` |
 | `document_path` | string | No | — | Active saved part path; required with idempotency_key or plan_id |
 | `expected_revision` | string | No | — | Starting revision from get_model_context; required with idempotency_key or plan_id |
@@ -506,7 +604,7 @@ Close/exit the active sketch.
 | `budget` | object | No | — | Stop-loss limits |
 | `ui_guard` | object | No | — | Watchdog and known-dialog policy |
 | `recovery` | object | No | — | Finite recovery policy; auto retry is capped at one |
-| `execution_timeout_sec` | number | No | — | How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result. maximum: `45.0` exclusiveMinimum: `0` |
+| `execution_timeout_sec` | number | No | — | How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result. maximum: `1200.0` exclusiveMinimum: `0` |
 | `idempotency_key` | string | No | — | Durable request identity; shape mutations derive it from document, starting revision and payload when omitted. An identical request is answered from its receipt (request_receipt.replayed) instead of running twice. It runs again when nothing would be duplicated: a create that left no file, or the same edit after mode=revert. An identical edit that FAILED is not run again: pass a new key to repeat it. minLength: `1` maxLength: `256` |
 | `document_path` | string | No | — | Active saved part path; required with idempotency_key or plan_id |
 | `expected_revision` | string | No | — | Starting revision from get_model_context; required with idempotency_key or plan_id |
@@ -528,7 +626,7 @@ Compare selected native body mesh silhouettes with a calibrated image transform.
 | `transform` | object | No | — | native_mesh model-mm-to-reference-pixel 3x3 affine matrix and required reference mm_per_pixel; allow_bbox_fit is diagnostic Nested definition: see complete JSON schema. |
 | `tolerance` | object | No | — | draft/balanced/strict IoU, Hausdorff and segmentation-confidence thresholds Nested definition: see complete JSON schema. |
 | `outputs` | object | No | — | Overlay/report paths Nested definition: see complete JSON schema. |
-| `execution_timeout_sec` | number | No | — | How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result. maximum: `45.0` exclusiveMinimum: `0` |
+| `execution_timeout_sec` | number | No | — | How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result. maximum: `1200.0` exclusiveMinimum: `0` |
 
 ### compare_sketch_to_image
 
@@ -556,7 +654,7 @@ DEPRECATED: use compare_sketch_to_reference. Duplicate alias of compare_sketch_t
 | `transform` | object | No | — | Calibration transform Nested definition: see complete JSON schema. |
 | `tolerance` | object | No | — | Quality profile and explicit metric thresholds Nested definition: see complete JSON schema. |
 | `outputs` | object | No | — | PNG/SVG/report artifacts Nested definition: see complete JSON schema. |
-| `execution_timeout_sec` | number | No | — | How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result. maximum: `45.0` exclusiveMinimum: `0` |
+| `execution_timeout_sec` | number | No | — | How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result. maximum: `1200.0` exclusiveMinimum: `0` |
 
 ### compare_sketch_to_reference
 
@@ -571,7 +669,7 @@ Compare actual CAD contours with a calibrated image/mask without automatic best-
 | `outputs` | object | No | — | overlay/png_preview, svg_overlay and report paths Nested definition: see complete JSON schema. |
 | `contour_selection` | object | No | — | Reference segmentation Nested definition: see complete JSON schema. |
 | `image_mode` | string | No | — |  |
-| `execution_timeout_sec` | number | No | — | How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result. maximum: `45.0` exclusiveMinimum: `0` |
+| `execution_timeout_sec` | number | No | — | How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result. maximum: `1200.0` exclusiveMinimum: `0` |
 
 ### compare_sketches
 
@@ -584,7 +682,7 @@ Compare two sketches directly as vector geometry with symmetric distances and en
 | `tolerance` | object | No | — | mean/p95/max/sample tolerances Nested definition: see complete JSON schema. |
 | `unit` | string | No | — |  |
 | `report_path` | string | No | — |  |
-| `execution_timeout_sec` | number | No | — | How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result. maximum: `45.0` exclusiveMinimum: `0` |
+| `execution_timeout_sec` | number | No | — | How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result. maximum: `1200.0` exclusiveMinimum: `0` |
 
 ### connect_solidworks
 
@@ -592,7 +690,7 @@ Connect to SolidWorks (launches it if needed). Disables the Freeze Bar and repor
 
 | Input | Type | Required | Default | Description and constraints |
 |---|---|---|---|---|
-| `execution_timeout_sec` | number | No | — | How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result. maximum: `45.0` exclusiveMinimum: `0` |
+| `execution_timeout_sec` | number | No | — | How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result. maximum: `1200.0` exclusiveMinimum: `0` |
 
 ### create_multibody_insert
 
@@ -615,7 +713,7 @@ Create an insert and scoped host pocket from explicit profiles with clearance ve
 | `budget` | object | No | — | Stop-loss limits |
 | `ui_guard` | object | No | — | Watchdog and known-dialog policy |
 | `recovery` | object | No | — | Finite recovery policy; auto retry is capped at one |
-| `execution_timeout_sec` | number | No | — | How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result. maximum: `45.0` exclusiveMinimum: `0` |
+| `execution_timeout_sec` | number | No | — | How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result. maximum: `1200.0` exclusiveMinimum: `0` |
 | `document_path` | string | No | — | Active saved part path; required with idempotency_key or plan_id |
 | `expected_revision` | string | No | — | Starting revision from get_model_context; required with idempotency_key or plan_id |
 
@@ -630,7 +728,7 @@ Create a new assembly document.
 | `budget` | object | No | — | Stop-loss limits |
 | `ui_guard` | object | No | — | Watchdog and known-dialog policy |
 | `recovery` | object | No | — | Finite recovery policy; auto retry is capped at one |
-| `execution_timeout_sec` | number | No | — | How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result. maximum: `45.0` exclusiveMinimum: `0` |
+| `execution_timeout_sec` | number | No | — | How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result. maximum: `1200.0` exclusiveMinimum: `0` |
 | `idempotency_key` | string | No | — | Durable request identity; shape mutations derive it from document, starting revision and payload when omitted. An identical request is answered from its receipt (request_receipt.replayed) instead of running twice. It runs again when nothing would be duplicated: a create that left no file, or the same edit after mode=revert. An identical edit that FAILED is not run again: pass a new key to repeat it. minLength: `1` maxLength: `256` |
 | `document_path` | string | No | — | Active saved part path; required with idempotency_key or plan_id |
 | `expected_revision` | string | No | — | Starting revision from get_model_context; required with idempotency_key or plan_id |
@@ -646,7 +744,7 @@ Create a new part document.
 | `budget` | object | No | — | Stop-loss limits |
 | `ui_guard` | object | No | — | Watchdog and known-dialog policy |
 | `recovery` | object | No | — | Finite recovery policy; auto retry is capped at one |
-| `execution_timeout_sec` | number | No | — | How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result. maximum: `45.0` exclusiveMinimum: `0` |
+| `execution_timeout_sec` | number | No | — | How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result. maximum: `1200.0` exclusiveMinimum: `0` |
 | `idempotency_key` | string | No | — | Durable request identity; shape mutations derive it from document, starting revision and payload when omitted. An identical request is answered from its receipt (request_receipt.replayed) instead of running twice. It runs again when nothing would be duplicated: a create that left no file, or the same edit after mode=revert. An identical edit that FAILED is not run again: pass a new key to repeat it. minLength: `1` maxLength: `256` |
 | `document_path` | string | No | — | Active saved part path; required with idempotency_key or plan_id |
 | `expected_revision` | string | No | — | Starting revision from get_model_context; required with idempotency_key or plan_id |
@@ -674,7 +772,7 @@ Create named primitives, relations, dimensions and equations atomically with one
 | `budget` | object | No | — | Stop-loss limits |
 | `ui_guard` | object | No | — | Watchdog and known-dialog policy |
 | `recovery` | object | No | — | Finite recovery policy; auto retry is capped at one |
-| `execution_timeout_sec` | number | No | — | How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result. maximum: `45.0` exclusiveMinimum: `0` |
+| `execution_timeout_sec` | number | No | — | How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result. maximum: `1200.0` exclusiveMinimum: `0` |
 | `document_path` | string | No | — | Active saved part path; required with idempotency_key or plan_id |
 | `expected_revision` | string | No | — | Starting revision from get_model_context; required with idempotency_key or plan_id |
 
@@ -695,7 +793,7 @@ Create and verify a separate revolved body from an explicit parametric sketch/ax
 | `budget` | object | No | — | Stop-loss limits |
 | `ui_guard` | object | No | — | Watchdog and known-dialog policy |
 | `recovery` | object | No | — | Finite recovery policy; auto retry is capped at one |
-| `execution_timeout_sec` | number | No | — | How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result. maximum: `45.0` exclusiveMinimum: `0` |
+| `execution_timeout_sec` | number | No | — | How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result. maximum: `1200.0` exclusiveMinimum: `0` |
 | `document_path` | string | No | — | Active saved part path; required with idempotency_key or plan_id |
 | `expected_revision` | string | No | — | Starting revision from get_model_context; required with idempotency_key or plan_id |
 
@@ -746,7 +844,7 @@ DEPRECATED: use create_revolved_body, create_swept_member, create_multibody_inse
 | `budget` | object | No | — | Stop-loss limits |
 | `ui_guard` | object | No | — | Watchdog and known-dialog policy |
 | `recovery` | object | No | — | Finite recovery policy; auto retry is capped at one |
-| `execution_timeout_sec` | number | No | — | How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result. maximum: `45.0` exclusiveMinimum: `0` |
+| `execution_timeout_sec` | number | No | — | How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result. maximum: `1200.0` exclusiveMinimum: `0` |
 | `idempotency_key` | string | No | — | Durable request identity; shape mutations derive it from document, starting revision and payload when omitted. An identical request is answered from its receipt (request_receipt.replayed) instead of running twice. It runs again when nothing would be duplicated: a create that left no file, or the same edit after mode=revert. An identical edit that FAILED is not run again: pass a new key to repeat it. minLength: `1` maxLength: `256` |
 | `document_path` | string | No | — | Active saved part path; required with idempotency_key or plan_id |
 | `expected_revision` | string | No | — | Starting revision from get_model_context; required with idempotency_key or plan_id |
@@ -763,7 +861,7 @@ Create a new sketch on a standard plane (Front/Top/Right), including localized o
 | `budget` | object | No | — | Stop-loss limits |
 | `ui_guard` | object | No | — | Watchdog and known-dialog policy |
 | `recovery` | object | No | — | Finite recovery policy; auto retry is capped at one |
-| `execution_timeout_sec` | number | No | — | How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result. maximum: `45.0` exclusiveMinimum: `0` |
+| `execution_timeout_sec` | number | No | — | How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result. maximum: `1200.0` exclusiveMinimum: `0` |
 | `idempotency_key` | string | No | — | Durable request identity; shape mutations derive it from document, starting revision and payload when omitted. An identical request is answered from its receipt (request_receipt.replayed) instead of running twice. It runs again when nothing would be duplicated: a create that left no file, or the same edit after mode=revert. An identical edit that FAILED is not run again: pass a new key to repeat it. minLength: `1` maxLength: `256` |
 | `document_path` | string | No | — | Active saved part path; required with idempotency_key or plan_id |
 | `expected_revision` | string | No | — | Starting revision from get_model_context; required with idempotency_key or plan_id |
@@ -783,7 +881,7 @@ Create a sketch on an existing body face, picked by a 3D point that must lie ON 
 | `budget` | object | No | — | Stop-loss limits |
 | `ui_guard` | object | No | — | Watchdog and known-dialog policy |
 | `recovery` | object | No | — | Finite recovery policy; auto retry is capped at one |
-| `execution_timeout_sec` | number | No | — | How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result. maximum: `45.0` exclusiveMinimum: `0` |
+| `execution_timeout_sec` | number | No | — | How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result. maximum: `1200.0` exclusiveMinimum: `0` |
 | `idempotency_key` | string | No | — | Durable request identity; shape mutations derive it from document, starting revision and payload when omitted. An identical request is answered from its receipt (request_receipt.replayed) instead of running twice. It runs again when nothing would be duplicated: a create that left no file, or the same edit after mode=revert. An identical edit that FAILED is not run again: pass a new key to repeat it. minLength: `1` maxLength: `256` |
 | `document_path` | string | No | — | Active saved part path; required with idempotency_key or plan_id |
 | `expected_revision` | string | No | — | Starting revision from get_model_context; required with idempotency_key or plan_id |
@@ -811,7 +909,7 @@ Create a checked sweep from a new/existing path and circular, elliptical or cust
 | `budget` | object | No | — | Stop-loss limits |
 | `ui_guard` | object | No | — | Watchdog and known-dialog policy |
 | `recovery` | object | No | — | Finite recovery policy; auto retry is capped at one |
-| `execution_timeout_sec` | number | No | — | How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result. maximum: `45.0` exclusiveMinimum: `0` |
+| `execution_timeout_sec` | number | No | — | How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result. maximum: `1200.0` exclusiveMinimum: `0` |
 | `document_path` | string | No | — | Active saved part path; required with idempotency_key or plan_id |
 | `expected_revision` | string | No | — | Starting revision from get_model_context; required with idempotency_key or plan_id |
 
@@ -845,7 +943,7 @@ DEPRECATED: use advanced_cut. Legacy cut lacks explicit multibody scope and guar
 | `budget` | object | No | — | Stop-loss limits |
 | `ui_guard` | object | No | — | Watchdog and known-dialog policy |
 | `recovery` | object | No | — | Finite recovery policy; auto retry is capped at one |
-| `execution_timeout_sec` | number | No | — | How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result. maximum: `45.0` exclusiveMinimum: `0` |
+| `execution_timeout_sec` | number | No | — | How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result. maximum: `1200.0` exclusiveMinimum: `0` |
 | `idempotency_key` | string | No | — | Durable request identity; shape mutations derive it from document, starting revision and payload when omitted. An identical request is answered from its receipt (request_receipt.replayed) instead of running twice. It runs again when nothing would be duplicated: a create that left no file, or the same edit after mode=revert. An identical edit that FAILED is not run again: pass a new key to repeat it. minLength: `1` maxLength: `256` |
 | `document_path` | string | No | — | Active saved part path; required with idempotency_key or plan_id |
 | `expected_revision` | string | No | — | Starting revision from get_model_context; required with idempotency_key or plan_id |
@@ -863,7 +961,7 @@ Delete a feature by name. Set delete_absorbed=true to also remove the absorbed s
 | `budget` | object | No | — | Stop-loss limits |
 | `ui_guard` | object | No | — | Watchdog and known-dialog policy |
 | `recovery` | object | No | — | Finite recovery policy; auto retry is capped at one |
-| `execution_timeout_sec` | number | No | — | How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result. maximum: `45.0` exclusiveMinimum: `0` |
+| `execution_timeout_sec` | number | No | — | How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result. maximum: `1200.0` exclusiveMinimum: `0` |
 | `idempotency_key` | string | No | — | Durable request identity; shape mutations derive it from document, starting revision and payload when omitted. An identical request is answered from its receipt (request_receipt.replayed) instead of running twice. It runs again when nothing would be duplicated: a create that left no file, or the same edit after mode=revert. An identical edit that FAILED is not run again: pass a new key to repeat it. minLength: `1` maxLength: `256` |
 | `document_path` | string | No | — | Active saved part path; required with idempotency_key or plan_id |
 | `expected_revision` | string | No | — | Starting revision from get_model_context; required with idempotency_key or plan_id |
@@ -885,7 +983,7 @@ Draw an arc by center and angles in the active sketch (sketch-local 2D coords) w
 | `budget` | object | No | — | Stop-loss limits |
 | `ui_guard` | object | No | — | Watchdog and known-dialog policy |
 | `recovery` | object | No | — | Finite recovery policy; auto retry is capped at one |
-| `execution_timeout_sec` | number | No | — | How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result. maximum: `45.0` exclusiveMinimum: `0` |
+| `execution_timeout_sec` | number | No | — | How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result. maximum: `1200.0` exclusiveMinimum: `0` |
 | `idempotency_key` | string | No | — | Durable request identity; shape mutations derive it from document, starting revision and payload when omitted. An identical request is answered from its receipt (request_receipt.replayed) instead of running twice. It runs again when nothing would be duplicated: a create that left no file, or the same edit after mode=revert. An identical edit that FAILED is not run again: pass a new key to repeat it. minLength: `1` maxLength: `256` |
 | `document_path` | string | No | — | Active saved part path; required with idempotency_key or plan_id |
 | `expected_revision` | string | No | — | Starting revision from get_model_context; required with idempotency_key or plan_id |
@@ -905,7 +1003,7 @@ Draw a circle in the active sketch (sketch-local 2D coords, user units) with ver
 | `budget` | object | No | — | Stop-loss limits |
 | `ui_guard` | object | No | — | Watchdog and known-dialog policy |
 | `recovery` | object | No | — | Finite recovery policy; auto retry is capped at one |
-| `execution_timeout_sec` | number | No | — | How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result. maximum: `45.0` exclusiveMinimum: `0` |
+| `execution_timeout_sec` | number | No | — | How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result. maximum: `1200.0` exclusiveMinimum: `0` |
 | `idempotency_key` | string | No | — | Durable request identity; shape mutations derive it from document, starting revision and payload when omitted. An identical request is answered from its receipt (request_receipt.replayed) instead of running twice. It runs again when nothing would be duplicated: a create that left no file, or the same edit after mode=revert. An identical edit that FAILED is not run again: pass a new key to repeat it. minLength: `1` maxLength: `256` |
 | `document_path` | string | No | — | Active saved part path; required with idempotency_key or plan_id |
 | `expected_revision` | string | No | — | Starting revision from get_model_context; required with idempotency_key or plan_id |
@@ -926,7 +1024,7 @@ Draw in the active sketch using sketch-local 2D coordinates and user units. For 
 | `budget` | object | No | — | Stop-loss limits |
 | `ui_guard` | object | No | — | Watchdog and known-dialog policy |
 | `recovery` | object | No | — | Finite recovery policy; auto retry is capped at one |
-| `execution_timeout_sec` | number | No | — | How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result. maximum: `45.0` exclusiveMinimum: `0` |
+| `execution_timeout_sec` | number | No | — | How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result. maximum: `1200.0` exclusiveMinimum: `0` |
 | `idempotency_key` | string | No | — | Durable request identity; shape mutations derive it from document, starting revision and payload when omitted. An identical request is answered from its receipt (request_receipt.replayed) instead of running twice. It runs again when nothing would be duplicated: a create that left no file, or the same edit after mode=revert. An identical edit that FAILED is not run again: pass a new key to repeat it. minLength: `1` maxLength: `256` |
 | `document_path` | string | No | — | Active saved part path; required with idempotency_key or plan_id |
 | `expected_revision` | string | No | — | Starting revision from get_model_context; required with idempotency_key or plan_id |
@@ -947,7 +1045,7 @@ Draw a regular polygon in the active sketch (sketch-local 2D coords) with verifi
 | `budget` | object | No | — | Stop-loss limits |
 | `ui_guard` | object | No | — | Watchdog and known-dialog policy |
 | `recovery` | object | No | — | Finite recovery policy; auto retry is capped at one |
-| `execution_timeout_sec` | number | No | — | How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result. maximum: `45.0` exclusiveMinimum: `0` |
+| `execution_timeout_sec` | number | No | — | How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result. maximum: `1200.0` exclusiveMinimum: `0` |
 | `idempotency_key` | string | No | — | Durable request identity; shape mutations derive it from document, starting revision and payload when omitted. An identical request is answered from its receipt (request_receipt.replayed) instead of running twice. It runs again when nothing would be duplicated: a create that left no file, or the same edit after mode=revert. An identical edit that FAILED is not run again: pass a new key to repeat it. minLength: `1` maxLength: `256` |
 | `document_path` | string | No | — | Active saved part path; required with idempotency_key or plan_id |
 | `expected_revision` | string | No | — | Starting revision from get_model_context; required with idempotency_key or plan_id |
@@ -968,7 +1066,7 @@ Draw a rectangle in the active sketch (sketch-local 2D coords, user units) with 
 | `budget` | object | No | — | Stop-loss limits |
 | `ui_guard` | object | No | — | Watchdog and known-dialog policy |
 | `recovery` | object | No | — | Finite recovery policy; auto retry is capped at one |
-| `execution_timeout_sec` | number | No | — | How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result. maximum: `45.0` exclusiveMinimum: `0` |
+| `execution_timeout_sec` | number | No | — | How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result. maximum: `1200.0` exclusiveMinimum: `0` |
 | `idempotency_key` | string | No | — | Durable request identity; shape mutations derive it from document, starting revision and payload when omitted. An identical request is answered from its receipt (request_receipt.replayed) instead of running twice. It runs again when nothing would be duplicated: a create that left no file, or the same edit after mode=revert. An identical edit that FAILED is not run again: pass a new key to repeat it. minLength: `1` maxLength: `256` |
 | `document_path` | string | No | — | Active saved part path; required with idempotency_key or plan_id |
 | `expected_revision` | string | No | — | Starting revision from get_model_context; required with idempotency_key or plan_id |
@@ -989,14 +1087,14 @@ Run a bounded expert operation plan with $steps.N result references and predefin
 | `allow_unsaved_document` | boolean | No | `false` |  |
 | `ui_guard` | object | No | — | Watchdog and known-dialog policy |
 | `recovery` | object | No | — | Finite recovery policy; auto retry is capped at one |
-| `execution_timeout_sec` | number | No | — | How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result. maximum: `45.0` exclusiveMinimum: `0` |
+| `execution_timeout_sec` | number | No | — | How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result. maximum: `1200.0` exclusiveMinimum: `0` |
 | `idempotency_key` | string | No | — | Durable request identity; shape mutations derive it from document, starting revision and payload when omitted. An identical request is answered from its receipt (request_receipt.replayed) instead of running twice. It runs again when nothing would be duplicated: a create that left no file, or the same edit after mode=revert. An identical edit that FAILED is not run again: pass a new key to repeat it. minLength: `1` maxLength: `256` |
 | `document_path` | string | No | — | Active saved part path; required with idempotency_key or plan_id |
 | `expected_revision` | string | No | — | Starting revision from get_model_context; required with idempotency_key or plan_id |
 
 ### execute_python
 
-Run Python on the shared STA with sw, doc, automation and typed COM helpers; print returns output. Raw API units are metres. Prefer shape programs for supported geometry. A run longer than one call answers status RUNNING: collect it with wait_operation; waiting or a caller timeout never cancels COM.
+Run Python on the shared STA with sw, doc, automation and typed COM helpers; print returns output. Raw API units are metres. Helpers in mm: closest_point(face, xyz), extreme_point(body, direction), face_owner(face), body_by_name(name), surface_kind(face), doc_title(doc), robust_bbox(body), faces(body) (typed IFace2 list), set_rgb(face | body | feature, rgb), save_as_copy(path, prefs={"swStepAP": 214}), swconst.&lt;name&gt; (any SolidWorks enum), array_r8(values), VARIANT. MaterialPropertyValues assignments become verified VT_R8 writes (a plain list stores garbage on SW2026). Traps: a COM property is not called (doc.GetTitle, not doc.GetTitle()); ByRef out-parameters come back in a tuple (typed) or as VARIANT(VT_BYREF | VT_I4, 0) (dynamic); arrays of doubles go in as array_r8. A failed call carries details.call_hint. Prefer shape programs for supported geometry. A long run answers RUNNING: collect it with wait_operation; a timeout never cancels COM.
 
 | Input | Type | Required | Default | Description and constraints |
 |---|---|---|---|---|
@@ -1006,7 +1104,7 @@ Run Python on the shared STA with sw, doc, automation and typed COM helpers; pri
 | `budget` | object | No | — | Stop-loss limits |
 | `ui_guard` | object | No | — | Watchdog and known-dialog policy |
 | `recovery` | object | No | — | Finite recovery policy; auto retry is capped at one |
-| `execution_timeout_sec` | number | No | — | How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result. maximum: `45.0` exclusiveMinimum: `0` |
+| `execution_timeout_sec` | number | No | — | How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result. maximum: `1200.0` exclusiveMinimum: `0` |
 | `idempotency_key` | string | No | — | Durable request identity; shape mutations derive it from document, starting revision and payload when omitted. An identical request is answered from its receipt (request_receipt.replayed) instead of running twice. It runs again when nothing would be duplicated: a create that left no file, or the same edit after mode=revert. An identical edit that FAILED is not run again: pass a new key to repeat it. minLength: `1` maxLength: `256` |
 | `document_path` | string | No | — | Active saved part path; required with idempotency_key or plan_id |
 | `expected_revision` | string | No | — | Starting revision from get_model_context; required with idempotency_key or plan_id |
@@ -1039,7 +1137,7 @@ DEPRECATED: use execute_python, wait_operation. Every call now answers RUNNING a
 | `budget` | object | No | — | Stop-loss limits |
 | `ui_guard` | object | No | — | Watchdog and known-dialog policy |
 | `recovery` | object | No | — | Finite recovery policy; auto retry is capped at one |
-| `execution_timeout_sec` | number | No | — | How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result. maximum: `45.0` exclusiveMinimum: `0` |
+| `execution_timeout_sec` | number | No | — | How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result. maximum: `1200.0` exclusiveMinimum: `0` |
 | `idempotency_key` | string | No | — | Durable request identity; shape mutations derive it from document, starting revision and payload when omitted. An identical request is answered from its receipt (request_receipt.replayed) instead of running twice. It runs again when nothing would be duplicated: a create that left no file, or the same edit after mode=revert. An identical edit that FAILED is not run again: pass a new key to repeat it. minLength: `1` maxLength: `256` |
 | `document_path` | string | No | — | Active saved part path; required with idempotency_key or plan_id |
 | `expected_revision` | string | No | — | Starting revision from get_model_context; required with idempotency_key or plan_id |
@@ -1064,7 +1162,7 @@ Export selected bodies to explicit SLDPRT/STEP/STL destinations with rebuild, st
 | `budget` | object | No | — | Stop-loss limits |
 | `ui_guard` | object | No | — | Watchdog and known-dialog policy |
 | `recovery` | object | No | — | Finite recovery policy; auto retry is capped at one |
-| `execution_timeout_sec` | number | No | — | How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result. maximum: `45.0` exclusiveMinimum: `0` |
+| `execution_timeout_sec` | number | No | — | How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result. maximum: `1200.0` exclusiveMinimum: `0` |
 | `idempotency_key` | string | No | — | Durable request identity; shape mutations derive it from document, starting revision and payload when omitted. An identical request is answered from its receipt (request_receipt.replayed) instead of running twice. It runs again when nothing would be duplicated: a create that left no file, or the same edit after mode=revert. An identical edit that FAILED is not run again: pass a new key to repeat it. minLength: `1` maxLength: `256` |
 | `document_path` | string | No | — | Active saved part path; required with idempotency_key or plan_id |
 | `expected_revision` | string | No | — | Starting revision from get_model_context; required with idempotency_key or plan_id |
@@ -1081,7 +1179,7 @@ Export the active document by extension: STEP, STL, IGES, Parasolid (.x_t/.x_b),
 | `budget` | object | No | — | Stop-loss limits |
 | `ui_guard` | object | No | — | Watchdog and known-dialog policy |
 | `recovery` | object | No | — | Finite recovery policy; auto retry is capped at one |
-| `execution_timeout_sec` | number | No | — | How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result. maximum: `45.0` exclusiveMinimum: `0` |
+| `execution_timeout_sec` | number | No | — | How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result. maximum: `1200.0` exclusiveMinimum: `0` |
 | `idempotency_key` | string | No | — | Durable request identity; shape mutations derive it from document, starting revision and payload when omitted. An identical request is answered from its receipt (request_receipt.replayed) instead of running twice. It runs again when nothing would be duplicated: a create that left no file, or the same edit after mode=revert. An identical edit that FAILED is not run again: pass a new key to repeat it. minLength: `1` maxLength: `256` |
 | `document_path` | string | No | — | Active saved part path; required with idempotency_key or plan_id |
 | `expected_revision` | string | No | — | Starting revision from get_model_context; required with idempotency_key or plan_id |
@@ -1097,7 +1195,7 @@ Export true CAD primitives, stable IDs, transforms, topology, relations and comp
 | `unit` | string | No | — |  |
 | `include` | object | No | — | construction/relations/dimensions/topology Nested definition: see complete JSON schema. |
 | `output` | object | No | — | summary_and_file/compact/inline output Nested definition: see complete JSON schema. |
-| `execution_timeout_sec` | number | No | — | How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result. maximum: `45.0` exclusiveMinimum: `0` |
+| `execution_timeout_sec` | number | No | — | How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result. maximum: `1200.0` exclusiveMinimum: `0` |
 
 ### extrude_sketch
 
@@ -1128,7 +1226,7 @@ DEPRECATED: use advanced_extrude. Legacy extrusion lacks the guarded feature ver
 | `budget` | object | No | — | Stop-loss limits |
 | `ui_guard` | object | No | — | Watchdog and known-dialog policy |
 | `recovery` | object | No | — | Finite recovery policy; auto retry is capped at one |
-| `execution_timeout_sec` | number | No | — | How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result. maximum: `45.0` exclusiveMinimum: `0` |
+| `execution_timeout_sec` | number | No | — | How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result. maximum: `1200.0` exclusiveMinimum: `0` |
 | `idempotency_key` | string | No | — | Durable request identity; shape mutations derive it from document, starting revision and payload when omitted. An identical request is answered from its receipt (request_receipt.replayed) instead of running twice. It runs again when nothing would be duplicated: a create that left no file, or the same edit after mode=revert. An identical edit that FAILED is not run again: pass a new key to repeat it. minLength: `1` maxLength: `256` |
 | `document_path` | string | No | — | Active saved part path; required with idempotency_key or plan_id |
 | `expected_revision` | string | No | — | Starting revision from get_model_context; required with idempotency_key or plan_id |
@@ -1149,7 +1247,7 @@ Constant-radius fillet. Edges are picked by rays (edge_rays, hit only VISIBLE bo
 | `budget` | object | No | — | Stop-loss limits |
 | `ui_guard` | object | No | — | Watchdog and known-dialog policy |
 | `recovery` | object | No | — | Finite recovery policy; auto retry is capped at one |
-| `execution_timeout_sec` | number | No | — | How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result. maximum: `45.0` exclusiveMinimum: `0` |
+| `execution_timeout_sec` | number | No | — | How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result. maximum: `1200.0` exclusiveMinimum: `0` |
 | `idempotency_key` | string | No | — | Durable request identity; shape mutations derive it from document, starting revision and payload when omitted. An identical request is answered from its receipt (request_receipt.replayed) instead of running twice. It runs again when nothing would be duplicated: a create that left no file, or the same edit after mode=revert. An identical edit that FAILED is not run again: pass a new key to repeat it. minLength: `1` maxLength: `256` |
 | `document_path` | string | No | — | Active saved part path; required with idempotency_key or plan_id |
 | `expected_revision` | string | No | — | Starting revision from get_model_context; required with idempotency_key or plan_id |
@@ -1165,7 +1263,7 @@ Disable the Freeze Bar and move it to the tree top. Automatic on connect and sup
 | `budget` | object | No | — | Stop-loss limits |
 | `ui_guard` | object | No | — | Watchdog and known-dialog policy |
 | `recovery` | object | No | — | Finite recovery policy; auto retry is capped at one |
-| `execution_timeout_sec` | number | No | — | How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result. maximum: `45.0` exclusiveMinimum: `0` |
+| `execution_timeout_sec` | number | No | — | How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result. maximum: `1200.0` exclusiveMinimum: `0` |
 | `idempotency_key` | string | No | — | Durable request identity; shape mutations derive it from document, starting revision and payload when omitted. An identical request is answered from its receipt (request_receipt.replayed) instead of running twice. It runs again when nothing would be duplicated: a create that left no file, or the same edit after mode=revert. An identical edit that FAILED is not run again: pass a new key to repeat it. minLength: `1` maxLength: `256` |
 | `document_path` | string | No | — | Active saved part path; required with idempotency_key or plan_id |
 | `expected_revision` | string | No | — | Starting revision from get_model_context; required with idempotency_key or plan_id |
@@ -1176,7 +1274,7 @@ Inspect installed interfaces, operations, backends, export formats and limits wh
 
 | Input | Type | Required | Default | Description and constraints |
 |---|---|---|---|---|
-| `execution_timeout_sec` | number | No | — | How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result. maximum: `45.0` exclusiveMinimum: `0` |
+| `execution_timeout_sec` | number | No | — | How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result. maximum: `1200.0` exclusiveMinimum: `0` |
 
 ### get_document_info
 
@@ -1184,7 +1282,7 @@ Read the active document title, type, path and feature/body counts. Use get_mode
 
 | Input | Type | Required | Default | Description and constraints |
 |---|---|---|---|---|
-| `execution_timeout_sec` | number | No | — | How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result. maximum: `45.0` exclusiveMinimum: `0` |
+| `execution_timeout_sec` | number | No | — | How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result. maximum: `1200.0` exclusiveMinimum: `0` |
 
 ### get_environment_status
 
@@ -1192,7 +1290,7 @@ Diagnostics: connection, active doc, typed makepy module availability, freeze-ba
 
 | Input | Type | Required | Default | Description and constraints |
 |---|---|---|---|---|
-| `execution_timeout_sec` | number | No | — | How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result. maximum: `45.0` exclusiveMinimum: `0` |
+| `execution_timeout_sec` | number | No | — | How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result. maximum: `1200.0` exclusiveMinimum: `0` |
 
 ### get_feature_status
 
@@ -1201,7 +1299,7 @@ Read feature type, suppression and owned face count. Zero faces alone does not p
 | Input | Type | Required | Default | Description and constraints |
 |---|---|---|---|---|
 | `name` | string | Yes | — |  |
-| `execution_timeout_sec` | number | No | — | How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result. maximum: `45.0` exclusiveMinimum: `0` |
+| `execution_timeout_sec` | number | No | — | How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result. maximum: `1200.0` exclusiveMinimum: `0` |
 
 ### get_job_result
 
@@ -1233,7 +1331,7 @@ Read runtime counters of the expert transaction layer: rebuild/rollback counts, 
 
 | Input | Type | Required | Default | Description and constraints |
 |---|---|---|---|---|
-| `execution_timeout_sec` | number | No | — | How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result. maximum: `45.0` exclusiveMinimum: `0` |
+| `execution_timeout_sec` | number | No | — | How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result. maximum: `1200.0` exclusiveMinimum: `0` |
 
 ### get_session_report
 
@@ -1247,7 +1345,7 @@ Diagnostic: active sketch state, sketch count, sketch names.
 
 | Input | Type | Required | Default | Description and constraints |
 |---|---|---|---|---|
-| `execution_timeout_sec` | number | No | — | How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result. maximum: `45.0` exclusiveMinimum: `0` |
+| `execution_timeout_sec` | number | No | — | How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result. maximum: `1200.0` exclusiveMinimum: `0` |
 
 ### get_solidworks_info
 
@@ -1255,7 +1353,7 @@ Get SolidWorks installation information.
 
 | Input | Type | Required | Default | Description and constraints |
 |---|---|---|---|---|
-| `execution_timeout_sec` | number | No | — | How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result. maximum: `45.0` exclusiveMinimum: `0` |
+| `execution_timeout_sec` | number | No | — | How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result. maximum: `1200.0` exclusiveMinimum: `0` |
 
 ### hide_body
 
@@ -1269,7 +1367,7 @@ Hide a body by name.
 | `budget` | object | No | — | Stop-loss limits |
 | `ui_guard` | object | No | — | Watchdog and known-dialog policy |
 | `recovery` | object | No | — | Finite recovery policy; auto retry is capped at one |
-| `execution_timeout_sec` | number | No | — | How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result. maximum: `45.0` exclusiveMinimum: `0` |
+| `execution_timeout_sec` | number | No | — | How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result. maximum: `1200.0` exclusiveMinimum: `0` |
 | `idempotency_key` | string | No | — | Durable request identity; shape mutations derive it from document, starting revision and payload when omitted. An identical request is answered from its receipt (request_receipt.replayed) instead of running twice. It runs again when nothing would be duplicated: a create that left no file, or the same edit after mode=revert. An identical edit that FAILED is not run again: pass a new key to repeat it. minLength: `1` maxLength: `256` |
 | `document_path` | string | No | — | Active saved part path; required with idempotency_key or plan_id |
 | `expected_revision` | string | No | — | Starting revision from get_model_context; required with idempotency_key or plan_id |
@@ -1303,7 +1401,7 @@ Convert raster line art or silhouettes into validated native sketch geometry. Us
 | `budget` | object | No | — | Stop-loss limits |
 | `ui_guard` | object | No | — | Watchdog and known-dialog policy |
 | `recovery` | object | No | — | Finite recovery policy; auto retry is capped at one |
-| `execution_timeout_sec` | number | No | — | How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result. maximum: `45.0` exclusiveMinimum: `0` |
+| `execution_timeout_sec` | number | No | — | How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result. maximum: `1200.0` exclusiveMinimum: `0` |
 | `document_path` | string | No | — | Active saved part path; required with idempotency_key or plan_id |
 | `expected_revision` | string | No | — | Starting revision from get_model_context; required with idempotency_key or plan_id |
 
@@ -1332,7 +1430,7 @@ Linear pattern of feature(s) along a direction (edge/axis by ray or name). spaci
 | `budget` | object | No | — | Stop-loss limits |
 | `ui_guard` | object | No | — | Watchdog and known-dialog policy |
 | `recovery` | object | No | — | Finite recovery policy; auto retry is capped at one |
-| `execution_timeout_sec` | number | No | — | How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result. maximum: `45.0` exclusiveMinimum: `0` |
+| `execution_timeout_sec` | number | No | — | How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result. maximum: `1200.0` exclusiveMinimum: `0` |
 | `idempotency_key` | string | No | — | Durable request identity; shape mutations derive it from document, starting revision and payload when omitted. An identical request is answered from its receipt (request_receipt.replayed) instead of running twice. It runs again when nothing would be duplicated: a create that left no file, or the same edit after mode=revert. An identical edit that FAILED is not run again: pass a new key to repeat it. minLength: `1` maxLength: `256` |
 | `document_path` | string | No | — | Active saved part path; required with idempotency_key or plan_id |
 | `expected_revision` | string | No | — | Starting revision from get_model_context; required with idempotency_key or plan_id |
@@ -1345,7 +1443,7 @@ List solid bodies: name, visibility, bbox, face count.
 |---|---|---|---|---|
 | `include_hidden` | boolean | No | `true` |  |
 | `unit` | string | No | — |  |
-| `execution_timeout_sec` | number | No | — | How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result. maximum: `45.0` exclusiveMinimum: `0` |
+| `execution_timeout_sec` | number | No | — | How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result. maximum: `1200.0` exclusiveMinimum: `0` |
 
 ### list_features
 
@@ -1353,7 +1451,7 @@ List all features in the model.
 
 | Input | Type | Required | Default | Description and constraints |
 |---|---|---|---|---|
-| `execution_timeout_sec` | number | No | — | How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result. maximum: `45.0` exclusiveMinimum: `0` |
+| `execution_timeout_sec` | number | No | — | How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result. maximum: `1200.0` exclusiveMinimum: `0` |
 
 ### list_jobs
 
@@ -1383,7 +1481,7 @@ List all open documents.
 
 | Input | Type | Required | Default | Description and constraints |
 |---|---|---|---|---|
-| `execution_timeout_sec` | number | No | — | How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result. maximum: `45.0` exclusiveMinimum: `0` |
+| `execution_timeout_sec` | number | No | — | How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result. maximum: `1200.0` exclusiveMinimum: `0` |
 
 ### mirror_feature
 
@@ -1404,7 +1502,7 @@ Mirror feature(s) or bodies about a plane/planar face (mirror_plane name or mirr
 | `budget` | object | No | — | Stop-loss limits |
 | `ui_guard` | object | No | — | Watchdog and known-dialog policy |
 | `recovery` | object | No | — | Finite recovery policy; auto retry is capped at one |
-| `execution_timeout_sec` | number | No | — | How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result. maximum: `45.0` exclusiveMinimum: `0` |
+| `execution_timeout_sec` | number | No | — | How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result. maximum: `1200.0` exclusiveMinimum: `0` |
 | `idempotency_key` | string | No | — | Durable request identity; shape mutations derive it from document, starting revision and payload when omitted. An identical request is answered from its receipt (request_receipt.replayed) instead of running twice. It runs again when nothing would be duplicated: a create that left no file, or the same edit after mode=revert. An identical edit that FAILED is not run again: pass a new key to repeat it. minLength: `1` maxLength: `256` |
 | `document_path` | string | No | — | Active saved part path; required with idempotency_key or plan_id |
 | `expected_revision` | string | No | — | Starting revision from get_model_context; required with idempotency_key or plan_id |
@@ -1418,7 +1516,7 @@ Orient an active 2D sketch face-on, preserve the nearest stable side/up, then ve
 | `zoom_to_fit` | boolean | No | `true` |  |
 | `angular_tolerance_deg` | number | No | `0.1` | minimum: `0.001` maximum: `5.0` |
 | `prefer_native` | boolean | No | `true` |  |
-| `execution_timeout_sec` | number | No | — | How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result. maximum: `45.0` exclusiveMinimum: `0` |
+| `execution_timeout_sec` | number | No | — | How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result. maximum: `1200.0` exclusiveMinimum: `0` |
 
 ### open_document
 
@@ -1432,10 +1530,35 @@ Open an existing SolidWorks document. Shape tools that take document_path open o
 | `budget` | object | No | — | Stop-loss limits |
 | `ui_guard` | object | No | — | Watchdog and known-dialog policy |
 | `recovery` | object | No | — | Finite recovery policy; auto retry is capped at one |
-| `execution_timeout_sec` | number | No | — | How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result. maximum: `45.0` exclusiveMinimum: `0` |
+| `execution_timeout_sec` | number | No | — | How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result. maximum: `1200.0` exclusiveMinimum: `0` |
 | `idempotency_key` | string | No | — | Durable request identity; shape mutations derive it from document, starting revision and payload when omitted. An identical request is answered from its receipt (request_receipt.replayed) instead of running twice. It runs again when nothing would be duplicated: a create that left no file, or the same edit after mode=revert. An identical edit that FAILED is not run again: pass a new key to repeat it. minLength: `1` maxLength: `256` |
 | `document_path` | string | No | — | Active saved part path; required with idempotency_key or plan_id |
 | `expected_revision` | string | No | — | Starting revision from get_model_context; required with idempotency_key or plan_id |
+
+### present_model
+
+Turntable presentation for screen recording: frames the model so it fills the viewport during the whole turn, gives it a 3D look (camera slightly above, SolidWorks perspective) and turns it about its vertical axis in small even steps. action=prepare shows the first frame only; start (default) frames and turns, reusing a prepared frame when nothing moved, so the recording does not jump; stop answers at once, also while a turn runs, and ends it after the current frame, as does Esc pressed in SolidWorks; restore returns the view saved before the first presentation of the document. The speed is step_deg per delay_ms: the default 0.5 degrees every 33 ms (30 frames per second, the rate of screen recorders) turns once in about 24 s. A turn longer than the call answers RUNNING: collect it with wait_operation; other CAD calls answer CAD_SESSION_BUSY meanwhile. Only the view changes: geometry, display mode and the file stay as they are; planes and sketches stay hidden until restore.
+
+| Input | Type | Required | Default | Description and constraints |
+|---|---|---|---|---|
+| `action` | string | No | `"start"` | enum: `["start", "prepare", "stop", "restore"]` |
+| `document_path` | string | No | — | Saved part or assembly to present; it is activated or opened first. Default: the active document |
+| `degrees` | number | No | `360` | Total turn; 720 turns twice maximum: `3600` exclusiveMinimum: `0` |
+| `step_deg` | number | No | `0.5` | Angle per frame minimum: `0.05` maximum: `10` |
+| `delay_ms` | number | No | `33` | Time from one frame to the next, drawing included (a frame usually takes 10-25 ms to draw). A slower frame is followed at once with the same step, so the turn takes longer; 0 draws as fast as SolidWorks can minimum: `0` maximum: `1000` |
+| `direction` | string | No | `"clockwise"` | Turn of the model seen from above; clockwise moves its front to the left of the screen enum: `["clockwise", "counterclockwise"]` |
+| `start_yaw_deg` | number | No | `25` | Camera azimuth of the first frame: 0 is the front view (from +Z when Y is up, from -Y when Z is up), 90 looks from +X minimum: `-3600` maximum: `3600` |
+| `elevation_deg` | number | No | `12` | Camera height above the horizontal plane of the model; negative looks from below minimum: `-60` maximum: `60` |
+| `perspective` | boolean | No | `true` | SolidWorks perspective view; false keeps it orthographic |
+| `perspective_distance` | number | No | `3` | Observer distance in object sizes as in SolidWorks View &gt; Display &gt; Perspective (3 is its default; larger is flatter) minimum: `1` maximum: `50` |
+| `fill` | number | No | `0.9` | Largest share of the viewport width or height the bounding boxes of the bodies take at any moment of the turn minimum: `0.3` maximum: `0.98` |
+| `up_axis` | string | No | `"y"` | Vertical axis of the model: y (this server's convention) or z (Z-up imports) enum: `["y", "z"]` |
+| `pivot` | string | No | `"center"` | Turn axis through the centre of the visible bodies or through the model origin enum: `["center", "origin"]` |
+| `pivot_mm` | array | No | — | A point of the turn axis [x, y, z] in model mm instead of pivot, e.g. the axis of a main body when parts stick out to one side; its height along the axis is ignored minItems: `3` maxItems: `3` Nested definition: see complete JSON schema. |
+| `hold_before_sec` | number | No | `2` | Still first frame before the turn minimum: `0` maximum: `30` |
+| `hold_after_sec` | number | No | `2` | Still last frame after the turn minimum: `0` maximum: `30` |
+| `hide_helpers` | boolean | No | `true` | Hide planes, sketches, axes and origins; restore shows them again |
+| `execution_timeout_sec` | number | No | — | How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result. maximum: `1200.0` exclusiveMinimum: `0` |
 
 ### probe_ray
 
@@ -1448,7 +1571,7 @@ Return the first hit point and entity/body along a ray. Hits visible bodies only
 | `sel_type` | string | No | `"face"` | enum: `["face", "edge", "vertex", "body"]` |
 | `radius` | number | No | `0.01` | Ray radius / tolerance (user units) |
 | `unit` | string | No | — |  |
-| `execution_timeout_sec` | number | No | — | How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result. maximum: `45.0` exclusiveMinimum: `0` |
+| `execution_timeout_sec` | number | No | — | How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result. maximum: `1200.0` exclusiveMinimum: `0` |
 
 ### probe_rays
 
@@ -1460,7 +1583,7 @@ Batch first-hit ray queries on visible bodies. Use for a specific location or se
 | `sel_type` | string | No | `"face"` | enum: `["face", "edge", "vertex", "body"]` |
 | `radius` | number | No | `0.01` |  |
 | `unit` | string | No | — |  |
-| `execution_timeout_sec` | number | No | — | How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result. maximum: `45.0` exclusiveMinimum: `0` |
+| `execution_timeout_sec` | number | No | — | How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result. maximum: `1200.0` exclusiveMinimum: `0` |
 
 ### probe_section
 
@@ -1477,7 +1600,7 @@ Sample visible bodies with a radial ray fan in axis=value (x/y/z). Returns the f
 | `sel_type` | string | No | `"face"` | enum: `["face", "edge", "vertex", "body"]` |
 | `radius` | number | No | `0.01` |  |
 | `unit` | string | No | — |  |
-| `execution_timeout_sec` | number | No | — | How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result. maximum: `45.0` exclusiveMinimum: `0` |
+| `execution_timeout_sec` | number | No | — | How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result. maximum: `1200.0` exclusiveMinimum: `0` |
 
 ### recover_environment
 
@@ -1492,7 +1615,7 @@ Apply a bounded recovery policy: inspect UI, clear selection, exit sketch, repai
 | `budget` | object | No | — | Stop-loss limits |
 | `ui_guard` | object | No | — | Watchdog and known-dialog policy |
 | `recovery` | object | No | — | Finite recovery policy; auto retry is capped at one |
-| `execution_timeout_sec` | number | No | — | How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result. maximum: `45.0` exclusiveMinimum: `0` |
+| `execution_timeout_sec` | number | No | — | How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result. maximum: `1200.0` exclusiveMinimum: `0` |
 | `idempotency_key` | string | No | — | Durable request identity; shape mutations derive it from document, starting revision and payload when omitted. An identical request is answered from its receipt (request_receipt.replayed) instead of running twice. It runs again when nothing would be duplicated: a create that left no file, or the same edit after mode=revert. An identical edit that FAILED is not run again: pass a new key to repeat it. minLength: `1` maxLength: `256` |
 | `document_path` | string | No | — | Active saved part path; required with idempotency_key or plan_id |
 | `expected_revision` | string | No | — | Starting revision from get_model_context; required with idempotency_key or plan_id |
@@ -1510,7 +1633,7 @@ Create a reference axis (InsertAxis2) from defining entities, e.g. two planes.
 | `budget` | object | No | — | Stop-loss limits |
 | `ui_guard` | object | No | — | Watchdog and known-dialog policy |
 | `recovery` | object | No | — | Finite recovery policy; auto retry is capped at one |
-| `execution_timeout_sec` | number | No | — | How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result. maximum: `45.0` exclusiveMinimum: `0` |
+| `execution_timeout_sec` | number | No | — | How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result. maximum: `1200.0` exclusiveMinimum: `0` |
 | `idempotency_key` | string | No | — | Durable request identity; shape mutations derive it from document, starting revision and payload when omitted. An identical request is answered from its receipt (request_receipt.replayed) instead of running twice. It runs again when nothing would be duplicated: a create that left no file, or the same edit after mode=revert. An identical edit that FAILED is not run again: pass a new key to repeat it. minLength: `1` maxLength: `256` |
 | `document_path` | string | No | — | Active saved part path; required with idempotency_key or plan_id |
 | `expected_revision` | string | No | — | Starting revision from get_model_context; required with idempotency_key or plan_id |
@@ -1532,7 +1655,7 @@ Create a reference plane offset from a plane or planar face (source by name, or 
 | `budget` | object | No | — | Stop-loss limits |
 | `ui_guard` | object | No | — | Watchdog and known-dialog policy |
 | `recovery` | object | No | — | Finite recovery policy; auto retry is capped at one |
-| `execution_timeout_sec` | number | No | — | How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result. maximum: `45.0` exclusiveMinimum: `0` |
+| `execution_timeout_sec` | number | No | — | How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result. maximum: `1200.0` exclusiveMinimum: `0` |
 | `idempotency_key` | string | No | — | Durable request identity; shape mutations derive it from document, starting revision and payload when omitted. An identical request is answered from its receipt (request_receipt.replayed) instead of running twice. It runs again when nothing would be duplicated: a create that left no file, or the same edit after mode=revert. An identical edit that FAILED is not run again: pass a new key to repeat it. minLength: `1` maxLength: `256` |
 | `document_path` | string | No | — | Active saved part path; required with idempotency_key or plan_id |
 | `expected_revision` | string | No | — | Starting revision from get_model_context; required with idempotency_key or plan_id |
@@ -1550,7 +1673,7 @@ Rename a solid body.
 | `budget` | object | No | — | Stop-loss limits |
 | `ui_guard` | object | No | — | Watchdog and known-dialog policy |
 | `recovery` | object | No | — | Finite recovery policy; auto retry is capped at one |
-| `execution_timeout_sec` | number | No | — | How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result. maximum: `45.0` exclusiveMinimum: `0` |
+| `execution_timeout_sec` | number | No | — | How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result. maximum: `1200.0` exclusiveMinimum: `0` |
 | `idempotency_key` | string | No | — | Durable request identity; shape mutations derive it from document, starting revision and payload when omitted. An identical request is answered from its receipt (request_receipt.replayed) instead of running twice. It runs again when nothing would be duplicated: a create that left no file, or the same edit after mode=revert. An identical edit that FAILED is not run again: pass a new key to repeat it. minLength: `1` maxLength: `256` |
 | `document_path` | string | No | — | Active saved part path; required with idempotency_key or plan_id |
 | `expected_revision` | string | No | — | Starting revision from get_model_context; required with idempotency_key or plan_id |
@@ -1568,7 +1691,7 @@ Rename a feature. Reads back the ACTUAL resulting name (SolidWorks silently keep
 | `budget` | object | No | — | Stop-loss limits |
 | `ui_guard` | object | No | — | Watchdog and known-dialog policy |
 | `recovery` | object | No | — | Finite recovery policy; auto retry is capped at one |
-| `execution_timeout_sec` | number | No | — | How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result. maximum: `45.0` exclusiveMinimum: `0` |
+| `execution_timeout_sec` | number | No | — | How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result. maximum: `1200.0` exclusiveMinimum: `0` |
 | `idempotency_key` | string | No | — | Durable request identity; shape mutations derive it from document, starting revision and payload when omitted. An identical request is answered from its receipt (request_receipt.replayed) instead of running twice. It runs again when nothing would be duplicated: a create that left no file, or the same edit after mode=revert. An identical edit that FAILED is not run again: pass a new key to repeat it. minLength: `1` maxLength: `256` |
 | `document_path` | string | No | — | Active saved part path; required with idempotency_key or plan_id |
 | `expected_revision` | string | No | — | Starting revision from get_model_context; required with idempotency_key or plan_id |
@@ -1583,7 +1706,7 @@ Render one or more exported sketches to layered, parse-verified SVG while preser
 | `path` | string | Yes | — |  |
 | `view` | object | No | — | viewBox/unit/padding Nested definition: see complete JSON schema. |
 | `style` | object | No | — | Layer/entity colors Nested definition: see complete JSON schema. |
-| `execution_timeout_sec` | number | No | — | How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result. maximum: `45.0` exclusiveMinimum: `0` |
+| `execution_timeout_sec` | number | No | — | How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result. maximum: `1200.0` exclusiveMinimum: `0` |
 
 ### restart_solidworks
 
@@ -1597,7 +1720,7 @@ Verified SolidWorks restart. Use it to release memory after a SOLIDWORKS_MEMORY_
 | `budget` | object | No | — | Stop-loss limits |
 | `ui_guard` | object | No | — | Watchdog and known-dialog policy |
 | `recovery` | object | No | — | Finite recovery policy; auto retry is capped at one |
-| `execution_timeout_sec` | number | No | — | How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result. maximum: `45.0` exclusiveMinimum: `0` |
+| `execution_timeout_sec` | number | No | — | How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result. maximum: `1200.0` exclusiveMinimum: `0` |
 | `idempotency_key` | string | No | — | Durable request identity; shape mutations derive it from document, starting revision and payload when omitted. An identical request is answered from its receipt (request_receipt.replayed) instead of running twice. It runs again when nothing would be duplicated: a create that left no file, or the same edit after mode=revert. An identical edit that FAILED is not run again: pass a new key to repeat it. minLength: `1` maxLength: `256` |
 | `document_path` | string | No | — | Active saved part path; required with idempotency_key or plan_id |
 | `expected_revision` | string | No | — | Starting revision from get_model_context; required with idempotency_key or plan_id |
@@ -1623,7 +1746,7 @@ Revolve a profile sketch into a solid (FeatureRevolve2). The sketch must contain
 | `budget` | object | No | — | Stop-loss limits |
 | `ui_guard` | object | No | — | Watchdog and known-dialog policy |
 | `recovery` | object | No | — | Finite recovery policy; auto retry is capped at one |
-| `execution_timeout_sec` | number | No | — | How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result. maximum: `45.0` exclusiveMinimum: `0` |
+| `execution_timeout_sec` | number | No | — | How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result. maximum: `1200.0` exclusiveMinimum: `0` |
 | `idempotency_key` | string | No | — | Durable request identity; shape mutations derive it from document, starting revision and payload when omitted. An identical request is answered from its receipt (request_receipt.replayed) instead of running twice. It runs again when nothing would be duplicated: a create that left no file, or the same edit after mode=revert. An identical edit that FAILED is not run again: pass a new key to repeat it. minLength: `1` maxLength: `256` |
 | `document_path` | string | No | — | Active saved part path; required with idempotency_key or plan_id |
 | `expected_revision` | string | No | — | Starting revision from get_model_context; required with idempotency_key or plan_id |
@@ -1646,7 +1769,7 @@ Execute a whitelisted operation sequence with checkpoint, invariants and rollbac
 | `allow_unsaved_document` | boolean | No | `false` |  |
 | `ui_guard` | object | No | — | Watchdog and known-dialog policy |
 | `recovery` | object | No | — | Finite recovery policy; auto retry is capped at one |
-| `execution_timeout_sec` | number | No | — | How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result. maximum: `45.0` exclusiveMinimum: `0` |
+| `execution_timeout_sec` | number | No | — | How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result. maximum: `1200.0` exclusiveMinimum: `0` |
 | `document_path` | string | No | — | Active saved part path; required with idempotency_key or plan_id |
 | `expected_revision` | string | No | — | Starting revision from get_model_context; required with idempotency_key or plan_id |
 
@@ -1662,7 +1785,7 @@ Save the active document, optionally to an explicit path.
 | `budget` | object | No | — | Stop-loss limits |
 | `ui_guard` | object | No | — | Watchdog and known-dialog policy |
 | `recovery` | object | No | — | Finite recovery policy; auto retry is capped at one |
-| `execution_timeout_sec` | number | No | — | How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result. maximum: `45.0` exclusiveMinimum: `0` |
+| `execution_timeout_sec` | number | No | — | How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result. maximum: `1200.0` exclusiveMinimum: `0` |
 | `idempotency_key` | string | No | — | Durable request identity; shape mutations derive it from document, starting revision and payload when omitted. An identical request is answered from its receipt (request_receipt.replayed) instead of running twice. It runs again when nothing would be duplicated: a create that left no file, or the same edit after mode=revert. An identical edit that FAILED is not run again: pass a new key to repeat it. minLength: `1` maxLength: `256` |
 | `document_path` | string | No | — | Active saved part path; required with idempotency_key or plan_id |
 | `expected_revision` | string | No | — | Starting revision from get_model_context; required with idempotency_key or plan_id |
@@ -1688,7 +1811,7 @@ Temporarily enable a section plane, frame and capture it, then disable the secti
 | `height` | integer | No | — |  |
 | `compress` | boolean | No | `true` |  |
 | `unit` | string | No | — |  |
-| `execution_timeout_sec` | number | No | — | How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result. maximum: `45.0` exclusiveMinimum: `0` |
+| `execution_timeout_sec` | number | No | — | How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result. maximum: `1200.0` exclusiveMinimum: `0` |
 
 ### select_face_by_ray
 
@@ -1702,23 +1825,24 @@ Select a face by ray with a given Mark, for reference end/start-conditions (more
 | `append` | boolean | No | `false` |  |
 | `radius` | number | No | `0.01` |  |
 | `unit` | string | No | — |  |
-| `execution_timeout_sec` | number | No | — | How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result. maximum: `45.0` exclusiveMinimum: `0` |
+| `execution_timeout_sec` | number | No | — | How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result. maximum: `1200.0` exclusiveMinimum: `0` |
 
 ### set_body_color
 
-Set body colour, optionally transparency, preserving other material properties. rgb accepts 0-255 or 0-1 when all values are at most 1.
+Appearance: colour whole bodies, optionally with transparency, preserving other material properties; one body (name, rgb) or many in one call (colors: {body: rgb}). rgb accepts 0-255, 0-1 when all values are at most 1, or "#rrggbb". Writes are VT_R8 arrays and read back. Face-level colours: set_face_colors; colours in the program: model.appearance.
 
 | Input | Type | Required | Default | Description and constraints |
 |---|---|---|---|---|
-| `name` | string | Yes | — |  |
-| `rgb` | array | Yes | — | [r,g,b] 0-255 (or 0-1) Nested definition: see complete JSON schema. |
+| `name` | string | No | — |  |
+| `rgb` | See schema | No | — | [r,g,b] 0-255 (or 0-1) or "#rrggbb" |
+| `colors` | object | No | — | Several bodies at once: {"Torso": [46,48,52], "ChestPlate": "#4e7db6"} |
 | `transparency` | number | No | — | Optional 0.0-1.0 (unchanged if omitted) |
 | `allow_unsaved_document` | boolean | No | `false` | Explicitly allow first geometry in an unsaved document |
 | `save_path` | string | No | — | Save unsaved document before first geometry |
 | `budget` | object | No | — | Stop-loss limits |
 | `ui_guard` | object | No | — | Watchdog and known-dialog policy |
 | `recovery` | object | No | — | Finite recovery policy; auto retry is capped at one |
-| `execution_timeout_sec` | number | No | — | How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result. maximum: `45.0` exclusiveMinimum: `0` |
+| `execution_timeout_sec` | number | No | — | How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result. maximum: `1200.0` exclusiveMinimum: `0` |
 | `idempotency_key` | string | No | — | Durable request identity; shape mutations derive it from document, starting revision and payload when omitted. An identical request is answered from its receipt (request_receipt.replayed) instead of running twice. It runs again when nothing would be duplicated: a create that left no file, or the same edit after mode=revert. An identical edit that FAILED is not run again: pass a new key to repeat it. minLength: `1` maxLength: `256` |
 | `document_path` | string | No | — | Active saved part path; required with idempotency_key or plan_id |
 | `expected_revision` | string | No | — | Starting revision from get_model_context; required with idempotency_key or plan_id |
@@ -1736,9 +1860,27 @@ Set body transparency from 0 (opaque) to 1 (invisible), preserving colour; verif
 | `budget` | object | No | — | Stop-loss limits |
 | `ui_guard` | object | No | — | Watchdog and known-dialog policy |
 | `recovery` | object | No | — | Finite recovery policy; auto retry is capped at one |
-| `execution_timeout_sec` | number | No | — | How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result. maximum: `45.0` exclusiveMinimum: `0` |
+| `execution_timeout_sec` | number | No | — | How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result. maximum: `1200.0` exclusiveMinimum: `0` |
 | `idempotency_key` | string | No | — | Durable request identity; shape mutations derive it from document, starting revision and payload when omitted. An identical request is answered from its receipt (request_receipt.replayed) instead of running twice. It runs again when nothing would be duplicated: a create that left no file, or the same edit after mode=revert. An identical edit that FAILED is not run again: pass a new key to repeat it. minLength: `1` maxLength: `256` |
 | `document_path` | string | No | — | Active saved part path; required with idempotency_key or plan_id |
+| `expected_revision` | string | No | — | Starting revision from get_model_context; required with idempotency_key or plan_id |
+
+### set_face_colors
+
+Appearance / colour / paint faces of the active part by rules, one call for the whole model: [{rgb, component | body | feature, surface_kind, bbox, transparency, label}]. component covers the faces made by that program component and by the components it consumed; later rules win; mirrored bodies copy the colour of the mirror-image face (propagate_mirror). Every write is a VT_R8 array read back; the answer counts faces per colour and body. Does not save: save_document keeps the colours. In a shape program, model.appearance does the same after every build.
+
+| Input | Type | Required | Default | Description and constraints |
+|---|---|---|---|---|
+| `rules` | array | Yes | — | minItems: `1` maxItems: `256` Nested definition: see complete JSON schema. |
+| `propagate_mirror` | boolean | No | `true` |  |
+| `document_path` | string | No | — | Saved part to colour; default the active document |
+| `allow_unsaved_document` | boolean | No | `false` | Explicitly allow first geometry in an unsaved document |
+| `save_path` | string | No | — | Save unsaved document before first geometry |
+| `budget` | object | No | — | Stop-loss limits |
+| `ui_guard` | object | No | — | Watchdog and known-dialog policy |
+| `recovery` | object | No | — | Finite recovery policy; auto retry is capped at one |
+| `execution_timeout_sec` | number | No | — | How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result. maximum: `1200.0` exclusiveMinimum: `0` |
+| `idempotency_key` | string | No | — | Durable request identity; shape mutations derive it from document, starting revision and payload when omitted. An identical request is answered from its receipt (request_receipt.replayed) instead of running twice. It runs again when nothing would be duplicated: a create that left no file, or the same edit after mode=revert. An identical edit that FAILED is not run again: pass a new key to repeat it. minLength: `1` maxLength: `256` |
 | `expected_revision` | string | No | — | Starting revision from get_model_context; required with idempotency_key or plan_id |
 
 ### set_units
@@ -1753,7 +1895,7 @@ Set default unit for dimensions.
 | `budget` | object | No | — | Stop-loss limits |
 | `ui_guard` | object | No | — | Watchdog and known-dialog policy |
 | `recovery` | object | No | — | Finite recovery policy; auto retry is capped at one |
-| `execution_timeout_sec` | number | No | — | How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result. maximum: `45.0` exclusiveMinimum: `0` |
+| `execution_timeout_sec` | number | No | — | How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result. maximum: `1200.0` exclusiveMinimum: `0` |
 | `idempotency_key` | string | No | — | Durable request identity; shape mutations derive it from document, starting revision and payload when omitted. An identical request is answered from its receipt (request_receipt.replayed) instead of running twice. It runs again when nothing would be duplicated: a create that left no file, or the same edit after mode=revert. An identical edit that FAILED is not run again: pass a new key to repeat it. minLength: `1` maxLength: `256` |
 | `document_path` | string | No | — | Active saved part path; required with idempotency_key or plan_id |
 | `expected_revision` | string | No | — | Starting revision from get_model_context; required with idempotency_key or plan_id |
@@ -1768,7 +1910,7 @@ Set the camera orientation (named view or custom view_direction/up_direction) an
 | `view_direction` | array | No | — | Nested definition: see complete JSON schema. |
 | `up_direction` | array | No | — | Nested definition: see complete JSON schema. |
 | `zoom_to_fit` | boolean | No | `true` |  |
-| `execution_timeout_sec` | number | No | — | How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result. maximum: `45.0` exclusiveMinimum: `0` |
+| `execution_timeout_sec` | number | No | — | How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result. maximum: `1200.0` exclusiveMinimum: `0` |
 
 ### shell
 
@@ -1787,7 +1929,7 @@ Hollow the body to a wall thickness, removing the faces hit by face_rays (which 
 | `budget` | object | No | — | Stop-loss limits |
 | `ui_guard` | object | No | — | Watchdog and known-dialog policy |
 | `recovery` | object | No | — | Finite recovery policy; auto retry is capped at one |
-| `execution_timeout_sec` | number | No | — | How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result. maximum: `45.0` exclusiveMinimum: `0` |
+| `execution_timeout_sec` | number | No | — | How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result. maximum: `1200.0` exclusiveMinimum: `0` |
 | `idempotency_key` | string | No | — | Durable request identity; shape mutations derive it from document, starting revision and payload when omitted. An identical request is answered from its receipt (request_receipt.replayed) instead of running twice. It runs again when nothing would be duplicated: a create that left no file, or the same edit after mode=revert. An identical edit that FAILED is not run again: pass a new key to repeat it. minLength: `1` maxLength: `256` |
 | `document_path` | string | No | — | Active saved part path; required with idempotency_key or plan_id |
 | `expected_revision` | string | No | — | Starting revision from get_model_context; required with idempotency_key or plan_id |
@@ -1804,7 +1946,7 @@ Show a hidden body by name.
 | `budget` | object | No | — | Stop-loss limits |
 | `ui_guard` | object | No | — | Watchdog and known-dialog policy |
 | `recovery` | object | No | — | Finite recovery policy; auto retry is capped at one |
-| `execution_timeout_sec` | number | No | — | How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result. maximum: `45.0` exclusiveMinimum: `0` |
+| `execution_timeout_sec` | number | No | — | How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result. maximum: `1200.0` exclusiveMinimum: `0` |
 | `idempotency_key` | string | No | — | Durable request identity; shape mutations derive it from document, starting revision and payload when omitted. An identical request is answered from its receipt (request_receipt.replayed) instead of running twice. It runs again when nothing would be duplicated: a create that left no file, or the same edit after mode=revert. An identical edit that FAILED is not run again: pass a new key to repeat it. minLength: `1` maxLength: `256` |
 | `document_path` | string | No | — | Active saved part path; required with idempotency_key or plan_id |
 | `expected_revision` | string | No | — | Starting revision from get_model_context; required with idempotency_key or plan_id |
@@ -1826,7 +1968,7 @@ Draw model-space line/arc/centerline segments in a sketch; coordinates use user 
 | `budget` | object | No | — | Stop-loss limits |
 | `ui_guard` | object | No | — | Watchdog and known-dialog policy |
 | `recovery` | object | No | — | Finite recovery policy; auto retry is capped at one |
-| `execution_timeout_sec` | number | No | — | How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result. maximum: `45.0` exclusiveMinimum: `0` |
+| `execution_timeout_sec` | number | No | — | How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result. maximum: `1200.0` exclusiveMinimum: `0` |
 | `idempotency_key` | string | No | — | Durable request identity; shape mutations derive it from document, starting revision and payload when omitted. An identical request is answered from its receipt (request_receipt.replayed) instead of running twice. It runs again when nothing would be duplicated: a create that left no file, or the same edit after mode=revert. An identical edit that FAILED is not run again: pass a new key to repeat it. minLength: `1` maxLength: `256` |
 | `document_path` | string | No | — | Active saved part path; required with idempotency_key or plan_id |
 | `expected_revision` | string | No | — | Starting revision from get_model_context; required with idempotency_key or plan_id |
@@ -1846,7 +1988,7 @@ Diff and apply a whitelisted expert operation DAG transactionally. Retained for 
 | `budget` | object | No | — | Stop-loss limits |
 | `ui_guard` | object | No | — | Watchdog and known-dialog policy |
 | `recovery` | object | No | — | Finite recovery policy; auto retry is capped at one |
-| `execution_timeout_sec` | number | No | — | How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result. maximum: `45.0` exclusiveMinimum: `0` |
+| `execution_timeout_sec` | number | No | — | How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result. maximum: `1200.0` exclusiveMinimum: `0` |
 | `idempotency_key` | string | No | — | Durable request identity; shape mutations derive it from document, starting revision and payload when omitted. An identical request is answered from its receipt (request_receipt.replayed) instead of running twice. It runs again when nothing would be duplicated: a create that left no file, or the same edit after mode=revert. An identical edit that FAILED is not run again: pass a new key to repeat it. minLength: `1` maxLength: `256` |
 | `document_path` | string | No | — | Active saved part path; required with idempotency_key or plan_id |
 | `expected_revision` | string | No | — | Starting revision from get_model_context; required with idempotency_key or plan_id |
@@ -1869,7 +2011,7 @@ Capture the active document with optional orientation and body/bbox framing. ful
 | `compress` | boolean | No | `true` |  |
 | `full_window` | boolean | No | `false` | Capture the WHOLE SolidWorks window (ribbon, tree, status bar) for debugging, not just the model. Overlapping windows will appear. |
 | `unit` | string | No | — |  |
-| `execution_timeout_sec` | number | No | — | How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result. maximum: `45.0` exclusiveMinimum: `0` |
+| `execution_timeout_sec` | number | No | — | How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result. maximum: `1200.0` exclusiveMinimum: `0` |
 
 ### zoom_to
 
@@ -1882,7 +2024,7 @@ Center the live working view on named bodies, a feature or a bbox with margin. U
 | `bbox` | object | No | — | {'min':[x,y,z],'max':[x,y,z]} in user units |
 | `margin` | number | No | `0.15` | Margin fraction of the largest span |
 | `unit` | string | No | — |  |
-| `execution_timeout_sec` | number | No | — | How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result. maximum: `45.0` exclusiveMinimum: `0` |
+| `execution_timeout_sec` | number | No | — | How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result. maximum: `1200.0` exclusiveMinimum: `0` |
 
 ## Maintaining this reference
 

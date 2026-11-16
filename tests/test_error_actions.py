@@ -126,7 +126,10 @@ class RecoveryActionTests(unittest.TestCase):
         with self.assertRaises(ProgramError) as raised:
             run_program(code)
         self.assertEqual(raised.exception.code, 'COMPONENT_CONSUMED')
-        self.assertEqual(raised.exception.details, {'component': 'A', 'consumed_by': 'C'})
+        # The error also names the program line that used the consumed component.
+        self.assertEqual(raised.exception.details, {'component': 'A', 'consumed_by': 'C', 'line': 4,
+                                                    'source_line': 'model.mirror("M",[a])'})
+        self.assertEqual(raised.exception.fix, 'code')
 
     def test_server_answers_carry_the_actions(self):
         with tempfile.TemporaryDirectory() as folder:
