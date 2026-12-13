@@ -4,7 +4,7 @@
 
 ## Current candidate
 
-Current candidate: **6.46.0rc51**. Its changes since 6.30.0rc1 (see the
+Current candidate: **6.46.0rc52**. Its changes since 6.30.0rc1 (see the
 [changelog](../CHANGELOG.md)) passed the unit and regression suite below. Each
 feature added since 6.33.0rc1 was checked live on SOLIDWORKS 2026 SP2.1 with the
 opt-in live tests named below, and again through a restarted MCP server; the full
@@ -99,7 +99,7 @@ inline images. Neither replaces the final short-prompt reconstruction benchmark.
 
 ## Publication checks
 
-The 6.46.0rc51 snapshot passed all **2,153** unit and regression tests on
+The 6.46.0rc52 snapshot passed all **2,178** unit and regression tests on
 December 13, 2026, with the generated tool reference checked against the server
 (commands below).
 

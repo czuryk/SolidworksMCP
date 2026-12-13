@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import os
 from pathlib import Path
 import time
@@ -22,6 +23,8 @@ from ..shape_equations import plan_recipes
 from ..shape_checks import program_warnings
 from .com_utils import com_get, command_scope, build_scope, read_scope, typed, is_rpc_disconnect
 from .runtime import atomic_json_write, PhaseTimer, phase
+
+logger = logging.getLogger(__name__)
 
 
 def crop_to_content(frame, margin=.04, threshold=24):
@@ -518,9 +521,13 @@ API['inspection'] += (
 API['memory'] = (
     'Every create and edit answer carries memory: SolidWorks private memory, its share of the physical memory, '
     'growth since this MCP process first saw it and during the build. SOLIDWORKS_MEMORY_HIGH lists its reasons '
-    '(commit headroom, absolute, share_of_physical, growth_since_start, growth_this_build). With '
-    'SOLIDWORKS_MCP_AUTO_RESTART_ABOVE_GB set, a create or edit first restarts SolidWorks when it holds more '
-    '(SOLIDWORKS_AUTO_RESTARTED in warnings); parts are saved after every mutation, so nothing is lost.')
+    '(commit headroom, absolute, share_of_physical, growth_since_start, growth_this_build). A create or edit '
+    'first restarts SolidWorks when it holds more than memory.auto_restart_above_gb (SOLIDWORKS_AUTO_RESTARTED in '
+    'warnings): by default half the physical memory, 4-24 GB (auto_restart_source physical_memory; 10 GB when it '
+    'cannot be read); SOLIDWORKS_MCP_AUTO_RESTART_ABOVE_GB in the environment of the server sets a number of GB or '
+    'off. No restart under a session lease, while an assembly program builds its parts, with several documents '
+    'open, or when the build after the last automatic restart already needed about as much '
+    '(SOLIDWORKS_AUTO_RESTART_SKIPPED). Parts are saved after every mutation, so nothing is lost.')
 API['pitfalls'] += (
     ' (18) Inputs of a union that overlap and also touch in one plane (a step face on a disc face, a disc edge '
     'in the plane of a lip) give NATIVE_BODY_INVALID: COPLANAR_UNION_CONTACT predicts it in analyze. (19) A smooth '
@@ -1021,6 +1028,7 @@ def memory_warning(warnings, app=None):
     try:
         from .session_identity import solidworks_memory
         state = solidworks_memory(app)
+        settle_after_restart(state)
         if state and state.get('warning'):
             warnings.append({'code': state['warning'], **{k: v for k, v in state.items() if k != 'warning'}})
         return state
@@ -1028,57 +1036,106 @@ def memory_warning(warnings, app=None):
         return None
 
 
-DEFAULT_AUTO_RESTART_GB = '10'
+# 6.46.0rc52: after an automatic restart the private memory at the end of the next build is kept. SolidWorks above the
+# limit again with less growth than this since then means one build needs about as much as the limit (a large
+# document), and a restart would come back at every build.
+RESTART_LOOP_GROWTH_GB = 1.
+_after_restart = {}             # 'pending' after an automatic restart, then 'settled_gb' at the end of the next build.
+
+
+def settle_after_restart(state):
+    """At the end of a build (memory_warning): the private memory of SolidWorks after the first build that follows an
+    automatic restart, for the restart-loop check of prepare_build_memory."""
+    if _after_restart.get('pending') and state and state.get('solidworks_private_gb') is not None:
+        _after_restart.update(pending=False, settled_gb=state['solidworks_private_gb'], at=time.time())
+
+
+def _guard_log(decision, state=None, limit=None, source=None):
+    """One line of solidworks_mcp.log for every decision of the memory guard: memory, limit, source, documents. A
+    guard turned off decides nothing: its line is DEBUG (get_executor_status shows auto_restart_source off)."""
+    if state is None:
+        logger.debug('Memory guard: %s', decision)
+        return
+    memory = state.get('solidworks_private_gb')
+    logger.info('Memory guard: %s (SolidWorks %s, limit %g GB from %s, open documents %s)', decision,
+                'not read' if memory is None else f'{memory:g} GB', limit, source,
+                state.get('open_documents', 'unknown'))
 
 
 def prepare_build_memory(automation):
-    """Before a create or edit: mark SolidWorks memory, and restart SolidWorks between builds when it
-    holds more than SOLIDWORKS_MCP_AUTO_RESTART_ABOVE_GB (default 10 GB; 0 or off disables it).
-    Returns an info warning or None.
+    """Before a create or edit: mark SolidWorks memory, and restart SolidWorks between builds when it holds more than
+    the limit of session_identity.auto_restart_limit: by default half the physical memory, 4-24 GB (6.46.0rc52; a
+    fixed 10 GB before, and still when the physical memory cannot be read). SOLIDWORKS_MCP_AUTO_RESTART_ABOVE_GB sets
+    a number of GB, or 0 or off to disable it. Returns an info warning or None (SKIPPED and RESTARTED carry
+    before_gb, limit_gb and limit_source); every decision is one line of solidworks_mcp.log.
 
-    SolidWorks keeps about 2 GB per large build (15.9 GB seen after a session of builds). Parts are
-    saved after every mutation and edits require a clean part, so the restart loses nothing; the
-    edit reopens its document afterwards. Unsaved documents of the user stop the restart.
+    SolidWorks keeps about 2 GB per large build (15.9 GB seen after a session of builds); 64-bit SolidWorks has no
+    limit of its own, only the commit limit of the system. Parts are saved after every mutation and edits require a
+    clean part, so the restart loses nothing; the edit reopens its document afterwards. Unsaved documents of the user
+    stop the restart. No restart under a session lease (R5), while an assembly program builds its parts
+    (assembly_parts.no_restart), with several documents open (R10), or when SolidWorks grew less than 1 GB since the
+    end of the build that followed the last automatic restart: one build needs about as much as the limit, and the
+    restart would come back at every build.
     """
     try:
-        from .session_identity import mark_memory, solidworks_memory
-        limit = os.environ.get('SOLIDWORKS_MCP_AUTO_RESTART_ABOVE_GB', DEFAULT_AUTO_RESTART_GB).strip().lower()
-        if limit in {'', '0', 'off', 'none', 'false'}:
-            limit = None
+        from .session_identity import AUTO_RESTART_VARIABLE, auto_restart_limit, mark_memory, solidworks_memory
+        limit, source = auto_restart_limit()
         result = None
-        if limit:
+        if limit is None:
+            _guard_log(f'off ({AUTO_RESTART_VARIABLE}={os.environ.get(AUTO_RESTART_VARIABLE)!r}), memory not read')
+        else:
             state = solidworks_memory(getattr(automation, '_sw_app', None)) or {}
+            private = float(state.get('solidworks_private_gb') or 0)
             documents = state.get('open_documents')
-            from .session_owner import live_owner, public
-            leased = public(live_owner())
-            if float(state.get('solidworks_private_gb') or 0) > float(limit) and leased:
-                # R5: a session holds the lease of SolidWorks: no restart under its work.
-                result = {'code': 'SOLIDWORKS_AUTO_RESTART_SKIPPED', 'before_gb': state.get('solidworks_private_gb'),
-                          'limit_gb': float(limit), 'session_owner': leased,
-                          'message': f"SolidWorks is leased by {leased['label']!r}: not restarted"}
-            elif float(state.get('solidworks_private_gb') or 0) > float(limit) and \
-                    getattr(automation, '_hold_restart', None):
-                # 6.46.0rc14: an assembly program closed its assembly to rebuild its parts (through MCP on
-                # 6.46.0rc13 SolidWorks was restarted under the rebuild of one of them): not a moment between builds.
-                result = {'code': 'SOLIDWORKS_AUTO_RESTART_SKIPPED', 'before_gb': state.get('solidworks_private_gb'),
-                          'limit_gb': float(limit), 'message': f"{automation._hold_restart}: SolidWorks was not "
-                                                               'restarted in the middle of it'}
-            elif float(state.get('solidworks_private_gb') or 0) > float(limit) and documents and documents > 1:
-                # R10: open documents hold memory by design (about 0.6 GB each); a restart would close the user's
-                # documents for nothing, so it only warns.
-                result = {'code': 'SOLIDWORKS_AUTO_RESTART_SKIPPED', 'before_gb': state.get('solidworks_private_gb'),
-                          'limit_gb': float(limit), 'open_documents': documents,
-                          'message': f'{documents} documents are open, so SolidWorks was not restarted: close the '
-                                     'ones not needed (expert_tools close_document) or run expert_tools '
-                                     'restart_solidworks with save_unsaved=true'}
-            elif float(state.get('solidworks_private_gb') or 0) > float(limit):
-                restarted = automation.restart_solidworks(discard_unsaved=False)
-                result = {'code': 'SOLIDWORKS_AUTO_RESTARTED', 'before_gb': state.get('solidworks_private_gb'),
-                          'limit_gb': float(limit), 'restarted': bool(restarted.get('success')),
-                          **({'message': restarted.get('message')} if not restarted.get('success') else {})}
+            numbers = {'before_gb': state.get('solidworks_private_gb'), 'limit_gb': limit, 'limit_source': source}
+            skipped = {'code': 'SOLIDWORKS_AUTO_RESTART_SKIPPED', **numbers}
+            settled = _after_restart.get('settled_gb')
+            decision = 'below the limit, no restart' if state else 'memory not read, no restart'
+            if private > limit:
+                from .session_owner import live_owner, public
+                leased = public(live_owner())
+                if leased:
+                    # R5: a session holds the lease of SolidWorks: no restart under its work.
+                    result = {**skipped, 'session_owner': leased,
+                              'message': f"SolidWorks is leased by {leased['label']!r}: not restarted"}
+                    decision = f"not restarted, leased by {leased['label']!r}"
+                elif getattr(automation, '_hold_restart', None):
+                    # 6.46.0rc14: an assembly program closed its assembly to rebuild its parts (through MCP on
+                    # 6.46.0rc13 SolidWorks was restarted under the rebuild of one of them): not a moment between
+                    # builds.
+                    result = {**skipped, 'message': f"{automation._hold_restart}: SolidWorks was not restarted in "
+                                                    'the middle of it'}
+                    decision = f'not restarted, {automation._hold_restart}'
+                elif documents and documents > 1:
+                    # R10: open documents hold memory by design (about 0.6 GB each); a restart would close the user's
+                    # documents for nothing, so it only warns.
+                    result = {**skipped, 'open_documents': documents,
+                              'message': f'{documents} documents are open, so SolidWorks was not restarted: close the '
+                                         'ones not needed (expert_tools close_document) or run expert_tools '
+                                         'restart_solidworks with save_unsaved=true'}
+                    decision = f'not restarted, {documents} documents open'
+                elif settled is not None and private - settled < RESTART_LOOP_GROWTH_GB:
+                    # 6.46.0rc52: the restart loop of a document larger than the limit.
+                    result = {**skipped, 'after_restart_gb': settled,
+                              'message': f'A restart would not help: the build after the last automatic restart '
+                                         f'already left SolidWorks at {settled:g} GB (limit {limit:g} GB, {source}). '
+                                         f'Set {AUTO_RESTART_VARIABLE} higher, or to off, in the environment of the '
+                                         'MCP server and restart the server'}
+                    decision = f'not restarted, {settled:g} GB after the build that followed the last restart'
+                else:
+                    restarted = automation.restart_solidworks(discard_unsaved=False)
+                    done = bool(restarted.get('success'))
+                    if done:
+                        _after_restart.clear()
+                        _after_restart['pending'] = True
+                    result = {'code': 'SOLIDWORKS_AUTO_RESTARTED', **numbers, 'restarted': done,
+                              **({} if done else {'message': restarted.get('message')})}
+                    decision = 'restarted SolidWorks' if done else f"restart refused: {restarted.get('message')}"
+            _guard_log(decision, state, limit, source)
         mark_memory()
         return result
     except Exception as exc:
+        logger.warning('Memory guard failed: %s', exc)
         return {'code': 'SOLIDWORKS_AUTO_RESTART_FAILED', 'message': str(exc)[:300]}
 
 

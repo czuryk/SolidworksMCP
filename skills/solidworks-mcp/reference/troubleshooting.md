@@ -362,6 +362,21 @@ as growth and names them (`open_documents`): close the documents you do not need
 `expert_tools` → `server_memory` shows the memory of the MCP server process itself.
 `get_executor_status` shows `memory` without touching COM.
 
+Before a create or edit the server restarts SolidWorks itself when it holds more than
+`memory.auto_restart_above_gb` and at most one document is open
+(`SOLIDWORKS_AUTO_RESTARTED`). Since 6.46.0rc52 that limit is half the physical memory,
+4-24 GB (`auto_restart_source`: `physical_memory`; 10 GB, `fallback`, when the memory
+cannot be read). 64-bit SolidWorks has no memory limit of its own: its low-memory dialog
+watches the commit charge of the whole system, so other processes can cause it too
+(`commit_available_gb`). `SOLIDWORKS_MCP_AUTO_RESTART_ABOVE_GB` in the environment of the
+server sets a number of GB (`environment`) or `off`, and counts after a server restart;
+an invalid value keeps the adaptive limit (`invalid_environment`). No automatic restart
+under a session lease, while an assembly program builds its parts, with several documents
+open, or when the build after the last automatic restart already left SolidWorks within
+1 GB of what it holds (a document larger than the limit): `SOLIDWORKS_AUTO_RESTART_SKIPPED`
+says why, with `before_gb`, `limit_gb` and `limit_source`. Every decision of the guard is
+a line of `solidworks_mcp.log` ("Memory guard: ...").
+
 ### `STALE_REVISION`
 → The program, its parameters, the features or the solids changed since the
 revision was read: another edit, a revert, a manual change. Turning the view,

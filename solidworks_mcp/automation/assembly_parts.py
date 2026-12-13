@@ -31,7 +31,10 @@ from .com_utils import com_get, read_scope, typed
 @contextmanager
 def no_restart(automation, reason):
     """While an assembly program builds or rebuilds its parts (its assembly closed meanwhile), the memory guard of a
-    shape build does not restart SolidWorks (shape_service.prepare_build_memory: SOLIDWORKS_AUTO_RESTART_SKIPPED)."""
+    shape build does not restart SolidWorks, whatever its limit (half the physical memory, 4-24 GB, by default since
+    6.46.0rc52, or SOLIDWORKS_MCP_AUTO_RESTART_ABOVE_GB): shape_service.prepare_build_memory answers
+    SOLIDWORKS_AUTO_RESTART_SKIPPED naming the operation, and the report of the part keeps that note with its numbers
+    (memory_guard)."""
     previous = getattr(automation, '_hold_restart', None)
     automation._hold_restart = reason
     try:
@@ -89,6 +92,30 @@ def _warning_codes(answer):
     return found
 
 
+GUARD_NOTE_KEYS = ('code', 'before_gb', 'limit_gb', 'limit_source', 'restarted', 'open_documents', 'after_restart_gb',
+                   'message')
+
+
+def _guard_note(answer):
+    """The note of the memory guard of a part build with its numbers (6.46.0rc52): the report kept only the code, and
+    what SolidWorks held at the restart of 6.46.0rc13 (above 10 GB, the last reading 8.48 GB) was never recorded."""
+    for item in (answer.get('data') or {}).get('warnings') or []:
+        if isinstance(item, dict) and str(item.get('code') or '').startswith('SOLIDWORKS_AUTO_RESTART'):
+            return {key: item[key] for key in GUARD_NOTE_KEYS if key in item}
+    return None
+
+
+def _report_warnings(report, answer):
+    """The warning codes of a part answer in its report, and the note of the memory guard with its numbers."""
+    warnings = _warning_codes(answer)
+    if warnings:
+        report['warnings'] = warnings
+    guard = _guard_note(answer)
+    if guard:
+        report['memory_guard'] = guard
+    return report
+
+
 def _failure(code, part, answer, what):
     data = answer.get('data') or {}
     error = data.get('error') or {}
@@ -113,10 +140,7 @@ def build_part(automation, part):
         raise _failure('PART_BUILD_FAILED', part, answer, 'did not build')
     report = {'component': part['component'], 'file': os.path.basename(part['path']), 'action': 'built',
               'elapsed_ms': round((time.monotonic() - started) * 1000)}
-    warnings = _warning_codes(answer)
-    if warnings:
-        report['warnings'] = warnings
-    return report
+    return _report_warnings(report, answer)
 
 
 def edit_part(automation, part):
@@ -153,10 +177,7 @@ def edit_part(automation, part):
         changed = rebuilt + [item for item in data.get('updated_components') or [] if item not in rebuilt]
         if changed:
             report['components_changed'] = changed[:16]
-        warnings = _warning_codes(answer)
-        if warnings:
-            report['warnings'] = warnings
-        return report
+        return _report_warnings(report, answer)
     finally:
         if not was_open:
             close_document(automation, part['path'])

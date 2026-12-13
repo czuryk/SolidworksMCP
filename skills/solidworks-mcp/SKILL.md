@@ -354,7 +354,7 @@ car body itself took ~400 scripts and a week before those constructors existed
 | `RECIPE_FLOOR_OUTSIDE` | The flat floor of a `recess` lies outside its host: the outline plane normal points into the host, so the cut would run through it | Give `direction` from the outline into the host |
 | `RECIPE_NO_EFFECT` | A recess, facet or inlay removes nothing of its host in the draft | Move the outline over the host or give `direction` |
 | `RECIPE_REMOVES_MOST` | A `facet` takes more than half of its host: it cuts the side the plane normal points to | Give `direction` from the outline into the part to keep |
-| `SOLIDWORKS_MEMORY_HIGH` | SolidWorks keeps memory from every rebuild (open documents, about 0.6 GB each, are not growth: `open_documents`); above 10 GB a create or edit restarts it first (`SOLIDWORKS_AUTO_RESTARTED`), not while several documents are open (`SOLIDWORKS_AUTO_RESTART_SKIPPED`) | Close the documents not needed; then save and `expert_tools` → `restart_solidworks` |
+| `SOLIDWORKS_MEMORY_HIGH` | SolidWorks keeps memory from every rebuild (open documents, about 0.6 GB each, are not growth: `open_documents`); above `memory.auto_restart_above_gb` (half the RAM, 4-24 GB; the variable `SOLIDWORKS_MCP_AUTO_RESTART_ABOVE_GB` overrides it, `auto_restart_source` says which) a create or edit restarts it first (`SOLIDWORKS_AUTO_RESTARTED`), not while several documents are open or when the build after the last restart already needed as much (`SOLIDWORKS_AUTO_RESTART_SKIPPED`) | Close the documents not needed; then save and `expert_tools` → `restart_solidworks` |
 
 `preview_hint` in an analyze answer names the bodies the draft only bounds
 (`estimated`): `mode="preview"` with those `components` builds them natively.

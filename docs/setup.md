@@ -81,7 +81,7 @@ Optional environment variables in the MCP server entry:
 | `SOLIDWORKS_MCP_RETURN_IMAGES` | How views travel in answers: `thumbnails` (default, 256 px), `inline` (full size) or `paths` (files only, for clients without image input); a call's `return_images` overrides it |
 | `SOLIDWORKS_MCP_INLINE_IMAGES` | Older switch: `0` returns view files, `1` full-size inline images |
 | `SOLIDWORKS_MCP_TOOL_PROFILE` | `expert` lists every tool directly instead of behind `expert_tools` |
-| `SOLIDWORKS_MCP_AUTO_RESTART_ABOVE_GB` | Restart SOLIDWORKS before a build when it holds more memory and at most one document is open (default 10 GB; `0` or `off` disables) |
+| `SOLIDWORKS_MCP_AUTO_RESTART_ABOVE_GB` | Restart SOLIDWORKS before a build when it holds more memory than this and at most one document is open. Unset or `auto`: half the physical memory, at least 4 and at most 24 GB (10 GB when the memory cannot be read). A number of GB sets the limit (`10` was the fixed default up to 6.46.0rc51); `0`, `off`, `none`, `false` or an empty value turn the restart off; any other value keeps the adaptive limit. Read when the server starts; `get_executor_status` shows `memory.auto_restart_above_gb` and `auto_restart_source` |
 | `SOLIDWORKS_MCP_MEMORY_RAM_SHARE`, `SOLIDWORKS_MCP_MEMORY_GROWTH_GB`, `SOLIDWORKS_MCP_MEMORY_PER_DOCUMENT_GB`, `SOLIDWORKS_MCP_MEMORY_REBUILD_GROWTH_MB` | Thresholds of the memory warning in answers |
 | `SOLIDWORKS_MCP_SCRIPT_ROOTS` | Folders, separated by `;`, that `execute_python` may read script and helper files from (default: any absolute path) |
 | `SOLIDWORKS_MCP_HELPERS_FILE` | Where the list of registered `execute_python` helper files is kept (default `%LOCALAPPDATA%\SolidworksMCP\python-helpers.json`) |

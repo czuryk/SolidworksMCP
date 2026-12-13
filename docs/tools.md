@@ -1,6 +1,6 @@
 # Tool reference
 
-Generated from SolidworksMCP **6.46.0rc51**: **124 tools**, **17 in the default profile**, **107 expert operations**, including **7 deprecated compatibility calls**.
+Generated from SolidworksMCP **6.46.0rc52**: **124 tools**, **17 in the default profile**, **107 expert operations**, including **7 deprecated compatibility calls**.
 
 [Project overview](../README.md) · [Companion skill](../skills/solidworks-mcp/SKILL.md) · [Complete JSON schemas](tool-schemas.json)
 

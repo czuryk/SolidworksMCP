@@ -1,6 +1,7 @@
 """Read SolidWorks process identities without calling COM or its UI thread."""
 
 import ctypes
+import math
 import os
 import time
 from ctypes import wintypes
@@ -154,6 +155,52 @@ _mark = {}                      # 'bytes', 'at': private bytes at the start of t
 MEMORY_PER_DOCUMENT_GB = .6
 _documents = {}                 # 'count', 'at': open documents of SolidWorks, read on the STA (GetDocumentCount).
 
+# The automatic restart of SolidWorks before a shape build (shape_service.prepare_build_memory), 6.46.0rc52. 64-bit
+# SolidWorks has no memory limit of its own, only the commit limit of the system; the fixed 10 GB of 6.32.0rc1 was
+# a round example, not a measured failure. The default is half the physical memory: the other half stays for
+# Windows, the MCP server and the client, and SOLIDWORKS_MEMORY_HIGH (a share of 40 % or 24 GB) comes no later than
+# the restart. At least 4 GB (no restart loop on a small machine), at most the absolute warning (1.5 times the
+# largest SolidWorks on record, 15.9 GB). 10 GB when the physical memory cannot be read.
+AUTO_RESTART_RAM_SHARE = .5
+AUTO_RESTART_MIN_GB = 4.
+AUTO_RESTART_MAX_GB = MEMORY_WARNING_GB
+AUTO_RESTART_FALLBACK_GB = 10.
+AUTO_RESTART_VARIABLE = 'SOLIDWORKS_MCP_AUTO_RESTART_ABOVE_GB'
+AUTO_RESTART_OFF = frozenset({'', '0', 'off', 'none', 'false'})
+
+
+def auto_restart_limit():
+    """The limit of the automatic restart before a build: (GB, source), or (None, 'off'); COM-free.
+
+    SOLIDWORKS_MCP_AUTO_RESTART_ABOVE_GB unset or auto: half the physical memory, 4-24 GB (physical_memory), or 10 GB
+    when it cannot be read (fallback). A number: exactly that number (environment). 0, off, none, false or an empty
+    value: no automatic restart (off). Anything else (10GB, -5): the adaptive limit (invalid_environment), so a typo
+    neither turns the guard off nor fails every build.
+    """
+    raw = os.environ.get(AUTO_RESTART_VARIABLE)
+    value = None if raw is None else raw.strip().lower()
+    source = 'physical_memory'
+    if value in AUTO_RESTART_OFF:
+        return None, 'off'
+    if value not in (None, 'auto'):
+        try:
+            number = float(value)
+        except ValueError:
+            number = None
+        if number == 0:
+            return None, 'off'
+        if number is not None and math.isfinite(number) and number > 0:
+            return number, 'environment'
+        source = 'invalid_environment'
+    try:
+        ram = physical_memory()
+    except Exception:
+        ram = None
+    if not ram:
+        return AUTO_RESTART_FALLBACK_GB, ('fallback' if source == 'physical_memory' else source)
+    share = AUTO_RESTART_RAM_SHARE * ram / 2**30
+    return round(min(AUTO_RESTART_MAX_GB, max(AUTO_RESTART_MIN_GB, share)), 1), source
+
 
 DOCUMENT_PATHS_LIMIT = 20       # Paths of at most this many open documents are kept (R1 reopens them).
 
@@ -211,7 +258,8 @@ def solidworks_memory(app=None):
     (after mark_memory). SOLIDWORKS_MCP_MEMORY_RAM_SHARE, SOLIDWORKS_MCP_MEMORY_GROWTH_GB and
     SOLIDWORKS_MCP_MEMORY_REBUILD_GROWTH_MB override the defaults. app (on the STA only): count the
     open documents first; the growth they explain (SOLIDWORKS_MCP_MEMORY_PER_DOCUMENT_GB each, 0.6) is
-    not a growth warning (R10), and the action names them.
+    not a growth warning (R10), and the action names them. auto_restart_above_gb and auto_restart_source:
+    the limit of the automatic restart before a build in force and where it comes from (auto_restart_limit).
     """
     if app is not None:
         note_documents(app)
@@ -241,6 +289,8 @@ def solidworks_memory(app=None):
     commit = commit_memory()
     if commit:
         state.update(commit_available_gb=round(commit[0] / 2**30, 2), commit_limit_gb=round(commit[1] / 2**30, 2))
+    limit, source = auto_restart_limit()
+    state.update(auto_restart_above_gb=limit, auto_restart_source=source)
     reasons = []
     if commit and commit[0] < MEMORY_WARNING_SHARE * commit[1]:
         reasons.append('commit_headroom')
@@ -266,10 +316,12 @@ def solidworks_memory(app=None):
                                'save_unsaved=true (saves the open documents and opens them again) before more '
                                'builds.')
         else:
+            automatic = (f'above {limit:g} GB a create or edit restarts it first (auto_restart_above_gb; '
+                         f'{AUTO_RESTART_VARIABLE} overrides it)' if limit is not None else
+                         f'the automatic restart before a build is off ({AUTO_RESTART_VARIABLE})')
             state['action'] = ('SolidWorks holds a lot of committed memory and will soon show a low-memory dialog. '
                                'Run expert_tools restart_solidworks with save_unsaved=true (saves the open documents '
-                               'and opens them again) before more builds (SOLIDWORKS_MCP_AUTO_RESTART_ABOVE_GB '
-                               'restarts it between builds automatically).')
+                               f'and opens them again) before more builds; {automatic}.')
     return state
 
 

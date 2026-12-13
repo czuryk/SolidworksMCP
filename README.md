@@ -71,7 +71,9 @@ checking.
   dialog, a voluntary session lease keeps restarts away from a long job,
   `restart_solidworks` can save the unsaved documents first or end a hung SOLIDWORKS
   outside the queue, and a session journal that cannot be written no longer
-  quarantines the session.
+  quarantines the session. The automatic restart before a build follows the machine:
+  half the physical memory (4–24 GB) instead of a fixed 10 GB, so smaller machines
+  restart earlier and larger ones later.
 
 [Full release notes](CHANGELOG.md)
 

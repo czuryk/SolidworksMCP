@@ -2,6 +2,31 @@
 
 [Project overview](README.md) · [Current tool reference](docs/tools.md)
 
+## 6.46.0rc52: an automatic restart limit that follows the machine
+
+- The memory guard restarts SOLIDWORKS before a build when it holds more than a limit
+  and at most one document is open. The limit was a fixed 10 GB; it is now half the
+  physical memory, at least 4 and at most 24 GB (10 GB when the physical memory cannot
+  be read), so smaller machines restart earlier and larger ones later. The memory
+  warning `SOLIDWORKS_MEMORY_HIGH` now comes no later than the restart.
+- `SOLIDWORKS_MCP_AUTO_RESTART_ABOVE_GB` still wins: a number sets the limit (`10` keeps
+  the old behaviour); `0`, `off`, `none`, `false` or an empty value turn the restart
+  off; `auto` keeps the adaptive limit. Any other value keeps the adaptive limit and
+  says so (`invalid_environment`); before, it failed every build with
+  `SOLIDWORKS_AUTO_RESTART_FAILED`. The variable is read when the server starts.
+- `memory` in `get_executor_status`, `get_model_context` and create and edit answers
+  shows `auto_restart_above_gb` and `auto_restart_source` (`physical_memory`,
+  `environment`, `off`, `fallback`, `invalid_environment`);
+  `SOLIDWORKS_AUTO_RESTARTED` and `SOLIDWORKS_AUTO_RESTART_SKIPPED` carry
+  `limit_source`.
+- No restart loop: SOLIDWORKS above the limit again with less than 1 GB of growth since
+  an automatic restart is not restarted again (`SOLIDWORKS_AUTO_RESTART_SKIPPED` with
+  `after_restart_gb` and the advice to raise the limit).
+- Every decision of the guard is one INFO line of the server log, and a guard turned
+  off writes only a DEBUG line; the unit tests no longer write guard lines to the real
+  server log. An assembly program keeps the guard note on each part it builds
+  (`memory_guard`).
+
 ## 6.46.0rc1–rc51: assemblies, checked operations and import
 
 ### Assemblies
