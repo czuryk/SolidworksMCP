@@ -62,22 +62,32 @@ Start SOLIDWORKS and reconnect the MCP client. Begin ordinary modeling with
 A tool call returns within the time its client allows. A longer operation keeps
 running and answers `status: RUNNING` with an `operation_id`; `wait_operation`
 collects the original result. Claude Code (client `claude-code`) holds a call for
-up to 600 s by default and receives a progress notification every 10 s. Other
+up to 600 s by default and receives a progress notification every 10 s; Kiro
+(client `kiro`) holds calls just as long without progress notifications. Other
 clients wait at most 45 s: the MCP bridge of the Claude desktop app ends a call
 after about 60 s. `get_executor_status` reports the client and the limit in effect.
+Register the server with one client at a time, so that one server process owns
+SOLIDWORKS.
 
 Optional environment variables in the MCP server entry:
 
 | Variable | Effect |
 |---|---|
-| `SOLIDWORKS_MCP_LONG_WAIT_CLIENTS` | Comma-separated client names that may hold long calls, besides `claude-code` |
+| `SOLIDWORKS_MCP_LONG_WAIT_CLIENTS` | Comma-separated client names that may hold long calls, besides `claude-code` and `kiro` |
 | `SOLIDWORKS_MCP_LONG_WAIT` | `1` gives every client long waits, `0` none |
 | `SOLIDWORKS_MCP_LONG_WAIT_SEC`, `SOLIDWORKS_MCP_MAX_WAIT_SEC` | Default (600 s) and longest (1200 s) wait of long-wait clients |
 | `SOLIDWORKS_MCP_SYNC_WAIT_SEC` | Wait of the other clients (45 s) |
 | `SOLIDWORKS_MCP_SCHEMA_PROFILE` | `portable` serves the tool schemas in a strict function-calling subset, `full` the complete ones; `auto` (default) chooses `portable` for the clients in `SOLIDWORKS_MCP_PORTABLE_CLIENTS` (default: Gemini) |
-| `SOLIDWORKS_MCP_INLINE_IMAGES` | `0` returns view files instead of inline images, for clients without image input |
+| `SOLIDWORKS_MCP_RETURN_IMAGES` | How views travel in answers: `thumbnails` (default, 256 px), `inline` (full size) or `paths` (files only, for clients without image input); a call's `return_images` overrides it |
+| `SOLIDWORKS_MCP_INLINE_IMAGES` | Older switch: `0` returns view files, `1` full-size inline images |
 | `SOLIDWORKS_MCP_TOOL_PROFILE` | `expert` lists every tool directly instead of behind `expert_tools` |
-| `SOLIDWORKS_MCP_AUTO_RESTART_ABOVE_GB` | Restart SOLIDWORKS between builds when it holds more memory (default 10 GB; `0` disables) |
+| `SOLIDWORKS_MCP_AUTO_RESTART_ABOVE_GB` | Restart SOLIDWORKS before a build when it holds more memory and at most one document is open (default 10 GB; `0` or `off` disables) |
+| `SOLIDWORKS_MCP_MEMORY_RAM_SHARE`, `SOLIDWORKS_MCP_MEMORY_GROWTH_GB`, `SOLIDWORKS_MCP_MEMORY_PER_DOCUMENT_GB`, `SOLIDWORKS_MCP_MEMORY_REBUILD_GROWTH_MB` | Thresholds of the memory warning in answers |
+| `SOLIDWORKS_MCP_SCRIPT_ROOTS` | Folders, separated by `;`, that `execute_python` may read script and helper files from (default: any absolute path) |
+| `SOLIDWORKS_MCP_HELPERS_FILE` | Where the list of registered `execute_python` helper files is kept (default `%LOCALAPPDATA%\SolidworksMCP\python-helpers.json`) |
+| `SOLIDWORKS_MCP_OWNER_FILE` | The session lease file (default `%LOCALAPPDATA%\SolidworksMCP\session-owner.json`) |
+| `SOLIDWORKS_MCP_REBUILD_DIALOGS` | `1` keeps the What's Wrong dialog of SOLIDWORKS during server operations (by default it is suppressed for their duration and restored afterwards) |
+| `SOLIDWORKS_MCP_TRACEMALLOC` | `1` starts Python memory tracing at server start, read with the expert tool `server_memory` |
 
 ### Stable compatibility identifiers
 
@@ -217,7 +227,7 @@ in `config.json` remains supported.
 ## Install the companion skill
 
 The repository ships [skills/solidworks-mcp](../skills/solidworks-mcp/SKILL.md),
-including its ten linked reference files. It teaches the agent the draft/build/edit/
+including its eleven linked reference files. It teaches the agent the draft/build/edit/
 verify/export workflow, native checks, long-operation handling and recovery.
 The skill complements the configured MCP server; copying it does not install or
 start the server.

@@ -85,6 +85,70 @@ def _offset(section, index):
     return section[index] if len(section) > index else 0.
 
 
+SMOOTH_TOLERANCE_MM = .002    # rings of a smooth loft solid follow its cubic between them this closely
+SMOOTH_MAX_STEPS = 32         # ... with at most this many rings per span
+PIECE_MAX_STEPS = 4           # rings per span of the convex pieces (the draft point budget counts them)
+CHORD_SAMPLES = 360           # matching points per section for the knots of a smooth loft
+
+
+def _natural_cubic(knots, values):
+    """Second derivatives (n + 1, k) of the natural cubic splines through values (n + 1, k) at knots."""
+    n = len(knots) - 1
+    h = np.diff(knots)
+    matrix = np.zeros((n + 1, n + 1))
+    rhs = np.zeros_like(values)
+    matrix[0, 0] = matrix[n, n] = 1.
+    for i in range(1, n):
+        matrix[i, i - 1], matrix[i, i], matrix[i, i + 1] = h[i - 1] / 6, (h[i - 1] + h[i]) / 3, h[i] / 6
+        rhs[i] = (values[i + 1] - values[i]) / h[i] - (values[i] - values[i - 1]) / h[i - 1]
+    return np.linalg.solve(matrix, rhs)
+
+
+def _cubic_at(knots, values, second, span, fractions):
+    """Values (len(fractions), k) of the natural cubics at fractions of span."""
+    h = knots[span + 1] - knots[span]
+    x = np.asarray(fractions, float)[:, None] * h
+    a, b, ma, mb = values[span], values[span + 1], second[span], second[span + 1]
+    return (ma * (h - x) ** 3 / (6 * h) + mb * x ** 3 / (6 * h) + (a / h - ma * h / 6) * (h - x)
+            + (b / h - mb * h / 6) * x)
+
+
+def draft_sections(geometry, tolerance=SMOOTH_TOLERANCE_MM, max_steps=SMOOTH_MAX_STEPS):
+    """(height, ra, rb, ca, cb) rows of the rings of a sectioned_solid draft: the sections themselves for ruled spans
+    or two sections; for a smooth loft (spans 'smooth' or 'auto', three sections or more) rings along the loft as
+    SolidWorks builds it, each span cut into as many steps as keep the ruled rings within tolerance of it.
+
+    Measured on SW2026 SP2.1 (6.41 MCP check, outputs/mcp641/probe_loft.py, fit_loft.py): every section parameter
+    (height, radii, centre offsets) follows a natural cubic over knots spaced by the mean distance between matching
+    points of neighbouring sections. Rays through a loft with uneven stations (0, 30, 40) and one with a leaning
+    centre agreed with it to 0.0004 and 0.0010 mm; with the stations as knots it was 0.84 mm off, and the ruled
+    draft of earlier versions up to 3 mm inside the native bulge. A loft whose rings would not rise along the axis
+    (sections steep enough to cross, LOFT_STEEP_SECTIONS) keeps its sections."""
+    table = np.array([[s[0], s[1], s[2], _offset(s, 3), _offset(s, 4)] for s in geometry['sections']], float)
+    if geometry.get('spans') == 'linear' or len(table) < 3:
+        return table
+    angles = np.linspace(0, 2 * math.pi, CHORD_SAMPLES, endpoint=False)
+    cosine, sine = np.cos(angles), np.sin(angles)
+    knots = [0.]
+    for a, b in zip(table, table[1:]):
+        d = b - a
+        chords = np.sqrt((d[3] + d[1] * cosine) ** 2 + d[0] ** 2 + (d[4] + d[2] * sine) ** 2)
+        knots.append(knots[-1] + max(float(chords.mean()), 1e-9))
+    knots = np.asarray(knots)
+    second = _natural_cubic(knots, table)
+    probe = np.linspace(0, 1, 33)
+    rows = [table[0]]
+    for span in range(len(table) - 1):
+        linear = table[span] + (table[span + 1] - table[span]) * probe[:, None]
+        deviation = float(np.abs(_cubic_at(knots, table, second, span, probe) - linear).max())
+        steps = int(min(max_steps, max(1, math.ceil(math.sqrt(deviation / tolerance)))))
+        rows.extend(_cubic_at(knots, table, second, span, np.arange(1, steps + 1) / steps))
+    rows = np.asarray(rows)
+    if np.any(np.diff(rows[:, 0]) <= 0) or np.any(rows[:, 1:3] <= 0):
+        return table
+    return rows
+
+
 def _axis_base(geometry, axis):
     """(offset along the axis, the two cross-axis centres) as the native recipes place them."""
     if geometry.get('origin') is not None:
@@ -100,8 +164,9 @@ def _primitive(node):
     if kind == 'sectioned_solid':
         axis = g.get('axis', 'Y')
         start, ca, cb = _axis_base(g, axis)
-        rings = [_ellipse(axis, start + s[0], ca + _offset(s, 3), cb + _offset(s, 4), s[1], s[2])
-                 for s in g['sections']]
+        # A smooth loft bulges past its sections: a few rings per span keep the convex pieces near it.
+        rows = draft_sections(g, max_steps=PIECE_MAX_STEPS)
+        rings = [_ellipse(axis, start + h, ca + oa, cb + ob, ra, rb) for h, ra, rb, oa, ob in rows]
         return [np.vstack(pair) for pair in zip(rings, rings[1:])]
     if kind == 'revolve':
         axis = g.get('axis', 'Y')
@@ -256,20 +321,33 @@ def draft_components(program, solids=True, time_budget=None):
     component that depends on native faces, the convex pieces remain an upper bound.
     time_budget (s) limits the exact solids; later components keep their convex pieces.
     """
-    from .shape_solids import DraftSolids, available
+    from .shape_solids import DraftSolids, available, extrude_pieces
+    from .shape_freeform import (FREEFORM_KINDS, HELPER_KINDS, SHEET_KINDS, freeform_consumes, node_outputs,
+                                 plan_freeform)
     builder = DraftSolids(time_budget) if solids and available() else None
     result, consumed = {}, {}
     retained_points = 0
     retained_piece_ids = set()
     point_counts = {}
+    plans = builder.plans if builder is not None else {}
+    outputs = node_outputs(program['nodes'])
     for node in program['nodes']:
         name, kind, g = node['id'], node['kind'], node['geometry']
         seeds = g.get('seeds') or []
+        if kind in FREEFORM_KINDS:
+            plans[name] = plan_freeform(kind, name, g, plans)
+        if kind in HELPER_KINDS:
+            # Planes, outlines and curves make no body: no pieces, no solid, never listed as a body.
+            result[name] = {'kind': kind, 'pieces': [], 'estimated': False, 'box': False, 'solid': None,
+                            'helper': True}
+            point_counts[name] = 0
+            continue
         predicted = sum(point_counts[s] for s in seeds)
         if kind == 'pattern':
             predicted *= g['count'] - 1
-        elif kind in {'fillet', 'chamfer'} or (kind == 'combine' and g['operation'] == 'union'):
-            # These drafts reuse seed arrays; another list of references allocates no points.
+        elif kind in {'fillet', 'chamfer', 'extrude'} or (kind == 'combine' and g['operation'] == 'union'):
+            # These drafts reuse seed arrays; another list of references allocates no points. An extrude only
+            # refers to its end body, face host and the bodies before an up_to_next; its own rings are few.
             predicted = 0
         if retained_points + predicted > MAX_DRAFT_POINTS:
             raise ProgramError('DRAFT_COMPLEXITY_LIMIT', 'Expanded draft exceeds the point budget',
@@ -333,6 +411,22 @@ def draft_components(program, solids=True, time_budget=None):
                     pieces = _clip_box(base['pieces'], low, high) or [_box(low, high)]
         elif kind in {'fillet', 'chamfer'}:
             pieces = list(result[seeds[0]]['pieces'])
+        elif kind == 'groove':
+            # A tube of the groove width along the projected line: far below the draft resolution, the host stands
+            # for it.
+            pieces, estimated = list(result[seeds[0]]['pieces']), True
+        elif kind == 'extrude':
+            plan = plans[name]
+            reach = None
+            if plan['end']['type'] not in ('blind', 'mid_plane'):
+                # Without a solid the convex bound reaches past every body the extrude may meet.
+                boxes = [_bounds(result[s]['pieces']) for s in seeds if not result[s].get('helper')]
+                from .shape_freeform import extrude_reach
+                reach = extrude_reach(plan, plans[plan['profile']], [b for b in boxes if b]) + 1.
+            tool = extrude_pieces(plan, plans[plan['profile']], reach)
+            scope_pieces = [piece for s in plan['scope'] for piece in result[s]['pieces']]
+            pieces = tool if plan['operation'] == 'new' else scope_pieces + (tool if plan['operation'] == 'join' else [])
+            estimated = estimated or plan['operation'] == 'cut' or reach is not None
         elif kind == 'surface_patch':
             host, mask = (_bounds(result[s]['pieces']) for s in seeds[:2])
             pieces = []
@@ -351,9 +445,20 @@ def draft_components(program, solids=True, time_budget=None):
         solid = builder.add(node) if builder is not None else None
         if solid is not None:
             # Booleans evaluated on meshes: the extents are those of the built part, not a bound.
-            estimated = False
+            # An extrude that stops at native geometry stays an estimate (rays against the draft); so does a
+            # thickened sheet or a cut with a surface (the side is picked natively).
+            estimated = (kind in ('extrude', 'groove') or kind in SHEET_KINDS) and name in builder.estimated
+        sheet = None
+        if kind in SHEET_KINDS or outputs[name] == 'sheet':
+            # A sheet is no body: no pieces, so silhouettes and solid extents skip it; its open mesh travels as
+            # 'sheet'. A knit that does not close keeps the hull of its welded mesh as a bound.
+            sheet = builder.sheets.get(name) if builder is not None else None
+            mesh = builder.meshes.get(name) if builder is not None else None
+            pieces = [np.asarray(mesh[0], float)] if solid is None and mesh is not None else []
+            estimated = (name in builder.estimated) if (sheet is not None or solid is not None) else True
         result[name] = {'kind': kind, 'pieces': pieces, 'estimated': bool(estimated), 'box': bool(box),
-                        'solid': solid}
+                        'solid': solid, **({'sheet': sheet} if sheet is not None else {}),
+                        **({'output': outputs[name]} if outputs[name] != 'solid' else {})}
         point_counts[name] = sum(len(piece) for piece in pieces)
         # Consumed components stay in result, so shared arrays stay alive and ids cannot be reused.
         # Logical point counts remain separate: a later transform really allocates every copy.
@@ -369,15 +474,17 @@ def draft_components(program, solids=True, time_budget=None):
             consumed.update(dict.fromkeys(seeds, name))
         elif kind == 'surface_patch':
             consumed.update(dict.fromkeys(seeds[1:], name))
+        elif kind in ('extrude', 'groove') or kind in SHEET_KINDS:
+            consumed.update(dict.fromkeys(freeform_consumes(kind, plans[name]), name))
     for name, item in result.items():
         item['consumed_by'] = consumed.get(name)
     if builder is not None:
         # Draft-wide facts travel with the components without being one of them.
         meta = {'skins': builder.skins, 'contacts': builder.contacts, 'failed': builder.failed,
-                'timed_out': builder.timed_out, 'engine': 'manifold3d',
+                'errors': builder.errors, 'timed_out': builder.timed_out, 'engine': 'manifold3d',
                 **({'contact_errors': builder.contact_errors} if getattr(builder, 'contact_errors', None) else {})}
     else:
-        meta = {'skins': [], 'contacts': [], 'failed': {}, 'timed_out': False, 'engine': None}
+        meta = {'skins': [], 'contacts': [], 'failed': {}, 'errors': {}, 'timed_out': False, 'engine': None}
     return DraftResult(result, meta)
 
 
@@ -390,7 +497,11 @@ class DraftResult(dict):
 
 
 def item_bounds(item):
-    """Extents of a drafted component: its exact solid when there is one, else its convex pieces."""
+    """Extents of a drafted component: its exact solid when there is one, its surface mesh, else its convex
+    pieces."""
+    if item.get('sheet') is not None and item.get('solid') is None:
+        vertices = np.asarray(item['sheet'][0], float)
+        return vertices.min(axis=0), vertices.max(axis=0)
     solid = item.get('solid')
     if solid is not None:
         from .shape_solids import solid_bounds
@@ -425,9 +536,15 @@ def _box_record(bounds):
 def draft_extents(program, components=None):
     """Predicted extents: overall, per resulting body, and per requested component."""
     drafted = draft_components(program) if components is None else components
-    bodies, estimated, everything = {}, [], []
+    bodies, estimated, everything, sheets = {}, [], [], {}
     for name, item in drafted.items():
-        if item['consumed_by'] is None:
+        if item['consumed_by'] is None and item.get('output') == 'sheet':
+            # Surfaces are listed apart: they are no solid bodies (export and inspection take solids).
+            sheets[name] = _box_record(item_bounds(item))
+            if item['estimated']:
+                estimated.append(name)
+            continue
+        if item['consumed_by'] is None and not item.get('helper'):
             bounds = item_bounds(item)
             bodies[name] = _box_record(bounds)
             if item['estimated']:
@@ -438,7 +555,7 @@ def draft_extents(program, components=None):
     meta = getattr(drafted, 'meta', None) or {}
     result = {'bbox': _box_record(overall),
               'size': None if overall is None else [round(float(v), 2) for v in overall[1] - overall[0]],
-              'bodies': bodies, 'estimated': estimated,
+              'bodies': bodies, **({'sheets': sheets} if sheets else {}), 'estimated': estimated,
               'method': ('exact Booleans on meshes (manifold3d); curved faces sampled with 64 segments'
                          if meta.get('engine') else 'convex pieces; cuts are not subtracted'),
               'note': 'predicted mm [min_x,min_y,min_z,max_x,max_y,max_z]; estimated bodies are upper bounds'}

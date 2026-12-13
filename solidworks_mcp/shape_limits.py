@@ -1,5 +1,6 @@
 """Program budgets and expansion estimates, independent of the geometry hash."""
 
+from .shape_freeform import HELPER_KINDS, SHEET_KINDS, node_outputs
 from .shape_program import ShapeProgram
 
 MAX_DRAFT_POINTS = 2_000_000
@@ -22,11 +23,22 @@ def limits():
 def expansion(program):
     bodies = {}
     total = 0
+    outputs = node_outputs(program['nodes'])
     for node in program['nodes']:
         g, kind = node['geometry'], node['kind']
         seeds = g.get('seeds', [])
         count = sum(bodies[s] for s in seeds)
-        if kind == 'pattern':
+        if kind in HELPER_KINDS or outputs[node['id']] == 'sheet':
+            count = 0             # planes, outlines, curves and surfaces make no solid body
+        elif kind == 'extrude':
+            # A new extrude makes its bodies, a cut or join changes the bodies of its scope.
+            scope = [seeds[i] for i in (g.get('roles') or {}).get('scope', [])]
+            count = sum(bodies[s] for s in scope) if scope else 1
+        elif kind == 'cut_with_surface':
+            count = bodies[seeds[g['roles']['target']]]
+        elif kind in SHEET_KINDS:
+            count = 1             # a knit into a solid or a thickened sheet
+        elif kind == 'pattern':
             count *= g['count'] - 1
         elif kind == 'combine':
             count = g['expected_bodies']

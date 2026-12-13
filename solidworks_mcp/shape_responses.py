@@ -52,6 +52,73 @@ def _bbox_method(body_state):
     return result
 
 
+def _without_face_ids(value):
+    """value without the persistent face ids anywhere in it (an extrude ending at a face keeps one in its extrude
+    record next to face_point)."""
+    if isinstance(value, dict):
+        return {key: _without_face_ids(item) for key, item in value.items() if key != 'face_id'}
+    if isinstance(value, list):
+        return [_without_face_ids(item) for item in value]
+    return value
+
+
+def _context_record(record):
+    """A component record for the summary. A split region keeps the frame and the polygons of its outline for its
+    colours (found in the MCP check of 6.40: about 130 points for a ring): the summary says how many loops it has,
+    detail='full' returns them. An extrude ending at a face keeps the persistent id of that face in its extrude
+    record, about 700 characters of base64 that no caller can use (found in the MCP check of car-body-lite, eight such
+    extrudes in one part; the first fix of 6.43.0rc3 looked for it at the top of the record only): the summary leaves
+    it out, face_point says where the face is."""
+    if not isinstance(record, dict):
+        return record
+    trimmed = _without_face_ids(record)
+    if record.get('output') != 'region':
+        return trimmed
+    trimmed = {key: value for key, value in trimmed.items() if key not in ('frame', 'polygons')}
+    trimmed['outline_loops'] = len(record.get('polygons') or [])
+    return trimmed
+
+
+# What the summary keeps of a component of an assembly (AS1); state fields only when they say something.
+ASSEMBLY_SUMMARY_FIELDS = ('name', 'file', 'at', 'rotate', 'fixed')
+
+
+def compact_assembly(assembly, components=None):
+    """The assembly part of a get_model_context summary: every component (at most 64) with its placement and fixed
+    state, the suppression, visibility and solve state only when unusual; components=[names] adds their full
+    records; mates with their errors."""
+    records = []
+    for record in assembly.get('components') or []:
+        item = {key: record[key] for key in ASSEMBLY_SUMMARY_FIELDS if key in record}
+        if record.get('suppression') not in (None, 'resolved'):
+            item['suppression'] = record['suppression']
+        if record.get('visible') is False:
+            item['visible'] = False
+        if record.get('constrained') in ('over_defined', 'no_solution'):
+            item['constrained'] = record['constrained']
+        if record.get('children'):
+            # AS5: a subassembly names what is inside it; components=[name] gives the placements.
+            item['children'] = [child['name'] for child in record['children']]
+        if record.get('solving') == 'flexible':
+            # 6.46.0rc33: a flexible subassembly solves its own mates here (set_flexible); rigid is the default.
+            item['solving'] = 'flexible'
+        records.append(item)
+    result = {key: assembly[key] for key in ('revision', 'component_count', 'nested_components', 'files',
+                                             'free_components') if key in assembly}
+    result['components'] = records[:64]
+    if len(records) > 64:
+        result['components_not_listed'] = len(records) - 64
+    result['mates'] = [{key: mate[key] for key in ('name', 'type', 'error', 'warning', 'code_name') if key in mate}
+                       for mate in assembly.get('mates') or []][:64]
+    if components:
+        by_name = {record['name']: record for record in assembly.get('components') or []}
+        result['component_records'] = {name: by_name[name] for name in components if name in by_name}
+        unknown = [name for name in components if name not in by_name]
+        if unknown:
+            result['unknown_components'] = unknown
+    return result
+
+
 def compact_context(data, components=None):
     """Summary of get_model_context; the component map is opt-in."""
     keep = ('mcp_version', 'document', 'revision', 'parameters', 'native_rebuild_state',
@@ -63,8 +130,22 @@ def compact_context(data, components=None):
     if (data.get('server') or {}).get('code_changed_since_start'):
         # Worth the space only when it matters: the running process is older than its source.
         result['server'] = data['server']
+    if isinstance(data.get('assembly'), dict):
+        result['assembly'] = compact_assembly(data['assembly'], components)
+        result['detail'] = 'summary'
+        return result
     result['bodies'] = compact_bodies(data.get('body_state'))
     result.update(_bbox_method(data.get('body_state')))
+    if data.get('kernel_faults'):
+        # R7: a body the kernel rejects breaks every Boolean with it; name it in the summary with the repair.
+        result['kernel_faults'] = data['kernel_faults'][:16]
+        result['kernel_check'] = data.get('kernel_check')
+    elif (data.get('kernel_check') or {}).get('error'):
+        result['kernel_check'] = data['kernel_check']
+    surfaces = (data.get('body_state') or {}).get('surface_bodies')
+    if surfaces:
+        # Sheets are no solids (not in bodies) and usually hidden: name them so they are not missed.
+        result['surface_bodies'] = surfaces[:32]
     corrected = [item for item in (data.get('body_state') or {}).get('extent_disagreements') or []
                  if float(item.get('delta_mm') or 0) > .02]
     if corrected:
@@ -74,7 +155,7 @@ def compact_context(data, components=None):
     if mapping is not None:
         result['component_count'] = len(mapping)
         if components:
-            result['components'] = {name: mapping[name] for name in components if name in mapping}
+            result['components'] = {name: _context_record(mapping[name]) for name in components if name in mapping}
             unknown = [name for name in components if name not in mapping]
             if unknown:
                 result['unknown_components'] = unknown
@@ -132,6 +213,8 @@ def compact_mutation(data):
         result['appearance'] = {key: report[key] for key in ('faces_painted', 'faces_total', 'mirror_copied',
                                                             'mirror_unmatched', 'write_failed_count',
                                                             'rules_without_faces', 'error') if report.get(key)}
+    if data.get('colour_rules'):
+        result['colour_rules'] = data['colour_rules']
     if data.get('added_parameters'):
         result['added_parameters'] = data['added_parameters']
     if data.get('obsolete_features_removed'):
@@ -156,13 +239,14 @@ def compact_mutation(data):
 
 MAX_COMPONENT_RECORDS = 4
 MAX_LISTED_BODIES = 6
-COMPONENT_KEYS = ('kind', 'bodies', 'consumed_by', 'face_count', 'split_at', 'recipe', 'status')
+COMPONENT_KEYS = ('kind', 'bodies', 'sheets', 'consumed_by', 'face_count', 'split_at', 'recipe', 'status')
 
 
 def compact_component(record):
     if not isinstance(record, dict):
         return record
-    return {key: record[key] for key in COMPONENT_KEYS if key in record}
+    # Surface bodies only where a component has them (a sheet left at the end), not an empty list everywhere.
+    return {key: record[key] for key in COMPONENT_KEYS if key in record and (key != 'sheets' or record[key])}
 
 
 def compact_timings(timings, top=4):
@@ -183,9 +267,18 @@ def compact_analysis(data):
         result['components'] = [node['id'] for node in nodes]
     else:
         # A large program lists its final components (those no later component consumes), not every name.
-        consumed = {seed for node in nodes for seed in (node.get('geometry') or {}).get('seeds') or []
-                    if node.get('kind') not in {'mirror', 'pattern'}}
-        final = [node['id'] for node in nodes if node['id'] not in consumed]
+        from .shape_freeform import HELPER_KINDS, SHEET_KINDS, node_consumes
+        consumed = set()
+        for node in nodes:
+            geometry = node.get('geometry') or {}
+            seeds = geometry.get('seeds') or []
+            if node.get('kind') == 'extrude' or node.get('kind') in SHEET_KINDS:
+                # An extrude consumes its outline and the scope of a cut or join, not its end body or face host;
+                # a surface its outline, knitted or thickened sheets or cut target, never its curves.
+                consumed.update(node_consumes(node))
+            elif node.get('kind') not in {'mirror', 'pattern'} | HELPER_KINDS:
+                consumed.update(seeds)
+        final = [node['id'] for node in nodes if node['id'] not in consumed and node.get('kind') not in HELPER_KINDS]
         result['components'] = final[:MAX_LISTED_COMPONENTS]
         result['components_listed'] = (f'final components only ({min(len(final), MAX_LISTED_COMPONENTS)} of '
                                         f'{len(nodes)}); get_model_context(components=[...]) for any other')
@@ -254,6 +347,22 @@ def compact_printability(facts):
         walls.append(item)
     result['walls'] = walls
     result['bodies_passed'] = passed
+    if 'overhangs' in facts:
+        # V5: the bodies that need support with their largest spots; the others as names.
+        hanging, free = [], []
+        for item in facts.get('overhangs') or []:
+            if item.get('needs_support') is False:
+                free.append(item.get('body'))
+                continue
+            entry = {key: item[key] for key in ('body', 'needs_support', 'overhang_area_mm2', 'overhang_percent',
+                                                'resting_on_bodies_mm2', 'undercut_area_mm2', 'spot_count', 'error')
+                     if key in item}
+            if item.get('spots'):
+                entry['spots'] = item['spots'][:3]
+            hanging.append(entry)
+        result['overhang_deg'] = facts.get('overhang_deg')
+        result['overhangs'] = hanging
+        result['no_overhang_bodies'] = free
     return result
 
 
@@ -263,9 +372,19 @@ def compact_inspection(data, arguments=None):
     Without the call arguments (a direct call, not a tool answer) the body facts stay as measured.
     """
     result = dict(data)
+    if data.get('kind') == 'assembly':
+        # AS2: an assembly answers its components, interference and body_pairs as measured. 6.46.0rc15: a motion
+        # answers its summary and the span of its positions, as a motion check of a program does.
+        motion = data.get('motion')
+        if isinstance(motion, dict) and isinstance(motion.get('positions'), list) and motion['positions']:
+            from .automation.motion_rules import span
+            result['motion'] = {**motion, 'positions': span([row['position'] for row in motion['positions']]),
+                                'note': 'verbose=true lists every position'}
+        return result
     if arguments is not None:
         checks = (bool(data.get('body_pairs')) or 'printability' in data or bool(data.get('sections'))
-                  or 'tessellation' in data or 'delivery_check' in data)
+                  or 'tessellation' in data or 'delivery_check' in data or 'interference' in data
+                  or 'insertion' in data or 'smoothness' in data)
         bodies = data.get('bodies') or []
         wanted = arguments.get('bodies')
         if wanted is not None or checks:
@@ -278,6 +397,9 @@ def compact_inspection(data, arguments=None):
             result['bodies'] = [compact_body(body) for body in bodies]
     if 'printability' in data:
         result['printability'] = compact_printability(data['printability'])
+    if isinstance(data.get('smoothness'), dict):
+        from .automation.surface_checks import compact_smoothness
+        result['smoothness'] = compact_smoothness(data['smoothness'])
     for key in ('sections', 'body_pairs'):
         if not result.get(key):
             result.pop(key, None)
@@ -306,20 +428,56 @@ def compact_inspection(data, arguments=None):
     return rounded(result)
 
 
+COMPACT_FILES = 12
+COMPACT_NAMES = 8
+COMPACT_ABOVE = 64          # bodies: a delivery up to the old limit of export_model answers as before (review of rc30)
+
+
 def compact_export(data):
     """Delivery answer: where the files are and what was accepted; protocols stay in the manifest."""
     keep = ('status', 'directory', 'manifest', 'manifest_sha256', 'acceptance', 'document_path', 'revision',
-            'source_preserved', 'replaced_previous_delivery', 'timings_ms', 'preflight_cache', 'activated')
+            'source_preserved', 'replaced_previous_delivery', 'timings_ms', 'preflight_cache', 'activated',
+            'stl_backend', 'stl_batch', 'kind', 'component_count', 'parts')
     result = {key: data[key] for key in keep if key in data}
     files = []
     for item in data.get('files') or []:
-        entry = {key: item[key] for key in ('path', 'kind', 'body', 'size_bytes') if key in item}
+        entry = {key: item[key] for key in ('path', 'kind', 'body', 'part', 'size_bytes') if key in item}
         triangles = (item.get('inspection') or {}).get('triangles')
         if triangles is not None:
             entry['triangles'] = triangles
+        # Seconds SolidWorks (or the deprecated reader) took to write this body, every attempt
+        # included: the A/B measure. A retried body says how it was finally written.
+        seconds = item.get('stl_sec', (item.get('tessellation') or {}).get('elapsed_sec'))
+        if seconds is not None:
+            entry['stl_sec'] = round(float(seconds), 3)
+        retried = (item.get('inspection') or {}).get('retessellated')
+        if retried:
+            entry['retessellated'] = {key: retried[key] for key in ('selection', 'deviation_mm', 'angle_tolerance_deg')
+                                      if key in retried}
         if item.get('cleanup'):
             entry['mesh_cleanup'] = bool(item['cleanup'].get('repair_performed', True))
         files.append(entry)
+    if sum(1 for entry in files if entry.get('kind') == 'stl') > COMPACT_ABOVE:
+        # A delivery of 70 bodies listed 70 STL files and 70 checked body names (6.46.0rc30): the first ones and
+        # the counts here, every file in the manifest. Retried or cleaned meshes are always listed. Only above the
+        # 64 bodies export_model took before max_bodies: a part of 11 bodies lists its files as before.
+        listed = [entry for entry in files if entry.get('kind') != 'stl'
+                  or entry.get('retessellated') or 'mesh_cleanup' in entry]
+        for entry in files:
+            if len(listed) >= COMPACT_FILES:
+                break
+            if entry not in listed:
+                listed.append(entry)
+        result['files_count'] = {'total': len(files), 'listed': len(listed),
+                                 'stl': sum(1 for entry in files if entry.get('kind') == 'stl')}
+        files = listed
+    cache = result.get('preflight_cache')
+    if isinstance(cache, dict):
+        for key in ('kernel_checked', 'kernel_reused'):
+            names = cache.get(key)
+            if isinstance(names, list) and len(names) > COMPACT_ABOVE:
+                cache = {**cache, key: names[:COMPACT_NAMES], key + '_count': len(names)}
+        result['preflight_cache'] = cache
     result['files'] = files
     # Not "details": the server reads data.details as the dictionary of a failed call.
     result['note'] = 'manifest.json holds every inspection protocol; verbose=true returns them here'
@@ -328,16 +486,33 @@ def compact_export(data):
 
 def compact_observation(data):
     """Observation answer: the images and the few body facts worth reading beside them."""
-    keep = ('document', 'revision', 'directory', 'components', 'bbox_method', 'acceptance', 'activated')
+    keep = ('document', 'revision', 'directory', 'components', 'bbox_method', 'acceptance', 'activated', 'display')
     result = {key: data[key] for key in keep if key in data}
     result['bbox_mm'] = rounded(data.get('bbox_mm'), 1)
-    result['bodies'] = [{'name': body.get('name'), 'face_count': body.get('face_count'),
-                         'bbox': rounded(body.get('bbox'), 1),
-                         **({'surface_types': body['surface_types']} if body.get('surface_types') else {})}
-                        for body in data.get('bodies') or []]
-    result['images'] = [{key: item[key] for key in ('view', 'path', 'sha256', 'direction', 'up', 'crop_px', 'kind')
-                         if key in item}
-                        for item in data.get('images') or []]
+    if 'assembly_components' in data:
+        # AS1: an assembly is shown by its components, each framed by copies of its bodies.
+        found = data['assembly_components'] or []
+        result['assembly_components'] = [{'name': item.get('name'), 'file': item.get('file'),
+                                          'bbox': rounded(item.get('bbox'), 1)} for item in found[:64]]
+        if len(found) > 64:
+            result['components_listed'] = f'64 of {len(found)}; verbose=true lists all'
+    bodies = data.get('bodies') or []
+    if 'bodies' in data or 'assembly_components' not in data:
+        result['bodies'] = [{'name': body.get('name'), 'face_count': body.get('face_count'),
+                             'bbox': rounded(body.get('bbox'), 1),
+                             **({'surface_types': body['surface_types']} if body.get('surface_types') else {})}
+                            for body in bodies[:64]]
+    if len(bodies) > 64:
+        result['bodies_listed'] = f'64 of {len(bodies)}; verbose=true lists all'
+    result['images'] = []
+    for item in data.get('images') or []:
+        image = {key: item[key] for key in ('view', 'path', 'size_px', 'sha256', 'direction', 'up', 'crop_px', 'kind',
+                                            'own_framing', 'frame_box_mm') if key in item}
+        if isinstance(item.get('mapping'), dict):
+            # One formula for all frames (D1): px = centre_px + px_per_mm * [(p - centre_mm) . right, ... down].
+            image['mapping'] = {key: value for key, value in item['mapping'].items() if key != 'formula'}
+            result.setdefault('mapping_formula', item['mapping'].get('formula'))
+        result['images'].append(image)
     if data.get('sections'):
         result['sections'] = rounded(data['sections'], 4)
     for key in ('highlight_not_found', 'highlight_note'):
@@ -378,9 +553,9 @@ def _compact_cluster(item):
 
 def compact_mesh_comparison(data):
     """compare_mesh answer: statistics, the worst findings and clusters, images and the details file."""
-    keep = ('document_path', 'revision', 'tolerance_mm', 'within_tolerance_share', 'model_to_reference',
-            'reference_to_model', 'normal', 'cluster_counts', 'finding_counts', 'accepted', 'delta_vs_baseline',
-            'fitted_alignment', 'details_path', 'details_error', 'activated')
+    keep = ('document_path', 'revision', 'hidden_bodies_left_out', 'tolerance_mm', 'within_tolerance_share',
+            'model_to_reference', 'reference_to_model', 'normal', 'cluster_counts', 'finding_counts', 'accepted',
+            'delta_vs_baseline', 'fitted_alignment', 'details_path', 'details_error', 'activated')
     result = {key: data[key] for key in keep if key in data}
     if data.get('creases'):
         result['creases'] = {key: data['creases'][key] for key in
@@ -414,6 +589,9 @@ def compact_response(name, arguments, result):
     if not isinstance(data, dict):
         return result
     arguments = arguments or {}
+    if isinstance(data, dict) and data.get('kind') == 'assembly' and name == 'execute_model_code':
+        # AS3: the answer of an assembly program is already compact.
+        return result
     if name == 'get_model_context' and result.get('success'):
         if arguments.get('detail', 'summary') == 'full':
             return result

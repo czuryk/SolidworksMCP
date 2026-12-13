@@ -1,6 +1,6 @@
 """Opt-in check that a skill folder only names what this server has. COM-free.
 
-    python tests/check_skill_docs.py --skill C:\\Users\\<user>\\.claude\\skills\\solidworks-mcp
+    python tests/check_skill_docs.py --skill %USERPROFILE%\\.claude\\skills\\solidworks-mcp
 
 Reads SKILL.md and reference/*.md and reports every backticked constructor
 (model.<name>), lookup topic (model_api_lookup("...")), template and deprecated

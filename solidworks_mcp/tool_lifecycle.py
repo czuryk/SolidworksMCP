@@ -75,8 +75,23 @@ def annotate_lifecycle(tools):
     return result
 
 
+SUMMARY_LIMIT = 160
+
+
+def first_sentence(text, limit=SUMMARY_LIMIT):
+    """The first sentence of a description: up to a full stop followed by a space and a capital letter (a decimal
+    point or "e.g." does not end it), at most limit characters, cut at a word."""
+    import re
+    text = (text or '').strip()
+    match = re.search(r'\.\s+(?=[A-Z`"(])', text)
+    head = text[:match.start()] if match else text.rstrip('.')
+    if len(head) > limit:
+        head = head[:limit].rsplit(' ', 1)[0].rstrip(',;:') + '...'
+    return head
+
+
 def catalog_summary(tool):
-    result = {'name': tool.name, 'description': tool.description.split('.')[0]}
+    result = {'name': tool.name, 'description': first_sentence(tool.description)}
     entry = (tool.meta or {}).get(DEPRECATION_META_KEY)
     if entry:
         result.update(deprecated=True, replacements=entry['replacements'])

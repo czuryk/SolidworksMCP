@@ -2,6 +2,7 @@
 
 import ctypes
 import os
+import time
 from ctypes import wintypes
 
 
@@ -148,6 +149,48 @@ MEMORY_GROWTH_GB = 6.           # ...or grew this much since this MCP process fi
 MEMORY_REBUILD_GROWTH_MB = 4096.  # ...or this much during one build (a new 300-component car took 2.3 GB).
 _baseline = {}                  # SolidWorks pid -> private bytes first seen by this process.
 _mark = {}                      # 'bytes', 'at': private bytes at the start of the current build.
+# An open document is not a leak. Measured 06.12.2026 (SW2026 SP2.1, 64 GB RAM): seven small
+# open documents held 5.9-6.4 GB, 2.2 GB after six were closed: about 0.6 GB each.
+MEMORY_PER_DOCUMENT_GB = .6
+_documents = {}                 # 'count', 'at': open documents of SolidWorks, read on the STA (GetDocumentCount).
+
+
+DOCUMENT_PATHS_LIMIT = 20       # Paths of at most this many open documents are kept (R1 reopens them).
+
+
+def note_documents(app):
+    """Read the open documents of SolidWorks on the STA (the one COM reader of this module) and keep their count
+    for the COM-free memory readers, and the paths of the saved ones and of the active one for a forced restart
+    (R1), which cannot ask a SolidWorks that stopped answering."""
+    from .com_utils import com_get
+    try:
+        # A property on the dynamic dispatch of SW2026 (an int), a method on a typed wrapper: com_get reads both
+        # (6.45.0rc8 through MCP: app.GetDocumentCount() raised, so the count never reached the memory state).
+        count = int(com_get(app, 'GetDocumentCount'))
+    except Exception:
+        return None
+    _documents.update(count=count, at=time.time())
+    if count <= DOCUMENT_PATHS_LIMIT:
+        try:
+            paths = [str(com_get(doc, 'GetPathName', default='') or '')
+                     for doc in list(com_get(app, 'GetDocuments', default=None) or [])]
+            active = com_get(app, 'ActiveDoc', default=None)
+            _documents.update(paths=[path for path in paths if path],
+                              active=(str(com_get(active, 'GetPathName', default='') or '') or None)
+                              if active is not None else None)
+        except Exception:
+            pass
+    return count
+
+
+def known_documents():
+    """The saved documents and the active one last seen open ({'paths': [...], 'active': path}); R1."""
+    return {'paths': list(_documents.get('paths') or []), 'active': _documents.get('active')}
+
+
+def forget_documents():
+    """A restarted SolidWorks has none of the documents counted before."""
+    _documents.clear()
 
 
 def mark_memory():
@@ -160,14 +203,18 @@ def mark_memory():
     return total
 
 
-def solidworks_memory():
+def solidworks_memory(app=None):
     """Memory pressure of the running SolidWorks; a COM-free health signal.
 
     Thresholds: commit headroom, an absolute size, a share of the physical memory, the growth since
     this MCP process first saw the SolidWorks process and the growth during the current build
     (after mark_memory). SOLIDWORKS_MCP_MEMORY_RAM_SHARE, SOLIDWORKS_MCP_MEMORY_GROWTH_GB and
-    SOLIDWORKS_MCP_MEMORY_REBUILD_GROWTH_MB override the defaults.
+    SOLIDWORKS_MCP_MEMORY_REBUILD_GROWTH_MB override the defaults. app (on the STA only): count the
+    open documents first; the growth they explain (SOLIDWORKS_MCP_MEMORY_PER_DOCUMENT_GB each, 0.6) is
+    not a growth warning (R10), and the action names them.
     """
+    if app is not None:
+        note_documents(app)
     try:
         processes = solidworks_processes()
     except OSError:
@@ -181,6 +228,10 @@ def solidworks_memory():
     growth = total - sum(_baseline.get(p['pid'], v) for p, v in zip(processes, private))
     state = {'solidworks_private_gb': round(total / 2**30, 2),
              'growth_since_start_gb': round(growth / 2**30, 2)}
+    documents = _documents.get('count')
+    per_document = _setting('SOLIDWORKS_MCP_MEMORY_PER_DOCUMENT_GB', MEMORY_PER_DOCUMENT_GB)
+    if documents is not None:
+        state['open_documents'] = documents
     if _mark.get('bytes') is not None:
         state['growth_this_build_mb'] = round((total - _mark['bytes']) / 2**20)
     ram = physical_memory()
@@ -197,7 +248,10 @@ def solidworks_memory():
         reasons.append('absolute')
     if ram and total > _setting('SOLIDWORKS_MCP_MEMORY_RAM_SHARE', MEMORY_RAM_SHARE) * ram:
         reasons.append('share_of_physical')
-    if growth > _setting('SOLIDWORKS_MCP_MEMORY_GROWTH_GB', MEMORY_GROWTH_GB) * 2**30:
+    # Open documents explain part of the growth (all open ones are counted: the share of those already open at the
+    # baseline is not known, and the absolute, physical and commit thresholds still catch real pressure).
+    explained = (documents or 0) * per_document * 2**30
+    if growth - explained > _setting('SOLIDWORKS_MCP_MEMORY_GROWTH_GB', MEMORY_GROWTH_GB) * 2**30:
         reasons.append('growth_since_start')
     if state.get('growth_this_build_mb', 0) > _setting('SOLIDWORKS_MCP_MEMORY_REBUILD_GROWTH_MB',
                                                         MEMORY_REBUILD_GROWTH_MB):
@@ -205,9 +259,17 @@ def solidworks_memory():
     if reasons:
         state['warning'] = 'SOLIDWORKS_MEMORY_HIGH'
         state['reasons'] = reasons
-        state['action'] = ('SolidWorks holds a lot of committed memory after many rebuilds and will soon show a '
-                           'low-memory dialog. Save, then run expert_tools restart_solidworks before more builds '
-                           '(SOLIDWORKS_MCP_AUTO_RESTART_ABOVE_GB restarts it between builds automatically).')
+        if documents and documents > 1:
+            state['action'] = (f'SolidWorks holds {documents} open documents (about {per_document:g} GB each) and a '
+                               'lot of committed memory: close the documents not needed (expert_tools '
+                               'close_document) first; if it stays high, run expert_tools restart_solidworks with '
+                               'save_unsaved=true (saves the open documents and opens them again) before more '
+                               'builds.')
+        else:
+            state['action'] = ('SolidWorks holds a lot of committed memory and will soon show a low-memory dialog. '
+                               'Run expert_tools restart_solidworks with save_unsaved=true (saves the open documents '
+                               'and opens them again) before more builds (SOLIDWORKS_MCP_AUTO_RESTART_ABOVE_GB '
+                               'restarts it between builds automatically).')
     return state
 
 

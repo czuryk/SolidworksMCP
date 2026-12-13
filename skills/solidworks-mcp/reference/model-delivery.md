@@ -5,16 +5,44 @@ revision and a **new absolute directory**; `replace=true` atomically replaces a
 directory that holds only an earlier `export_model` delivery (any other existing
 directory is refused). Bodies are written as `stl/<BodyName>.stl`, so file names
 do not change when a rebuild reorders the bodies. The source must be saved, clean,
-rebuilt and have all 1–64 solid bodies visible. Optional `expected_bodies` guards
+rebuilt and have all 1–64 solid bodies visible; a part of more than 64 bodies needs
+`max_bodies` (up to 1000, 6.46.0rc27: 70 bodies in 6.7 s). Optional `expected_bodies` guards
 the exact body-name set. The tool preserves source bytes and publishes native
 SLDPRT, STEP, one STL per body and a manifest only after structural acceptance.
 Default tessellation deviation is 0.02 mm; choose a different value for a concrete
-requirement, not as a response to every visual discrepancy. On a 297-component,
-four-body part the export takes about 60 s, most of it writing the STL: the call
-answers `RUNNING` and `wait_operation` returns the result. The kernel and feature
+requirement, not as a response to every visual discrepancy. With the part open and
+read before, a 46-body figure exports in about 28 s and a 29-body car in 17 s
+(6.34.0rc1); the 6.33 per-facet reader took 157 s and 64 s. With a long-wait
+client (Kiro, Claude Code) the call returns the result; through the desktop bridge
+it answers `RUNNING` and `wait_operation` returns the result. The kernel and feature
 check is cached per revision (`preflight_cache`: hit after
 `inspect_model(precision="delivery")` of the same revision, partial after an edit
 that left some bodies unchanged).
+
+## How the STL is made
+
+- **Writer.** One silent `SaveAs` of the whole part to a temporary 3MF: SolidWorks
+  tessellates every visible body with the STL tolerances (`deviation_mm`, 10°) and
+  writes each as its own mesh object in model coordinates. An object belongs to a
+  body when its box fits the body's exact extents and its volume is within 2 %.
+- **Fallback.** A body without a fitting object (identical bodies in one place,
+  for example) is saved as STL from all its faces. Bodies are never selected
+  themselves: a selected body lost faces or came out empty on SW2026.
+- **Retries.** A mesh that fails the strict checks is written again from the faces
+  with the same tolerances, then with 0.6× the deviation and 7°, then 1.6× and 12°;
+  the export refuses the body only when all fail. `stl_attempts` in the manifest
+  lists every attempt.
+- **Facets.** The 10° angle limit applies, so a mesh has up to three times the
+  facets of 6.33 at the same deviation. SolidWorks rounds the deviation up to its
+  own grid (0.02 mm reads 0.020015 mm); the manifest keeps the values read back.
+- **Options and selection.** The STL and 3MF options (Tools > Options > Export)
+  are journaled on disk before they change and restored afterwards; the user's
+  selection is recorded and selected again, whatever the outcome.
+- **Answer.** `stl_batch` (seconds of the 3MF, matched, unmatched and ambiguous
+  bodies) and per file `stl_sec` and `retessellated`; per file in the manifest
+  `tessellation.selection` is `batch` (from the 3MF) or `faces` with its reason.
+  `inspect_model(precision="tessellation")` checks the same meshes before an
+  export.
 
 ## What acceptance means
 
@@ -36,8 +64,9 @@ clearance, and a positive surface distance can coexist with solid containment.
 
 ## Failed STL validation
 
-Strict raw tessellation is the default (`mesh_cleanup="none"`). A failure preserves
-the source and does not publish a partial delivery. Optional
+Strict raw tessellation is the default (`mesh_cleanup="none"`). A body is refused
+only after the retries above. A failure preserves the source and does not publish a
+partial delivery. Optional
 `diagnostics_directory` must also be a new absolute directory; it retains the raw
 rejected mesh and bounded facet diagnostics separately from delivery.
 

@@ -1,4 +1,5 @@
 """Saved edits remain successful when optional post-commit reads fail."""
+import os
 import tempfile
 import unittest
 from contextlib import ExitStack, nullcontext
@@ -10,6 +11,11 @@ from solidworks_mcp.automation import SolidWorksAutomation
 from solidworks_mcp.shape_program import run_program
 from solidworks_mcp.shape_program import ProgramError
 from solidworks_mcp.automation.com_utils import command_scope
+
+# Tests never restart SolidWorks: an edit or create here runs the memory guard of shape builds
+# (shape_service.prepare_build_memory) on a real SolidWorksAutomation, the guard reads the real SolidWorks process,
+# and with SolidWorks above 10 GB the full suite restarted it (13.12.2026; test_memory_documents.SuiteRestartTests).
+os.environ['SOLIDWORKS_MCP_AUTO_RESTART_ABOVE_GB'] = 'off'
 
 
 MODULE = 'solidworks_mcp.automation.shape_service.'
@@ -76,16 +82,29 @@ class ShapeServiceCommitTests(unittest.TestCase):
         self._check_commit_failure('parameters')
 
     def test_mutation_scope_restores_owner_before_save_or_rollback(self):
+        class CountingApp:
+            """CommandInProgress as SolidWorks keeps it: True adds one, False removes one."""
+            def __init__(self, doc, count):
+                self.ActiveDoc, self.count, self.CloseDoc = doc, count, Mock()
+            @property
+            def CommandInProgress(self):
+                return self.count > 0
+            @CommandInProgress.setter
+            def CommandInProgress(self, value):
+                self.count = self.count + 1 if value else max(0, self.count - 1)
         for previous in (False,True):
             for failed in (False,True):
                 with self.subTest(previous=previous,failed=failed), tempfile.TemporaryDirectory() as directory, ExitStack() as stack:
                     path=Path(directory)/'part.SLDPRT';path.write_bytes(b'original')
                     sw=SolidWorksAutomation();doc=SimpleNamespace(GetSaveFlag=False)
-                    app=SimpleNamespace(ActiveDoc=doc,CommandInProgress=previous,CloseDoc=Mock())
+                    # previous=True: another client counts a command in progress; ours must not change it.
+                    app=CountingApp(doc, 1 if previous else 0)
                     sw._sw_app=app
                     code='model.dome("Cap",4,2)'
                     record={'source':code,'program':run_program(code),'native':{'document':str(path)}}
                     stack.enter_context(patch(MODULE+'command_scope',command_scope))
+                    # A failed edit keeps its checkpoint for recovery: keep it in this test's folder.
+                    stack.enter_context(patch(MODULE+'tempfile.gettempdir',return_value=directory))
                     stack.enter_context(patch('solidworks_mcp.automation.com_utils.typed',side_effect=lambda obj,interface:obj))
                     for name,value in [('get_active_doc',(doc,None)),('_get_doc_path',str(path)),('_get_doc_title','part'),('ui_preflight',None)]:
                         stack.enter_context(patch.object(sw,name,return_value=value))

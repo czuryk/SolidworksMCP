@@ -18,13 +18,15 @@ import time
 
 import numpy as np
 
+from .shape_freeform import SHEET_KINDS
 from .shape_program import AXES, CROSS_AXES
 
 try:
-    from manifold3d import CrossSection, Manifold, OpType
+    from manifold3d import CrossSection, JoinType, Manifold, OpType
 except ImportError:      # pragma: no cover - optional dependency
     Manifold = None
 
+CUT_MARGIN = 1e-5        # mm: a straight cut tool is this much wider than its outline and starts this far behind it.
 SEGMENTS = 64            # Segments of a full circle; a multiple of 4 keeps the axis extremes as vertices.
 ARC_STEPS = 16           # Segments of a quarter arc of a rounded rectangle.
 SOLID_TIME_BUDGET = 60.  # Seconds for all draft solids of one program; later nodes fall back to estimates.
@@ -145,11 +147,18 @@ def primitive_solid(node):
         return _profile_solid(g['points'], PRISM_FRAMES[axis], g['center'], extrude=g['depth'])
     if kind == 'sectioned_solid':
         axis = g.get('axis', 'Y')
-        from .shape_draft import _axis_base
+        from .shape_draft import _axis_base, draft_sections
         start, ca, cb = _axis_base(g, axis)
-        from .shape_draft import _offset
-        rings = [_ellipse(axis, start + s[0], ca + _offset(s, 3), cb + _offset(s, 4), s[1], s[2], SEGMENTS)
-                 for s in g['sections']]
+        rows = draft_sections(g)
+        rings = [_ellipse(axis, start + h, ca + oa, cb + ob, ra, rb, SEGMENTS) for h, ra, rb, oa, ob in rows]
+        if len(rows) > len(g['sections']):
+            # A smooth loft: one closed mesh through its rings (the hull chain of many rings is slower).
+            angles = np.linspace(0, 2 * math.pi, SEGMENTS, endpoint=False)
+            outlines = [np.column_stack([oa + ra * np.cos(angles), ob + rb * np.sin(angles)])
+                        for _, ra, rb, oa, ob in rows]
+            solid = ruled_loft(rings, outlines)
+            if solid is not None:
+                return solid
         return _hull_chain(rings)
     if kind in {'tube', 'variable_tube'}:
         radii = [g['radius']] if kind == 'tube' else list(g['radii'])
@@ -275,6 +284,143 @@ def derived_solid(node, solids):
     return None
 
 
+def _trimesh(solid):
+    import trimesh
+    vertices, triangles, _ = mesh_arrays(solid)
+    return trimesh.Trimesh(vertices, triangles, process=False)
+
+
+def extrude_tool(plan, outline, start, length):
+    """The solid an extrude adds or takes away: its outline swept length mm along the direction from start mm,
+    drafted (holes shrink as the region grows), or None when the draft turns an edge over."""
+    from .shape_freeform import contour_ring, draft_rate, extrude_contours, to_plane
+    frame, sign = outline['frame'], plan['sign']
+    contours = extrude_contours(outline)
+    if not draft_rate(plan):
+        # A right-handed local frame with z along the direction: (x, sign y, sign n); v becomes sign v.
+        matrix = np.column_stack([frame['x_axis'], np.asarray(frame['y_axis']) * sign,
+                                  np.asarray(frame['normal']) * sign])
+        polygons = []
+        for contour in contours:
+            points = np.array([(u, sign * v) for u, v in contour['points']], float)
+            area = np.sum(points[:, 0] * np.roll(points[:, 1], -1) - np.roll(points[:, 0], -1) * points[:, 1])
+            polygons.append(points if (area > 0) != contour['hole'] else points[::-1])
+        section = CrossSection(polygons)
+        if plan['operation'] == 'cut':
+            # A cut from a copy of the outline of the body it cuts (the inlay from its blank) has the walls and
+            # the start face of that body: the mesh Boolean of coincident faces leaves fins of no volume that
+            # spoil the extents. CUT_MARGIN is far below the draft resolution.
+            section = section.offset(CUT_MARGIN, JoinType.Miter)
+            start, length = start - CUT_MARGIN, length + CUT_MARGIN
+        solid = section.extrude(length).translate((0., 0., start))
+        return solid.transform(_affine(matrix, frame['origin']))
+    parts = {False: [], True: []}
+    for contour in contours:
+        # Holes reach a little past both caps, so that no face of the difference is coplanar.
+        margin = .01 if contour['hole'] else 0.
+        stations = (start - margin, start + length + margin)
+        rings = [contour_ring(outline, plan, contour, w) for w in stations]
+        if any(ring is None for ring in rings):
+            return None
+        flat = [[to_plane(frame, p)[:2] for p in ring] for ring in rings]
+        part = ruled_loft([np.asarray(ring, float) for ring in rings], flat)
+        if part is None:
+            return None
+        parts[contour['hole']].append(part)
+    solid = Manifold.batch_boolean(parts[False], OpType.Add) if len(parts[False]) > 1 else parts[False][0]
+    if parts[True]:
+        holes = Manifold.batch_boolean(parts[True], OpType.Add) if len(parts[True]) > 1 else parts[True][0]
+        solid = solid - holes
+    return solid
+
+
+def extrude_solid(node, plans, solids, register=lambda tool: tool):
+    """(solid, estimated) of an extrude: exact for blind, mid_plane and through_all; an estimate from rays
+    against the draft solids for the ends that stop at native geometry. register(tool) returns the tool as the
+    mesh identity of this component (its faces name it).
+
+    up_to_next as SolidWorks does it (SW2026 SP2.1): a boss runs up to the first face of any body it meets, a cut
+    through the first body it meets (in scope or not), from where it enters to where it leaves."""
+    from .shape_freeform import ESTIMATED_ENDS, extrude_reach, mesh_hits, profile_samples
+    name = node['id']
+    plan = plans[name]
+    outline = plans[plan['profile']]
+    end = plan['end']
+    kind = end['type']
+    scope = [solids.get(key) for key in plan['scope']]
+    if any(item is None for item in scope):
+        return None, True
+    start, length, target = 0., None, None
+    if kind == 'blind':
+        length = plan['depth']
+    elif kind == 'mid_plane':
+        start, length = -plan['depth'] / 2, plan['depth']
+    elif kind == 'through_all':
+        boxes = [solid_bounds(item) for item in scope]
+        length = extrude_reach(plan, outline, [box for box in boxes if box is not None]) + 1.
+    else:
+        if kind == 'up_to_body':
+            target = solids.get(end['body'])
+        elif kind in ('up_to_face', 'offset_from_face'):
+            target = solids.get(end['face']['host'])
+        else:
+            from .shape_freeform import in_path
+            others = [solids.get(key) for key in end.get('next') or []]
+            if not others or any(item is None for item in others):
+                return None, True
+            # Only the bodies the swept outline can meet are united (every earlier body is an input).
+            others = [item for item in others if not item.is_empty() and in_path(plan, outline, solid_bounds(item))]
+            if not others:
+                return None, True
+            target = Manifold.batch_boolean(others, OpType.Add) if len(others) > 1 else others[0]
+        if target is None or target.is_empty():
+            return None, True
+        samples = profile_samples(outline) + [plan['interior']]
+        mesh = _trimesh(target)
+        through = kind == 'up_to_next' and plan['operation'] == 'cut'
+        hits = [t for t in mesh_hits(mesh, samples, plan['direction'], 'exit' if through else 'first')
+                if t is not None]
+        box = solid_bounds(target)
+        length = max(hits) if hits else extrude_reach(plan, outline, [box] if box else [])
+        if kind == 'offset_from_face':
+            length -= end['distance']
+        length = max(length, .01)
+    tool = extrude_tool(plan, outline, start, length)
+    if tool is None:
+        return None, True
+    tool = register(tool)
+    if target is not None and (kind in ('up_to_body', 'up_to_face') or
+                               (kind == 'up_to_next' and plan['operation'] != 'cut')):
+        # The end follows the target: what lies inside it is not part of the extrude.
+        tool = tool - target
+    elif target is not None and kind == 'offset_from_face':
+        # The end is the face moved along the extrude by the distance (translate; a true offset surface is close
+        # to it on a smooth face): the target moved the same way is not part of the extrude.
+        shift = -end['distance'] * np.asarray(plan['direction'], float)
+        tool = tool - target.translate(tuple(float(v) for v in shift))
+    if plan['operation'] == 'new':
+        solid = tool
+    else:
+        base = Manifold.batch_boolean(scope, OpType.Add) if len(scope) > 1 else scope[0]
+        solid = base - tool if plan['operation'] == 'cut' else base + tool
+    return solid, kind in ESTIMATED_ENDS
+
+
+def extrude_pieces(plan, outline, length=None):
+    """Convex pieces of an extrude without manifold3d: its drafted rings at both ends (an upper bound)."""
+    from .shape_freeform import contour_ring, extrude_contours
+    start = -plan['depth'] / 2 if plan['end']['type'] == 'mid_plane' else 0.
+    length = plan['depth'] if length is None else length
+    pieces = []
+    for contour in extrude_contours(outline):
+        if contour['hole']:
+            continue
+        rings = [contour_ring(outline, plan, contour, w) for w in (start, start + length)]
+        if all(ring is not None for ring in rings):
+            pieces.append(np.vstack([np.asarray(ring, float) for ring in rings]))
+    return pieces
+
+
 def mesh_arrays(solid):
     """(vertices (N, 3), triangle indices (M, 3), original id per triangle) of a solid."""
     mesh = solid.to_mesh()
@@ -393,6 +539,17 @@ class DraftSolids:
         self.started = time.monotonic()
         self.timed_out = False
         self.budget = SOLID_TIME_BUDGET if time_budget is None else float(time_budget)
+        self.plans = {}           # freeform plans (planes, outlines, extrudes, surfaces) by component
+        self.estimated = set()    # extrudes and surfaces whose draft is an estimate
+        self.sheets = {}          # surface component -> (vertices, faces) of its open draft mesh
+        self.meshes = {}          # knit -> its welded mesh when it does not close into a solid
+        self.errors = {}          # component -> {code, details} of a domain error raised by its draft
+
+    def _register(self, name, solid):
+        solid = solid.as_original()
+        self.owners[int(solid.original_id())] = name
+        self.primitives[name] = solid
+        return solid
 
     def add(self, node):
         name = node['id']
@@ -402,25 +559,81 @@ class DraftSolids:
             self.timed_out = True
             return None
         try:
-            solid = primitive_solid(node)
-            if solid is not None:
-                solid = solid.as_original()
-                self.owners[int(solid.original_id())] = name
-                self.primitives[name] = solid
-            else:
-                solid = derived_solid(node, self.solids)
-                if solid is not None and node['kind'] == 'combine' and node['geometry']['operation'] == 'difference':
-                    for skin in thin_skins(node, self.solids, solid, self.owners, self.primitives):
+            if node['kind'] == 'extrude':
+                plan = self.plans[name]
+                tools = []
+                solid, estimated = extrude_solid(node, self.plans, self.solids,
+                                                 lambda tool: tools.append(self._register(name, tool)) or tools[-1])
+                if estimated or solid is None:
+                    self.estimated.add(name)
+                if solid is not None and tools and plan['operation'] == 'cut':
+                    # A cut is a difference of its scope and its tool: the same thin-skin check.
+                    scope = [self.solids[key] for key in plan['scope']]
+                    base = Manifold.batch_boolean(scope, OpType.Add) if len(scope) > 1 else scope[0]
+                    pseudo = {'id': name, 'geometry': {'seeds': [plan['scope'][0], name]}}
+                    for skin in thin_skins(pseudo, {plan['scope'][0]: base, name: tools[0]}, solid, self.owners,
+                                           self.primitives):
                         self.skins.append({**skin, 'cut': name})
-                elif solid is not None and node['kind'] == 'combine':
-                    self._contacts(node)
+            elif node['kind'] == 'groove':
+                # The tube of a groove is far below the draft resolution: the host solid stands for it (estimated).
+                solid = self.solids.get(self.plans[name]['host'])
+                self.estimated.add(name)
+            elif node['kind'] in SHEET_KINDS or (node['kind'] == 'mirror' and (node['geometry'].get('seeds') or [None])[0]
+                                                 in self.sheets):
+                solid = self._sheet(node)
+            else:
+                solid = self._other(node)
         except Exception as exc:     # A draft defect must never fail a valid program.
             self.failed[name] = f'{type(exc).__name__}: {exc}'
+            if getattr(exc, 'code', None):
+                # A predicted native refusal (a cap on a loop that is not planar) becomes a warning.
+                self.errors[name] = {'code': exc.code, **(getattr(exc, 'details', None) or {})}
             solid = None
-        if solid is not None and solid.is_empty() and node['kind'] not in {'combine'}:
+        if solid is not None and solid.is_empty() and node['kind'] not in {'combine', 'extrude'}:
             solid = None
         if solid is not None:
             self.solids[name] = solid
+        return solid
+
+    def _sheet(self, node):
+        """Draft of a surface component: its open mesh in self.sheets, or the solid of a knit, thicken or cut."""
+        from .shape_sheets import draft_sheet, mirror_sheet
+        name, kind, g = node['id'], node['kind'], node['geometry']
+        seeds = g.get('seeds') or []
+        if kind == 'mirror':
+            parts = [mirror_sheet(self.sheets[key], g['plane']) for key in seeds if key in self.sheets]
+            offsets = np.cumsum([0] + [len(part[0]) for part in parts[:-1]])
+            self.sheets[name] = (np.vstack([part[0] for part in parts]),
+                                 np.vstack([part[1] + offset for part, offset in zip(parts, offsets)]))
+            if any(key in self.estimated for key in seeds):
+                self.estimated.add(name)
+            return None
+        items = {key: {'sheet': self.sheets.get(key), 'solid': self.solids.get(key),
+                       'estimated': key in self.estimated} for key in seeds}
+        draft = draft_sheet(kind, name, self.plans[name], self.plans, items)
+        if draft.get('estimated'):
+            self.estimated.add(name)
+        if draft.get('sheet') is not None:
+            self.sheets[name] = draft['sheet']
+        if draft.get('mesh') is not None and draft.get('solid') is None:
+            self.meshes[name] = draft['mesh']
+        solid = draft.get('solid')
+        if solid is not None and kind in ('knit', 'thicken'):
+            solid = self._register(name, solid)
+        return solid
+
+    def _other(self, node):
+        """Draft solid of a primitive or of a component built from other components."""
+        name = node['id']
+        solid = primitive_solid(node)
+        if solid is not None:
+            return self._register(name, solid)
+        solid = derived_solid(node, self.solids)
+        if solid is not None and node['kind'] == 'combine' and node['geometry']['operation'] == 'difference':
+            for skin in thin_skins(node, self.solids, solid, self.owners, self.primitives):
+                self.skins.append({**skin, 'cut': name})
+        elif solid is not None and node['kind'] == 'combine':
+            self._contacts(node)
         return solid
 
     def _contacts(self, node):

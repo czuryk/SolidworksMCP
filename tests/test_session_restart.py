@@ -11,12 +11,28 @@ from solidworks_mcp import server
 from solidworks_mcp.automation import SolidWorksAutomation
 from solidworks_mcp.automation.runtime import atomic_json_write
 from solidworks_mcp.automation.sta_executor import StaExecutor
+import os
+
+# R5: tests never read the session lease a running server keeps in %LOCALAPPDATA% (a live lease skipped the
+# automatic restart and refused restart_solidworks in these tests).
+os.environ.setdefault('SOLIDWORKS_MCP_OWNER_FILE',
+                      os.path.join(tempfile.mkdtemp(prefix='sw-mcp-tests-'), 'session-owner.json'))
 
 MODULE = 'solidworks_mcp.automation.session_restart.'
 
 
 def ok(**data):
     return {'success': True, 'message': 'test', 'error_code': 0, 'error_name': 'swSuccess', 'data': data}
+
+
+class SaveableDoc(SimpleNamespace):
+    """IModelDoc2 double: the dynamic Save3(options, errors, warnings); a document that saves clears its flag."""
+
+    def Save3(self, options, errors, warnings):
+        self.calls.append(options)
+        if self.saves:
+            self.GetSaveFlag = False
+        return self.saves
 
 
 class RestartTests(unittest.TestCase):
@@ -102,6 +118,147 @@ class RestartTests(unittest.TestCase):
         self.assertEqual(result['data']['error']['code'], 'SOLIDWORKS_EXIT_TIMEOUT')
         self.assertEqual(self.started, [])
 
+    def reopen(self, **kwargs):
+        """restart_solidworks with reopen, the files present; (result, opened paths, activated paths)."""
+        opened, activated = [], []
+        by_path = {doc.path: doc for doc in (self.saved, self.dirty, self.second)}
+
+        def open_document(path, options=0):
+            opened.append((path, options))
+            self.app.ActiveDoc = by_path[path]
+            return ok()
+        with patch(MODULE + 'os.path.isfile', side_effect=lambda path: path in by_path), \
+                patch.object(self.sw, 'open_document', side_effect=open_document), \
+                patch('solidworks_mcp.automation.shape_parametric.read_record', return_value=None), \
+                patch('solidworks_mcp.automation.shape_observation.document_revision',
+                      side_effect=lambda doc, record=None: 'rev-' + doc.title), \
+                patch('solidworks_mcp.automation.shape_observation.activate_target',
+                      side_effect=lambda automation, path: activated.append(path)):
+            result = self.sw.restart_solidworks(exit_timeout_sec=1, startup_timeout_sec=1, **kwargs)
+        return result, opened, activated
+
+    def test_documents_open_again_in_order_and_the_active_one_is_active(self):
+        # B4: two saved parts, the first active; the restart opens both again, silently, and activates the first.
+        self.second = SimpleNamespace(title='Wheel.SLDPRT', path='C:\\work\\Wheel.SLDPRT', GetSaveFlag=False)
+        self.documents = [self.saved, self.second]
+        self.app.ActiveDoc = self.saved
+        result, opened, activated = self.reopen(reopen=True)
+        self.assertTrue(result['success'], result)
+        self.assertEqual(opened, [(self.saved.path, 1), (self.second.path, 1)])
+        self.assertEqual(activated, [self.saved.path])
+        data = result['data']
+        self.assertEqual(data['reopened'], [{'title': 'Saved.SLDPRT', 'path': self.saved.path,
+                                             'revision': 'rev-Saved.SLDPRT'},
+                                            {'title': 'Wheel.SLDPRT', 'path': self.second.path,
+                                             'revision': 'rev-Wheel.SLDPRT'}])
+        self.assertEqual(data['active_document'], self.saved.path)
+        self.assertIn('2 of 2 documents open again', result['message'])
+
+    def test_a_discarded_untitled_document_cannot_come_back(self):
+        self.second = SimpleNamespace(title='Wheel.SLDPRT', path='C:\\work\\Wheel.SLDPRT', GetSaveFlag=False)
+        self.documents = [self.saved, self.untitled, self.dirty]
+        self.app.ActiveDoc = self.untitled
+        result, opened, activated = self.reopen(reopen=True, discard_unsaved=True)
+        self.assertTrue(result['success'], result)
+        # The discarded part with a file comes back as last saved; the untitled one cannot.
+        self.assertEqual([path for path, _ in opened], [self.saved.path, self.dirty.path])
+        self.assertEqual(result['data']['not_reopened'], [{'title': 'Part7', 'reason': 'never saved'}])
+        self.assertIsNone(result['data']['active_document'])
+        self.assertEqual(activated, [])
+
+    def writable(self, title, path, saves=True):
+        """An unsaved document with a file; Save3 clears its save flag when saves is true."""
+        doc = SaveableDoc(title=title, path=path, GetSaveFlag=True, saves=saves, calls=[])
+        return doc
+
+    def test_save_unsaved_saves_the_documents_with_a_file_then_restarts(self):
+        # B4 save_unsaved: the unsaved part is written to its own file first, so nothing is lost.
+        dirty = self.writable('Foreign.SLDPRT', 'C:\\other\\Foreign.SLDPRT')
+        self.documents = [self.saved, dirty]
+        result = self.sw.restart_solidworks(save_unsaved=True, exit_timeout_sec=1, startup_timeout_sec=1)
+        self.assertTrue(result['success'], result)
+        data = result['data']
+        self.assertEqual(data['saved_before_restart'], [{'title': 'Foreign.SLDPRT', 'path': dirty.path,
+                                                         'method': 'Save3(dynamic)'}])
+        self.assertEqual(len(dirty.calls), 1)
+        self.assertEqual(data['discarded_unsaved'], [])
+        self.assertFalse(any(d['unsaved'] for d in data['closed_documents']))
+        self.app.ExitApp.assert_called_once()
+
+    def test_a_document_that_does_not_save_stops_the_restart(self):
+        stuck = self.writable('ReadOnly.SLDPRT', 'C:\\other\\ReadOnly.SLDPRT', saves=False)
+        self.documents = [self.saved, stuck]
+        for discard in (False, True):
+            result = self.sw.restart_solidworks(save_unsaved=True, discard_unsaved=discard,
+                                                exit_timeout_sec=1, startup_timeout_sec=1)
+            error = result['data']['error']
+            self.assertEqual(error['code'], 'SAVE_BEFORE_RESTART_FAILED')
+            self.assertEqual([d['title'] for d in error['details']['save_failed']], ['ReadOnly.SLDPRT'])
+            self.assertFalse(error['details']['restarted'])
+        self.app.ExitApp.assert_not_called()
+        self.app.CloseAllDocuments.assert_not_called()
+        self.assertTrue(self.alive)
+
+    def test_a_document_never_saved_still_needs_discard(self):
+        dirty = self.writable('Foreign.SLDPRT', 'C:\\other\\Foreign.SLDPRT')
+        self.documents = [self.saved, dirty, self.untitled]
+        result = self.sw.restart_solidworks(save_unsaved=True, exit_timeout_sec=1, startup_timeout_sec=1)
+        error = result['data']['error']
+        self.assertEqual(error['code'], 'UNSAVED_DOCUMENTS')
+        self.assertIn('never saved', error['message'])
+        self.assertEqual([d['title'] for d in error['details']['unsaved_documents']], ['Part7'])
+        self.assertEqual([d['title'] for d in error['details']['saved_before_restart']], ['Foreign.SLDPRT'])
+        self.app.ExitApp.assert_not_called()
+        # With discard as well: the part with a file is saved, the untitled one is dropped.
+        result = self.sw.restart_solidworks(save_unsaved=True, discard_unsaved=True, exit_timeout_sec=1,
+                                            startup_timeout_sec=1)
+        self.assertTrue(result['success'], result)
+        self.assertEqual([d['title'] for d in result['data']['discarded_unsaved']], ['Part7'])
+        self.assertEqual(result['data']['saved_before_restart'], [])     # saved by the refused call already
+
+    def test_the_refusal_recommends_saving(self):
+        from solidworks_mcp.error_actions import attach_recovery
+        self.documents = [self.saved, self.dirty, self.untitled]
+        result = attach_recovery('restart_solidworks', {'reopen': True},
+                                 self.sw.restart_solidworks(exit_timeout_sec=1, startup_timeout_sec=1))
+        self.assertIn('save_unsaved=true', result['data']['error']['message'])
+        action, = result['data']['error']['recommended_actions']
+        self.assertEqual(action['arguments'], {'action': 'call', 'name': 'restart_solidworks',
+                                               'arguments': {'save_unsaved': True, 'reopen': True}})
+        self.assertIn('Part7 never saved', action['why'])
+        self.documents = [self.saved, self.untitled]
+        alone = attach_recovery('restart_solidworks', {},
+                                self.sw.restart_solidworks(exit_timeout_sec=1, startup_timeout_sec=1))
+        self.assertEqual(alone['data']['error']['recommended_actions'], [])
+
+    def test_without_reopen_solidworks_stays_empty(self):
+        self.second = SimpleNamespace(title='Wheel.SLDPRT', path='C:\\work\\Wheel.SLDPRT', GetSaveFlag=False)
+        result, opened, _ = self.reopen()
+        self.assertTrue(result['success'], result)
+        self.assertEqual(opened, [])
+        self.assertNotIn('reopened', result['data'])
+        self.assertIn('reopen documents by path', result['data']['next'])
+
+
+class RestartArgumentTests(unittest.TestCase):
+    def test_the_tool_takes_reopen_and_the_scripts_report_memory(self):
+        tools = {tool.name: tool for tool in server._all_tools()}
+        self.assertTrue(tools['restart_solidworks'].inputSchema['properties']['reopen']['default'])
+        self.assertFalse(tools['restart_solidworks'].inputSchema['properties']['save_unsaved']['default'])
+        for bad in ({'reopen': 'yes'}, {'save_unsaved': 1}):
+            answer = asyncio.run(server._dispatch_tool('restart_solidworks', bad))
+            self.assertTrue(answer.isError)
+            self.assertIn('boolean discard_unsaved, save_unsaved and reopen', answer.content[0].text)
+        high = {'solidworks_private_gb': 10.4, 'warning': 'SOLIDWORKS_MEMORY_HIGH', 'reasons': ['absolute'],
+                'action': 'Save, then restart', 'commit_available_gb': 3.0}
+        with patch.object(server, 'solidworks_memory', return_value=high):
+            self.assertEqual(server._memory_brief(), {'solidworks_private_gb': 10.4, 'warning': 'SOLIDWORKS_MEMORY_HIGH',
+                                                      'reasons': ['absolute'], 'action': 'Save, then restart'})
+        with patch.object(server, 'solidworks_memory', return_value={'solidworks_private_gb': 5.9}):
+            self.assertEqual(server._memory_brief(), {'solidworks_private_gb': 5.9})
+        with patch.object(server, 'solidworks_memory', return_value=None):
+            self.assertIsNone(server._memory_brief())
+
 
 class QuarantinedSessionTests(unittest.TestCase):
     """The restart runs in a quarantined session and reconciliation then passes."""
@@ -166,7 +323,8 @@ class QuarantinedSessionTests(unittest.TestCase):
             self.assertEqual(bad.structuredContent['error_name'], 'INVALID_ARGUMENT')
             restart.assert_not_called()
             asyncio.run(server.call_tool('restart_solidworks', {'discard_unsaved': True}))
-            restart.assert_called_once_with(discard_unsaved=True)
+            # B4: the tool reopens the documents unless reopen=false, and saves nothing unless asked.
+            restart.assert_called_once_with(discard_unsaved=True, save_unsaved=False, reopen=True)
 
     def test_mutation_journals_its_checkpoint(self):
         atomic_json_write(self.executor.state_path, {'status': 'COMPLETED', 'operation_id': 'previous'})

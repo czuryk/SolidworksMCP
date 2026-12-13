@@ -20,6 +20,17 @@ from .high_level import HighLevelOperations
 from .shape_service import ShapeProgramOperations
 from .session_restart import SessionRecoveryOperations
 from .presentation import PresentationOperations
+from .checkpoints import CheckpointOperations
+from .feature_health import FeatureHealthOperations
+from .feature_graph import FeatureGraphOperations
+from .feature_tree import FeatureTreeOperations
+from .python_scripts import PythonScriptOperations
+from .colour_rules import ColourRuleOperations
+from .external_refs import ExternalReferenceOperations
+from .assembly_split import AssemblySplitOperations
+from .server_memory import ServerMemoryOperations
+from .session_owner import SessionOwnerOperations
+from .neutral_import import NeutralImportOperations
 
 
 # MoreFeatureOperations precedes FeatureOperations so its improved
@@ -31,7 +42,12 @@ class SolidWorksAutomation(_BaseAutomation, DocumentOperations,
                            SketchOperations, MoreFeatureOperations,
                            FeatureOperations, AdvancedFeatureOperations,
                            BodyOperations, GeometryProbeOperations,
-                           ViewOperations, PresentationOperations):
+                           ViewOperations, PresentationOperations,
+                           CheckpointOperations, FeatureHealthOperations,
+                           FeatureGraphOperations, FeatureTreeOperations, PythonScriptOperations,
+                           ColourRuleOperations,
+                           ExternalReferenceOperations, ServerMemoryOperations, SessionOwnerOperations,
+                           AssemblySplitOperations, NeutralImportOperations):
     """
     Complete SolidWorks automation class
 
@@ -45,6 +61,11 @@ class SolidWorksAutomation(_BaseAutomation, DocumentOperations,
     - GeometryProbe: probe_ray(s), select_face_by_ray, sketch_contour
     - View: take_screenshot, set_view_orientation
     - Presentation: present_model (turntable for screen recording)
+    - Checkpoints: create/list/restore a copy of a part
+    - FeatureHealth: feature_health (errors, broken references, bodies of the tree)
+    - FeatureGraph: delete_features (no cascade, dependents shown first)
+    - FeatureTree: suppress_features, set_sketch_plane, group_features, reorder_feature, rollback_to
+    - NeutralImport: import_file (STEP, IGES, Parasolid as a new part, kernel diagnosis)
 
     Example:
         sw = SolidWorksAutomation()

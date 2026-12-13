@@ -155,7 +155,7 @@ class SolidWorksAutomation:
         """Block mutation when an owned SolidWorks popup is already present."""
         if not mutating:
             return None
-        ui = detect_modal_dialog()
+        ui = self._close_whats_wrong(detect_modal_dialog())
         if ui.get("modal"):
             self._runtime.increment("ui_blocks")
             return self._error(
@@ -169,11 +169,37 @@ class SolidWorksAutomation:
                     "transaction_id": self._runtime.active_transaction_id}})
         return None
 
+    def _close_whats_wrong(self, ui):
+        """A3: What's Wrong alone in the way is closed (rebuild_dialogs.close_whats_wrong).
+
+        The closed windows and the feature errors they listed are kept in _closed_dialogs;
+        the server adds them to the answer of the call.
+        """
+        if not ui.get("modal"):
+            return ui
+        from .rebuild_dialogs import close_whats_wrong
+        closed, ui = close_whats_wrong(ui)
+        if closed:
+            record = {"windows": closed}
+            try:
+                doc = self._sw_app.ActiveDoc if self._sw_app is not None else None
+                if doc is not None:
+                    from .feature_health import feature_health, summary
+                    record["feature_health"] = summary(feature_health(self, doc))
+            except Exception as exc:
+                logger.info("Feature health after What's Wrong unavailable: %s", exc)
+            self._closed_dialogs = (getattr(self, "_closed_dialogs", None) or []) + [record]
+        return ui
+
+    def take_closed_dialogs(self):
+        closed, self._closed_dialogs = getattr(self, "_closed_dialogs", None), None
+        return closed
+
     def ui_postflight(self, tool_name: str, result: Dict,
                       *, mutating: bool = False) -> Dict:
         if not mutating:
             return result
-        ui = detect_modal_dialog()
+        ui = self._close_whats_wrong(detect_modal_dialog())
         if not ui.get("modal"):
             return result
         self._runtime.increment("ui_blocks")
@@ -290,12 +316,14 @@ class SolidWorksAutomation:
 
                 freeze_info = self.ensure_features_not_frozen()
                 modal_info = detect_modal_dialog()
+                recovered = self._recover_preferences()
 
                 return self._result(True, f"Connected to SolidWorks {version}",
                                   SwErrors.swSuccess,
                                   {"version": str(version), "launched": False,
                                    "freeze_bar": freeze_info,
-                                   "modal_dialog": modal_info})
+                                   "modal_dialog": modal_info,
+                                   **({"preference_recovery": recovered} if recovered else {})})
 
             # Step 2: Find SolidWorks executable
             if self._sw_exe_path is None:
@@ -330,11 +358,13 @@ class SolidWorksAutomation:
 
                     logger.info(f"Connected after {elapsed}s")
                     freeze_info = self.ensure_features_not_frozen()
+                    recovered = self._recover_preferences()
                     return self._result(True,
                         f"Launched and connected to SolidWorks {version} (took {elapsed}s)",
                         SwErrors.swSuccess,
                         {"version": str(version), "launched": True,
-                         "startup_time": elapsed, "freeze_bar": freeze_info})
+                         "startup_time": elapsed, "freeze_bar": freeze_info,
+                         **({"preference_recovery": recovered} if recovered else {})})
 
             return self._result(False,
                 f"Timeout after {max_wait}s. Close any dialogs and try again.",
@@ -344,6 +374,29 @@ class SolidWorksAutomation:
             logger.error(f"Connection error: {e}\n{traceback.format_exc()}")
             return self._result(False, f"Connection error: {e}",
                               SwErrors.swConnectionError)
+
+    def _recover_preferences(self):
+        """Restore what an exited client left changed in SolidWorks.
+
+        System options from the export_options journal, and a CommandInProgress count that no
+        scope of this process holds (com_utils.release_command_in_progress).
+        """
+        records = []
+        try:
+            from .export_options import replay_preference_journals
+            records.extend(replay_preference_journals(self._sw_app))
+        except Exception as exc:
+            logger.warning("Preference journal replay failed: %s", exc)
+            records.append({"error": str(exc)})
+        try:
+            from .com_utils import release_command_in_progress
+            released = release_command_in_progress(self._sw_app)
+            if released:
+                logger.warning("Released a CommandInProgress count of %s left by another client", released)
+                records.append({"command_in_progress_released": released})
+        except Exception as exc:
+            logger.warning("CommandInProgress release failed: %s", exc)
+        return records
 
     def disconnect(self) -> Dict:
         """

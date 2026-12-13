@@ -99,6 +99,100 @@ class ResponseSerializationTests(unittest.TestCase):
             callback.assert_called_once()
 
 
+class ImageDeliveryTests(unittest.TestCase):
+    """Views travel as 256 px thumbnails unless the call asks for the
+    full image (return_images="inline") or only paths; every mode returns what it promises."""
+
+    def setUp(self):
+        from PIL import Image
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.path = Path(folder.name) / 'front.png'
+        Image.new('RGB', (1000, 700), (200, 60, 30)).save(self.path)
+        self.result = {'success': True, 'message': 'ok', 'error_code': 0, 'error_name': 'swSuccess',
+                       'data': {'images': [{'view': 'front', 'path': str(self.path)}]}}
+        environment = patch.dict('os.environ', {}, clear=False)
+        environment.start()
+        self.addCleanup(environment.stop)
+        import os
+        for key in ('SOLIDWORKS_MCP_RETURN_IMAGES', 'SOLIDWORKS_MCP_INLINE_IMAGES'):
+            os.environ.pop(key, None)
+
+    def sizes(self, rendered):
+        import base64
+        import io
+        from PIL import Image
+        found = []
+        for item in rendered.content:
+            if getattr(item, 'type', '') == 'image':
+                with Image.open(io.BytesIO(base64.b64decode(item.data))) as img:
+                    found.append(img.size)
+        return found
+
+    def test_every_mode_returns_what_it_promises(self):
+        thumbnails = server._executor_content('compare_mesh', self.result)
+        self.assertEqual(self.sizes(thumbnails), [(256, 179)])
+        self.assertIn('return_images="inline"', thumbnails.structuredContent['data']['image_delivery'])
+        self.assertIn(str(self.path).replace('\\', '\\\\'), thumbnails.content[0].text)
+        inline = server._executor_content('compare_mesh', self.result, 'inline')
+        self.assertEqual(self.sizes(inline), [(1000, 700)])
+        self.assertNotIn('image_delivery', inline.structuredContent['data'])
+        paths = server._executor_content('compare_mesh', self.result, 'paths')
+        self.assertEqual(self.sizes(paths), [])
+        self.assertEqual(paths.structuredContent['data']['images'][0]['path'], str(self.path))
+        # The handler's result is never changed by the delivery.
+        self.assertNotIn('image_delivery', self.result['data'])
+
+    def test_server_wide_default_and_the_older_switch(self):
+        import os
+        os.environ['SOLIDWORKS_MCP_RETURN_IMAGES'] = 'inline'
+        self.assertEqual(self.sizes(server._executor_content('observe_model', self.result)), [(1000, 700)])
+        self.assertEqual(self.sizes(server._executor_content('observe_model', self.result, 'thumbnails')),
+                         [(256, 179)])
+        del os.environ['SOLIDWORKS_MCP_RETURN_IMAGES']
+        os.environ['SOLIDWORKS_MCP_INLINE_IMAGES'] = '0'
+        self.assertEqual(self.sizes(server._executor_content('observe_model', self.result)), [])
+        self.assertFalse(server._inline_images())
+        os.environ['SOLIDWORKS_MCP_INLINE_IMAGES'] = '1'
+        self.assertEqual(server._image_mode(), 'inline')
+
+    def test_image_tools_declare_it_without_a_default(self):
+        tools = {tool.name: tool for tool in server._all_tools()}
+        for name in server.IMAGE_TOOLS:
+            with self.subTest(tool=name):
+                spec = tools[name].inputSchema['properties']['return_images']
+                self.assertEqual(spec['enum'], ['paths', 'thumbnails', 'inline'])
+                # A client that fills declared defaults in would override the server-wide choice.
+                self.assertNotIn('default', spec)
+        for name in ('export_model', 'get_model_context', 'inspect_model'):
+            self.assertNotIn('return_images', tools[name].inputSchema['properties'])
+
+    def test_the_call_option_never_reaches_the_handler(self):
+        from tests.test_probe_model import BOX, DOWN, POCKET
+        with tempfile.TemporaryDirectory() as directory:
+            arguments = {'mode': 'height_map', 'source': 'draft', 'code': POCKET.format(depth=3), 'frame': DOWN,
+                         'box': BOX, 'step_mm': 1, 'directory': directory}
+            paths = asyncio.run(server._mcp_call_tool('probe_model', {**arguments, 'return_images': 'paths'}))
+            self.assertFalse(paths.isError, paths.content[0].text[:300])
+            self.assertEqual(self.sizes(paths), [])
+            default = asyncio.run(server._mcp_call_tool('probe_model', arguments))
+            self.assertEqual(len(self.sizes(default)), 1)
+            self.assertLessEqual(max(self.sizes(default)[0]), 256)
+
+    def test_wait_operation_renders_views_as_the_original_call_asked(self):
+        operation = SimpleNamespace(image_mode='paths', arguments={'mode': 'create'})
+
+        async def finished(operation_id, wait_sec):
+            return 'execute_model_code', copy.deepcopy(self.result)
+        with patch.object(server, '_wait_operation', side_effect=finished), \
+                patch.object(server.cad_executor, 'find', return_value=operation):
+            plain = asyncio.run(server._dispatch_tool('wait_operation', {'operation_id': 'op'}))
+            operation.image_mode = ''
+            preview = asyncio.run(server._dispatch_tool('wait_operation', {'operation_id': 'op'}))
+        self.assertEqual(self.sizes(plain), [])
+        self.assertEqual(self.sizes(preview), [(256, 179)])
+
+
 class StdioResponseIsolationTests(unittest.IsolatedAsyncioTestCase):
     async def test_direct_and_wait_errors_keep_the_same_stdio_process_alive(self):
         async def exercise():

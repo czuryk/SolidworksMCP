@@ -57,9 +57,19 @@ def standard_plane_features(automation, doc):
     return {}
 
 
+_scope_state = threading.local()
+
+
 @contextmanager
 def command_scope(app):
     """Batch external CAD calls on the existing STA; always restore owner state.
+
+    SolidWorks counts ISldWorks.CommandInProgress (measured on SW2026 SP2.1): every True write
+    adds one, every False write removes one, and the property reads True while the count is
+    above zero. Restoring the value read on entry therefore added one for every nested scope
+    and, once the count had leaked, for every scope (37 after two exports). Only the outermost
+    scope of a thread writes: True on entry and False on exit, exactly once each, so the count
+    of other clients is left as it was.
 
     This does not acquire a lease or make COM parallel-safe. Callers already
     belong to the serialized executor. Explicit redraws remain the capture
@@ -68,21 +78,50 @@ def command_scope(app):
     native = typed(app, "ISldWorks")
     if native is None:
         raise RuntimeError("Typed ISldWorks is required for a command scope")
-    previous = bool(com_get(native, "CommandInProgress"))
+    depth = getattr(_scope_state, 'depth', 0)
+    if depth:
+        _scope_state.depth = depth + 1
+        try:
+            yield
+        finally:
+            _scope_state.depth = depth
+        return
+    native.CommandInProgress = True
+    _scope_state.depth = 1
     failed = False
     try:
-        native.CommandInProgress = True
         yield
     except BaseException:
         failed = True
         raise
     finally:
+        _scope_state.depth = 0
         try:
-            native.CommandInProgress = previous
+            native.CommandInProgress = False
         except Exception:
             if not failed:
                 raise
             logger.warning('Command scope restoration failed after the original operation error', exc_info=True)
+
+
+def release_command_in_progress(app, limit=256):
+    """Clear a CommandInProgress count that no running scope of this process holds.
+
+    A client that exits inside a command scope (an MCP process killed during an operation) or
+    an older server with unbalanced writes leaves SolidWorks counting a command in progress
+    until it restarts. Returns the number of False writes; inside a scope of this thread
+    nothing is written.
+    """
+    if getattr(_scope_state, 'depth', 0):
+        return 0
+    native = typed(app, "ISldWorks")
+    if native is None:
+        return 0
+    writes = 0
+    while writes < int(limit) and bool(com_get(native, "CommandInProgress")):
+        native.CommandInProgress = False
+        writes += 1
+    return writes
 
 @contextmanager
 def read_scope(automation):
@@ -452,6 +491,8 @@ def typed(obj, interface_name):
     """
     Wrap a COM object into a typed makepy interface, e.g.
     typed(doc.FeatureManager, "IFeatureManager").
+    A raw PyIDispatch (what IDispatch.Invoke answers, as in the feature walk of
+    feature_index.tree_entries) is wrapped as it is.
     Returns None if the typed module is unavailable.
     """
     if obj is None:
@@ -461,6 +502,8 @@ def typed(obj, interface_name):
         return None
     try:
         cls = getattr(mod, interface_name)
+        if type(obj).__name__ == 'PyIDispatch':
+            return cls(obj)
         return cls(obj._oleobj_)
     except Exception as e:
         logger.debug(f"typed({interface_name}) failed: {e}")
@@ -603,25 +646,100 @@ def _classify_dialog(detail):
         return "dimension_modify", 0.98
     if "save as" in title or "save document" in combined:
         return "save_prompt", 0.92
+    # The rebuild error list (System Options: Show errors every rebuild); the title is its signature.
+    if re.sub(r"[\u2019'`]", "", title).startswith("whats wrong"):
+        return "rebuild_error", 0.95
     if "rebuild" in combined and ("error" in combined or "warning" in combined):
         return "rebuild_error", 0.85
     return "unknown", 0.25
 
 
+REBUILD_ERROR_BUTTONS = ("close", "ok")
+
+
+def close_rebuild_error_dialog(dialog):
+    """Close a What's Wrong dialog of SolidWorks with its Close (or OK) button; nothing else.
+
+    Strict signature: classified rebuild_error with confidence of at least 0.85 by
+    detect_modal_dialog (which only lists windows of the SolidWorks process), a dialog
+    window, and an enabled Close or OK button. Its text is returned for the answer.
+    """
+    if (dialog.get("classification") != "rebuild_error" or
+            float(dialog.get("confidence") or 0) < 0.85):
+        return {"resolved": False, "reason": "not_a_rebuild_error_dialog"}
+    if str(dialog.get("class") or "") != "#32770":
+        return {"resolved": False, "reason": "not_a_dialog_window"}
+    buttons = {}
+    for control in dialog.get("controls", []):
+        if (str(control.get("class", "")).lower() == "button" and control.get("enabled", True)
+                and control.get("visible", True)):
+            label = str(control.get("text", "")).replace("&", "").strip().lower()
+            buttons.setdefault(label, control)
+    for label in REBUILD_ERROR_BUTTONS:
+        if label in buttons:
+            try:
+                import win32api
+                import win32con
+                win32api.PostMessage(int(buttons[label]["hwnd"]), win32con.BM_CLICK, 0, 0)
+            except Exception as exc:
+                return {"resolved": False, "reason": str(exc)}
+            return {"resolved": True, "button": buttons[label].get("text"),
+                    "title": dialog.get("title"), "text": dialog.get("text", "")[:2048]}
+    return {"resolved": False, "reason": "close_button_not_found",
+            "buttons": sorted(buttons)}
+
+
 # Visible owned windows that take no input: tooltips and drop shadows.
 NON_INTERACTIVE_WINDOW_CLASSES = {'tooltips_class32', 'SysShadow'}
 
+# GetSystemMetrics: the rectangle of all monitors together.
+SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN = 76, 77, 78, 79
 
-def window_blocks_ui(main_enabled, cls, title, controls):
+
+def virtual_screen():
+    """(left, top, right, bottom) of the virtual desktop in pixels, or None."""
+    try:
+        import win32api
+        left, top = win32api.GetSystemMetrics(SM_XVIRTUALSCREEN), win32api.GetSystemMetrics(SM_YVIRTUALSCREEN)
+        width = win32api.GetSystemMetrics(SM_CXVIRTUALSCREEN)
+        height = win32api.GetSystemMetrics(SM_CYVIRTUALSCREEN)
+    except Exception:
+        return None
+    if width <= 0 or height <= 0:
+        return None
+    return left, top, left + width, top + height
+
+
+def offscreen(bounds, screen=None):
+    """Whether a window rectangle lies entirely outside the virtual desktop: nobody can see or click it.
+
+    Measured on SW2026 SP2.1: SolidWorks parks an untitled #32770 notification template (static
+    texts "Title", "Description", "Button1", "Hyperlink Text 1") at about (-19600, -20300) for a few
+    seconds; the postflight read it as a blocking dialog and failed a script that had succeeded.
+    """
+    screen = screen or virtual_screen()
+    if not screen or not bounds or len(bounds) < 4:
+        return False
+    try:
+        left, top, right, bottom = [int(value) for value in bounds[:4]]
+    except (TypeError, ValueError):
+        return False
+    return right <= screen[0] or left >= screen[2] or bottom <= screen[1] or top >= screen[3]
+
+
+def window_blocks_ui(main_enabled, cls, title, controls, bounds=None, screen=None):
     """Whether one visible SolidWorks-owned window stops API work.
 
     With the main frame disabled anything meaningful counts. With it enabled
     only a real dialog blocks: the dialog class, or a titled window that has
-    child controls. Tooltips, shadows and bare untitled popups do not.
+    child controls. Tooltips, shadows, bare untitled popups and windows parked
+    outside every monitor do not.
     """
     if not main_enabled:
         return True
     if cls in NON_INTERACTIVE_WINDOW_CLASSES:
+        return False
+    if bounds is not None and offscreen(bounds, screen):
         return False
     if cls == "#32770":
         return True
@@ -668,6 +786,7 @@ def _detect_modal_dialog_fast():
             return info
 
         owned_popups = []
+        screen = virtual_screen()
 
         def _collect(hwnd, _):
             if hwnd == main_hwnd or not win32gui.IsWindowVisible(hwnd):
@@ -681,6 +800,8 @@ def _detect_modal_dialog_fast():
                     return True  # Modeless start page; disabled main is handled above.
                 if cls in NON_INTERACTIVE_WINDOW_CLASSES:
                     return True  # A tooltip over a toolbar is not a dialog.
+                if offscreen(list(win32gui.GetWindowRect(hwnd)), screen):
+                    return True  # A notification template parked outside every monitor.
                 if main_hwnd in _window_owner_chain(hwnd, win32gui):
                     owned_popups.append(int(hwnd))
             except Exception:
@@ -802,6 +923,7 @@ def detect_modal_dialog(include_controls=True):
         # Include every meaningful visible owned popup in the SolidWorks
         # process, not only the classic #32770 dialog class.
         sw_pid = main[3]
+        screen = virtual_screen()
         for hwnd, cls, title, pid in windows:
             if pid != sw_pid or hwnd == main[0]:
                 continue
@@ -828,7 +950,7 @@ def detect_modal_dialog(include_controls=True):
                 bounds = None
             detail = {
                 "hwnd": int(hwnd), "title": title or "<untitled dialog>",
-                "blocking": window_blocks_ui(enabled, cls, title, controls),
+                "blocking": window_blocks_ui(enabled, cls, title, controls, bounds, screen),
                 "class": cls, "pid": int(pid),
                 "owner_chain": [int(v) for v in owners],
                 "enabled": bool(win32gui.IsWindowEnabled(hwnd)),
@@ -836,6 +958,8 @@ def detect_modal_dialog(include_controls=True):
                 "bounds": bounds, "controls": controls,
                 "context_text": main[2],
             }
+            if bounds and offscreen(bounds, screen):
+                detail["offscreen"] = True
             classification, confidence = _classify_dialog(detail)
             detail["classification"] = classification
             detail["confidence"] = confidence

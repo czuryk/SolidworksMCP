@@ -19,7 +19,9 @@ from ..shape_program import ProgramError
 from .com_utils import com_get, read_scope, typed
 
 PRIMITIVES = {'revolve', 'prism', 'rounded_prism', 'tube', 'dome', 'ellipsoid', 'sectioned_solid', 'loft',
-              'variable_tube', 'anchored_extrude', 'surface_patch', 'surface_panel'}
+              'variable_tube', 'anchored_extrude', 'surface_patch', 'surface_panel', 'extrude',
+              # Surfaces define the faces of a knit or a thickened solid; knit and cut_with_surface rank as Booleans.
+              'boundary_surface', 'loft_surface', 'planar_surface', 'offset_surface', 'thicken'}
 
 
 def _target(automation, document_path, expected_revision):
@@ -40,11 +42,13 @@ def _target(automation, document_path, expected_revision):
 
 
 def capture(automation, doc, revision, bodies=None):
-    """Tessellated bodies: concatenated triangles with body and face index per triangle."""
-    from .native_mesh import document_meshes, mesh_cache_key
+    """Tessellated bodies: concatenated triangles with body and face index per triangle. Without bodies the visible
+    ones; 'hidden' names the hidden bodies left out (a named body counts even when hidden)."""
+    from .native_mesh import document_meshes, hidden_solid_names, mesh_cache_key
     with read_scope(automation):
         meshes = document_meshes(automation, doc, set(bodies) if bodies else None, detail=True,
                                  cache_key=mesh_cache_key(doc, revision))
+        hidden = [] if bodies else hidden_solid_names(automation, doc)
     if bodies:
         unknown = sorted(set(bodies) - set(meshes))
         if unknown:
@@ -53,7 +57,12 @@ def capture(automation, doc, revision, bodies=None):
     triangles = np.vstack([meshes[name]['triangles'] for name in names])
     body = np.concatenate([np.full(len(meshes[name]['triangles']), i) for i, name in enumerate(names)])
     faces = np.concatenate([meshes[name]['faces'] for name in names])
-    return {'triangles': triangles, 'body': body, 'faces': faces, 'bodies': names}
+    return {'triangles': triangles, 'body': body, 'faces': faces, 'bodies': names, 'hidden': hidden}
+
+
+def hidden_note(model):
+    """{'hidden_bodies_left_out': [...]} for an answer whose model left hidden bodies out, else {}."""
+    return {'hidden_bodies_left_out': model['hidden']} if model.get('hidden') else {}
 
 
 def face_owners(automation, doc, record, wanted):
@@ -206,8 +215,11 @@ def _draft_boxes(record):
         return None, None
 
 
-def resolve_zones(items, model, boxes):
-    """Component zones get the drafted box of the component, body zones the box of the body."""
+def resolve_zones(items, model, boxes, hidden_triangles=None):
+    """Component zones get the drafted box of the component, body zones the box of the body.
+
+    A hidden body is not in the compared model but its zone still marks its place: hidden_triangles(name) gives
+    its tessellation."""
     if not items:
         return items
     resolved = []
@@ -221,9 +233,12 @@ def resolve_zones(items, model, boxes):
             resolved.append({**item, 'bbox': [[float(v) - .05 for v in low], [float(v) + .05 for v in high]]})
         elif isinstance(item, dict) and 'body' in item:
             names = list(model['bodies'])
-            if item['body'] not in names:
+            if item['body'] in names:
+                chosen = model['triangles'][model['body'] == names.index(item['body'])].reshape(-1, 3)
+            elif item['body'] in (model.get('hidden') or []) and hidden_triangles is not None:
+                chosen = np.asarray(hidden_triangles(item['body']), float).reshape(-1, 3)
+            else:
                 raise ProgramError('UNKNOWN_BODY', 'No solid body named ' + str(item['body']), zone=index)
-            chosen = model['triangles'][model['body'] == names.index(item['body'])].reshape(-1, 3)
             resolved.append({**item, 'bbox': [chosen.min(axis=0).tolist(), chosen.max(axis=0).tolist()]})
         else:
             resolved.append(item)
@@ -325,7 +340,15 @@ def compare_mesh(automation, document_path, reference_mesh, expected_revision=No
     zone_items = list(exclude or []) + list(include or []) + list(accept or [])
     if record and any(isinstance(item, dict) and 'component' in item for item in zone_items):
         drafted, boxes = _draft_boxes(record)
-    exclude, include, accept = (resolve_zones(items, model, boxes) for items in (exclude, include, accept))
+
+    def hidden_triangles(name):
+        """A zone may name a hidden body that the compared model left out."""
+        from .native_mesh import document_meshes, mesh_cache_key
+        with read_scope(automation):
+            return document_meshes(automation, doc, {name}, cache_key=mesh_cache_key(doc, revision))[name]
+
+    exclude, include, accept = (resolve_zones(items, model, boxes, hidden_triangles)
+                                for items in (exclude, include, accept))
     if directory is None:
         directory = str(Path(document_path).parent / (Path(document_path).stem + '_views'))
     target = Path(directory)
@@ -424,7 +447,7 @@ def compare_mesh(automation, document_path, reference_mesh, expected_revision=No
             result['delta_vs_baseline'] = {'baseline': baseline_path, **(delta or {'status': 'NOT_COMPARABLE'})}
     timings['total'] = round((time.perf_counter() - started) * 1000)
     data = {'document_path': document_path, 'revision': revision, 'reference': reference_info,
-            **({'fitted_alignment': fitted} if fitted else {}), 'bodies': model['bodies'],
+            **({'fitted_alignment': fitted} if fitted else {}), 'bodies': model['bodies'], **hidden_note(model),
             'model_triangles': int(len(model['triangles'])), **result, 'images': images,
             **({'extra_images': [{k: item[k] for k in ('view', 'path', 'kind', 'legend')} for item in extra_images]}
                if extra_images else {}),
@@ -444,13 +467,13 @@ def compare_mesh(automation, document_path, reference_mesh, expected_revision=No
 
 
 def section_reference(automation, document_path, reference_mesh, plane, expected_revision=None, transform=None,
-                      bodies=None, directory=None):
+                      bodies=None, directory=None, zone=None):
     from ..mesh_compare import load_reference, section_compare
     reference, reference_info = load_reference(reference_mesh, transform)
     doc, record, revision = _target(automation, document_path, expected_revision)
     model = capture(automation, doc, revision, bodies)
     if directory is None:
         directory = str(Path(document_path).parent / (Path(document_path).stem + '_views'))
-    result = section_compare(model['triangles'], reference, plane, directory)
+    result = section_compare(model['triangles'], reference, plane, directory, zone=zone)
     return {'document_path': document_path, 'revision': revision, 'reference': reference_info,
-            'bodies': model['bodies'], **result, 'cad_entities_created': 0}
+            'bodies': model['bodies'], **hidden_note(model), **result, 'cad_entities_created': 0}

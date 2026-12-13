@@ -13,6 +13,9 @@ import sys
 from collections.abc import Sequence
 from dataclasses import dataclass
 
+from .shape_freeform import (DIRECTION_COS, DRAFT_SIDES, FREEFORM_KINDS, HELPER_KINDS, MAX_POINTS, MAX_SEGMENTS,
+                             OPERATIONS, SHEET_KINDS, STANDARD_PLANES, output_of, plan_freeform, plane_frame)
+
 
 class ProgramError(ValueError):
     def __init__(self, code, message, **details):
@@ -180,6 +183,16 @@ class FaceAnchor:
     direction: tuple
 
 
+@dataclass(frozen=True)
+class FaceRef:
+    """A face of a live body (model.face): the first positive hit of a ray from origin along direction.
+
+    Not a component: every build casts the ray again, so the face follows the host when it changes."""
+    host: str
+    origin: tuple
+    direction: tuple
+
+
 def trig_pair(angle):
     """Keep exact cardinal directions free from floating-point residue."""
     a = scalar(angle)
@@ -222,7 +235,10 @@ class ShapeProgram:
         self.overrides = dict(overrides or {})
         self.nodes = []
         self._names = set()
+        self._kinds = {}     # component -> its kind
+        self._outputs = {}   # component -> what it makes: solid, sheet, plane, outline or curve
         self._consumed = {}  # consumed component -> the component that consumed it
+        self._freeform_plans = {}  # planes, outlines and extrudes resolved by compile()
         self.evaluated_parameters = set()
         self._recipe_versions = dict(recipe_versions or {})
         # Program line of every component: (innermost, top-level). Kept out of the nodes, so a
@@ -232,6 +248,8 @@ class ShapeProgram:
         self.accepted_warnings = []
         # Face colours applied after every build (model.appearance); not part of the hash either.
         self.appearances = []
+        # Recipes (model.recess, inlay, raised_strip, facet, groove): {name, kind, host, result, nodes}.
+        self.recipes = []
 
     def appearance(self, target, rgb, *, surface_kind=None, bbox=None, transparency=None):
         """Colour the faces a component made (and the components it consumed) after every build.
@@ -345,6 +363,8 @@ class ShapeProgram:
                 existing_components=len(self.nodes), attempted_components=len(self.nodes) + 1,
                 max_components=self.MAX_COMPONENTS, component=name, component_kind=kind)
         self._names.add(name)
+        self._kinds[name] = kind
+        self._outputs[name] = output_of(kind, geometry)
         self.nodes.append({"id": name, "kind": kind, "geometry": geometry})
         self.lines[name] = program_lines()
         return Component(name)
@@ -641,27 +661,608 @@ class ShapeProgram:
             return Component(name, frame.point(items[0].start), frame.point(items[0].end))
         return Component(name)
 
-    def _seeds(self, components):
+    def _seeds(self, components, output='solid', argument='components'):
+        """Names of existing, unconsumed components whose kind gives output ('solid' bodies, 'sheet' surface
+        bodies, 'plane', 'outline' or 'curve', or a tuple of them); INVALID_COMPONENT_TYPE names the component of
+        another kind."""
         if not isinstance(components, Sequence) or isinstance(components, (str, bytes)):
             raise ProgramError('INVALID_SEEDS',
-                'components must be a sequence of components or names; use [seed] for one component',
-                argument='components')
+                f'{argument} must be a sequence of components or names; use [seed] for one component',
+                argument=argument)
         for index, component in enumerate(components):
             if not isinstance(component, (Component, str)):
                 raise ProgramError('INVALID_SEEDS',
-                    f'components[{index}] must be a component or its name; for example [seed, "Other"]',
-                    argument='components', index=index)
+                    f'{argument}[{index}] must be a component or its name; for example [seed, "Other"]',
+                    argument=argument, index=index)
         seeds = [c.name if isinstance(c, Component) else c for c in components]
         if not seeds or len(seeds) != len(set(seeds)):
             raise ProgramError('INVALID_SEEDS', 'Specify distinct existing components')
         if any(s not in self._names for s in seeds):
-            raise ProgramError('UNKNOWN_COMPONENT', 'Dependencies must already exist')
+            missing = [s for s in seeds if s not in self._names]
+            raise ProgramError('UNKNOWN_COMPONENT', 'Dependencies must already exist: ' + ', '.join(missing[:8]),
+                               components=missing[:8])
         for seed in seeds:
             if seed in self._consumed:
                 raise ProgramError('COMPONENT_CONSUMED',
                     f'{seed} is consumed by {self._consumed[seed]}; use that resulting component',
                     component=seed, consumed_by=self._consumed[seed])
+            actual = self._outputs[seed]
+            allowed = (output,) if isinstance(output, str) else tuple(output)
+            if actual not in allowed:
+                names = {'solid': 'a component with solid bodies', 'sheet': 'a surface (sheet)',
+                         'plane': "a plane (model.plane) or 'Front', 'Top', 'Right'",
+                         'outline': 'an outline (model.outline)', 'curve': 'a curve',
+                         'region': 'a split region (model.split_region)', 'port': 'a port (model.port)'}
+                wanted = ' or '.join(names[item] for item in allowed)
+                raise ProgramError('INVALID_COMPONENT_TYPE',
+                    f'{argument}: {seed} is a {self._kinds[seed]} ({actual}); {argument} takes {wanted}',
+                    component=seed, argument=argument, kind=self._kinds[seed], output=actual,
+                    expected=allowed[0] if len(allowed) == 1 else list(allowed))
         return seeds
+
+    def _host(self, host, argument='host'):
+        """The one live solid component a ray or projection reads; HOST_CONSUMED once a Boolean took it."""
+        name = host.name if isinstance(host, Component) else host
+        if isinstance(name, str) and name in self._consumed:
+            raise ProgramError('HOST_CONSUMED',
+                f'{argument}: {name} is consumed by {self._consumed[name]} and has no body of its own any more; '
+                'use the resulting component, or refer to the host before the Boolean',
+                component=name, consumed_by=self._consumed[name], argument=argument)
+        return self._seeds([host], argument=argument)[0]
+
+    # -----------------------------------------------------------------------------------------
+    # Planes, outlines, curves, faces and extrudes
+    # -----------------------------------------------------------------------------------------
+
+    @staticmethod
+    def _point_list(points, size, what, low=2, high=MAX_POINTS):
+        if not isinstance(points, (list, tuple)) or not low <= len(points) <= high:
+            raise ProgramError('INVALID_POINT', f'{what} needs {low} to {high} points' if low != high else
+                               f'{what} needs {low} points')
+        result = []
+        for index, point in enumerate(points, start=1):
+            if not isinstance(point, (list, tuple)) or len(point) != size:
+                raise ProgramError('INVALID_POINT', f"{what}, point {index}: use "
+                                   f"({'x, y, z' if size == 3 else 'u, v'}) in mm", point=index)
+            result.append(tuple(scalar(v) for v in point))
+        return result
+
+    def plane(self, name, *, origin=None, normal=None, x_dir=None, points=None, fit=None):
+        """A reference plane: through origin with normal, through three points, or fitted to points.
+
+        model.plane('Glass', origin=(0, 40, 10), normal=(0, 1, 0.3)); points=(p0, p1, p2) gives the normal
+        (p1 - p0) x (p2 - p0); fit=[points] the least-squares plane of 3 to 256 points (its normal has a
+        positive largest component; the answer lists the residual). Plane coordinates start at origin, at p0
+        or at the centroid of the fit; x_dir sets their x axis (projected onto the plane), by default model X
+        projected, or -Z for a plane facing X, and with points= the direction from p0 toward p1 (the car-body-lite
+        window: its corners are the three points, (0, 0) and (|p1 - p0|, 0) in plane coordinates). A plane is
+        a helper: no body, never consumed, hidden in the part.
+        """
+        identifier(name)
+        modes = [mode for mode, value in (('normal', normal), ('points', points), ('fit', fit)) if value is not None]
+        if len(modes) != 1 or (modes == ['normal']) != (origin is not None):
+            raise ProgramError('INVALID_PLANE', f"plane '{name}' takes origin= and normal=, points=(p0, p1, p2) "
+                               'or fit=[points]', component=name)
+        geometry = {'mode': modes[0]}
+        if modes[0] == 'normal':
+            geometry.update(origin=vector(origin), normal=vector(normal))
+        elif modes[0] == 'points':
+            geometry['points'] = self._point_list(points, 3, f"plane '{name}'", 3, 3)
+        else:
+            geometry['points'] = self._point_list(fit, 3, f"plane '{name}' fit", 3, MAX_POINTS)
+        if x_dir is not None:
+            geometry['x_dir'] = vector(x_dir)
+        return self._add(name, 'plane', **geometry)
+
+    def port(self, name, origin, axis, x_axis=None):
+        """A port: a named coordinate system an assembly mates the part by.
+
+        origin (x, y, z) mm; axis is the direction of its Z axis (the joint axis); x_axis its X axis, projected
+        normal to the axis (by default model X projected, -Z for an axis near X). Natively the coordinate system
+        <name>, the reference axis <name>_Axis along Z and the plane <name>_Plane through the origin normal to Z,
+        built from the 3D sketch <name>_Points and hidden. A helper: no body, never consumed.
+        """
+        identifier(name)
+        geometry = {'origin': vector(origin), 'axis': vector(axis)}
+        if x_axis is not None:
+            geometry['x_axis'] = vector(x_axis)
+        return self._add(name, 'port', **geometry)
+
+    def outline(self, name, plane, segments, *, coords='plane'):
+        """A closed planar profile of lines, arcs, splines and circles on a plane, for model.extrude.
+
+        plane: a model.plane component or 'Front', 'Top', 'Right'. segments, in order around each loop:
+        ('line', a, b), ('arc', a, mid, b) (through mid), ('spline', points) or ('spline', points, True)
+        for a closed one, ('circle', center, radius). coords='plane': points are (u, v) along the x and
+        y axes of the plane (Front: X, Y; Top: X, -Z; Right: -Z, Y); 'model': (x, y, z) on the plane.
+        A loop closes where its last segment ends at its first point (1e-6 mm); several loops are outer
+        loops and holes (two levels). Errors name the segment.
+        """
+        identifier(name)
+        if coords not in ('plane', 'model'):
+            raise ProgramError('INVALID_OUTLINE', "coords is 'plane' (u, v on the plane) or 'model' (x, y, z)",
+                               component=name)
+        geometry = {}
+        if isinstance(plane, str) and plane in STANDARD_PLANES:
+            geometry['plane'] = plane
+        else:
+            geometry['seeds'] = self._seeds([plane], output='plane', argument='plane')
+        if not isinstance(segments, (list, tuple)) or not 1 <= len(segments) <= MAX_SEGMENTS:
+            raise ProgramError('INVALID_OUTLINE', f"outline '{name}' needs 1 to {MAX_SEGMENTS} segments",
+                               component=name)
+        size = 2 if coords == 'plane' else 3
+        usage = "use ('line', a, b), ('arc', a, mid, b), ('spline', points[, True]) or ('circle', center, radius)"
+
+        def point(value, number):
+            if not isinstance(value, (list, tuple)) or len(value) != size:
+                raise ProgramError('INVALID_OUTLINE', f"outline '{name}', segment {number}: a point is "
+                                   f"({'u, v' if size == 2 else 'x, y, z'}) with coords='{coords}'",
+                                   component=name, segment=number)
+            return tuple(scalar(v) for v in value)
+        items = []
+        for number, segment in enumerate(segments, start=1):
+            kind = segment[0] if isinstance(segment, (list, tuple)) and segment else None
+            arity = {'line': (3,), 'arc': (4,), 'spline': (2, 3), 'circle': (3,)}.get(kind)
+            if arity is None or len(segment) not in arity:
+                raise ProgramError('INVALID_OUTLINE', f"outline '{name}', segment {number}: {usage}",
+                                   component=name, segment=number)
+            if kind == 'circle':
+                items.append({'kind': kind, 'center': point(segment[1], number), 'radius': scalar(segment[2])})
+                continue
+            if kind == 'spline':
+                closed = len(segment) == 3 and segment[2]
+                if len(segment) == 3 and not isinstance(segment[2], bool):
+                    raise ProgramError('INVALID_OUTLINE', f"outline '{name}', segment {number}: the third item of a "
+                                       'spline is True for a closed one', component=name, segment=number)
+                if not isinstance(segment[1], (list, tuple)) or not 2 <= len(segment[1]) <= MAX_POINTS:
+                    raise ProgramError('INVALID_OUTLINE', f"outline '{name}', segment {number}: a spline has 2 to "
+                                       f'{MAX_POINTS} points', component=name, segment=number)
+                items.append({'kind': kind, 'points': [point(p, number) for p in segment[1]],
+                              **({'closed': True} if closed else {})})
+                continue
+            items.append({'kind': kind, 'points': [point(p, number) for p in segment[1:]]})
+        geometry.update(coords=coords, segments=items)
+        return self._add(name, 'outline', **geometry)
+
+    def curve(self, name, points, *, closed=False):
+        """A 3D spline through 2 to 256 model points (a line for two); closed=True joins the last point to the
+        first smoothly. One native 3D sketch per curve; a helper, no body."""
+        identifier(name)
+        if not isinstance(closed, bool):
+            raise ProgramError('INVALID_CURVE', 'closed is True or False', component=name)
+        return self._add(name, 'curve', points=self._point_list(points, 3, f"curve '{name}'", 3 if closed else 2),
+                         **({'closed': True} if closed else {}))
+
+    def surface_curve(self, name, host, points, *, direction=None, max_jump_mm=1.0):
+        """A 3D curve on the live surface of host: the spline through points, projected onto the host at every
+        build (points about 2 mm apart), along direction or to the closest point without one.
+
+        CURVE_OFF_SURFACE names the points where a projection misses the host or jumps more than max_jump_mm
+        against its neighbour (it landed on another face). For grooves and parting lines on a real surface.
+        """
+        identifier(name)
+        geometry = {'seeds': [self._host(host)],
+                    'points': self._point_list(points, 3, f"surface_curve '{name}'"),
+                    'max_jump_mm': scalar(max_jump_mm)}
+        if direction is not None:
+            geometry['direction'] = vector(direction)
+        return self._add(name, 'surface_curve', **geometry)
+
+    def face(self, host, *, origin=None, direction):
+        """A face of host for an extrude end: the first positive hit of the ray from origin along direction,
+        cast again at every build (the face follows the host). origin=None: the ray starts inside the profile of
+        the extrude that ends at it (the face follows the outline too). Not a component."""
+        return FaceRef(self._host(host), None if origin is None else vector(origin), vector(direction))
+
+    def extrude(self, name, profile, *, operation='new', direction=None, depth=None, until=None, draft=None,
+                scope=None):
+        """Extrude an outline: a new body, a cut of the scope bodies or a boss joined to one body.
+
+        operation 'new' (no scope), 'cut' (scope: the bodies it may cut) or 'join' (scope: the one body it
+        merges with; a touching neighbour stays separate). The extrude runs along the normal of the outline
+        plane; direction (a model vector) only picks the side. until: None with depth (blind), 'mid_plane'
+        with depth, 'through_all' (cut), 'up_to_next', ('up_to_body', component), ('up_to_face',
+        model.face(...)), ('offset_from_face', model.face(...), distance[, translate]) - stops distance mm
+        before the face, a negative distance runs past it (a recess under it); translate=True (default)
+        keeps the end the shape of the face moved along the extrude. draft: (angle_deg, 'outward' |
+        'inward'): outward grows the profile away from the outline plane. Consumes the outline and, for a
+        cut or join, the scope; the result body takes the extrude's name.
+        """
+        identifier(name)
+        if operation not in OPERATIONS:
+            raise ProgramError('INVALID_EXTRUDE', "operation is 'new', 'cut' or 'join'", component=name)
+        seeds = [self._seeds([profile], output='outline', argument='profile')[0]]
+        roles = {'profile': 0}
+
+        def index_of(key):
+            if key not in seeds:
+                seeds.append(key)
+            return seeds.index(key)
+        if operation == 'new':
+            if scope is not None:
+                raise ProgramError('INVALID_SCOPE', "a new extrude takes no scope; operation='cut' cuts the scope "
+                                   "bodies and operation='join' merges into one", component=name)
+        else:
+            items = [scope] if isinstance(scope, (str, Component)) else scope
+            if not items:
+                raise ProgramError('INVALID_SCOPE', f"operation '{operation}' needs scope=[components]: the bodies "
+                                   'it may ' + ('cut' if operation == 'cut' else 'merge with (one)'), component=name)
+            scope_seeds = self._seeds(items, argument='scope')
+            if operation == 'join' and len(scope_seeds) != 1:
+                raise ProgramError('INVALID_SCOPE', 'a join merges into exactly one component: scope=[body]',
+                                   component=name, scope=scope_seeds)
+            roles['scope'] = [index_of(key) for key in scope_seeds]
+        usage = ("until is None (blind, with depth), 'mid_plane', 'through_all', 'up_to_next', ('up_to_body', "
+                 "component), ('up_to_face', model.face(...)) or ('offset_from_face', model.face(...), distance"
+                 "[, translate])")
+        if until is None or (isinstance(until, str) and until in ('blind', 'mid_plane', 'through_all', 'up_to_next')):
+            end = {'type': until or 'blind'}
+            if until == 'up_to_next':
+                # SolidWorks stops at whatever body comes next, in scope or not (measured on SW2026 SP2.1): every
+                # solid that exists at this point of the program is an input, so a change of one rebuilds this.
+                live = [node['id'] for node in self.nodes if self._outputs[node['id']] == 'solid'
+                        and node['id'] not in self._consumed]
+                if not live:
+                    raise ProgramError('INVALID_END', f"extrude '{name}': up_to_next stops at the next body along "
+                                       'the extrude, and no body exists before it in the program', component=name)
+                roles['next'] = [index_of(key) for key in live]
+        elif isinstance(until, (list, tuple)) and len(until) == 2 and until[0] == 'up_to_body':
+            end = {'type': 'up_to_body'}
+            roles['body'] = index_of(self._host(until[1], 'until'))
+        elif (isinstance(until, (list, tuple)) and until and until[0] in ('up_to_face', 'offset_from_face')
+              and len(until) >= 2 and isinstance(until[1], FaceRef)):
+            ref = until[1]
+            end = {'type': until[0], 'face_origin': ref.origin, 'face_direction': ref.direction}
+            roles['face_host'] = index_of(self._host(ref.host, 'until'))
+            if until[0] == 'up_to_face' and len(until) != 2:
+                raise ProgramError('INVALID_END', usage, component=name)
+            if until[0] == 'offset_from_face':
+                if len(until) not in (3, 4) or (len(until) == 4 and not isinstance(until[3], bool)):
+                    raise ProgramError('INVALID_END', usage, component=name)
+                end.update(distance=scalar(until[2]), translate=until[3] if len(until) == 4 else True)
+        else:
+            raise ProgramError('INVALID_END', usage + '; model.face(host, origin=..., direction=...) names the face',
+                               component=name)
+        geometry = {'seeds': seeds, 'roles': roles, 'operation': operation, 'until': end}
+        if (depth is None) != (end['type'] not in ('blind', 'mid_plane')):
+            raise ProgramError('INVALID_EXTRUDE', f"extrude '{name}': depth is for a blind or mid_plane extrude "
+                               '(and needed there)', component=name)
+        if depth is not None:
+            geometry['depth'] = scalar(depth)
+        if direction is not None:
+            geometry['direction'] = vector(direction)
+        if draft is not None:
+            if not (isinstance(draft, (list, tuple)) and len(draft) == 2 and draft[1] in DRAFT_SIDES):
+                raise ProgramError('INVALID_DRAFT', "draft is (angle_deg, 'outward' | 'inward')", component=name)
+            geometry['draft'] = [scalar(draft[0]), draft[1]]
+        result = self._add(name, 'extrude', **geometry)
+        self._consumed[seeds[0]] = name
+        if operation != 'new':
+            self._consumed.update(dict.fromkeys((seeds[i] for i in roles['scope']), name))
+        return result
+
+    # -----------------------------------------------------------------------------------------
+    # Surfaces
+    # -----------------------------------------------------------------------------------------
+
+    def _curve_list(self, curves, argument, low, allow_empty=False):
+        items = [curves] if isinstance(curves, (str, Component)) else list(curves or [])
+        if not items and allow_empty:
+            return []
+        if len(items) < low:
+            raise ProgramError('INVALID_SURFACE', f'{argument} needs at least {low} curves', argument=argument)
+        return self._seeds(items, output=('curve', 'outline'), argument=argument)
+
+    def _through_curves(self, kind, name, rows, crosses, row_role, cross_role):
+        identifier(name)
+        row_keys = self._curve_list(rows, row_role, 2)
+        cross_keys = self._curve_list(crosses, cross_role, 0, allow_empty=True)
+        shared = sorted(set(row_keys) & set(cross_keys))
+        if shared:
+            raise ProgramError('INVALID_SURFACE', f"{kind} '{name}': {shared[0]} is both a {row_role} and a "
+                               f'{cross_role} curve', component=name)
+        seeds = row_keys + cross_keys
+        roles = {row_role: list(range(len(row_keys))), cross_role: list(range(len(row_keys), len(seeds)))}
+        return self._add(name, kind, seeds=seeds, roles=roles)
+
+    def boundary_surface(self, name, dir1, dir2=()):
+        """A surface through curves (natively a boundary surface): dir1 curves side by side, optional dir2 curves
+        across them that run through their ends (or cross them in between).
+
+        Curves are model.curve, model.surface_curve or one-loop outlines, used as they are (not consumed: two
+        patches share the curve between them, and knit joins them there). Neighbouring curves run the same way.
+        dir1 alone gives the cleanest skin (car body); dir2 across more than two dir1 curves warns
+        BOUNDARY_DIR2_RIPPLE_RISK. BOUNDARY_ENDS_OFF_CURVE: the outer dir2 curves miss the ends of a dir1 curve
+        (SolidWorks makes no surface). A sheet: no solid body until knit or thicken.
+        """
+        return self._through_curves('boundary_surface', name, dir1, dir2, 'dir1', 'dir2')
+
+    def loft_surface(self, name, curves, *, guides=()):
+        """A lofted surface through profile curves, optionally pulled onto guide curves (natively a surface
+        loft); the same skin as boundary_surface through the same curves. A sheet."""
+        return self._through_curves('loft_surface', name, curves, guides, 'profiles', 'guides')
+
+    def planar_surface(self, name, boundary, *, at=None):
+        """A flat surface: inside an outline (consumed; holes stay open), or closing the open edge loop of a sheet
+        nearest to at=(x, y, z) (a cap on the end of a tube; the loop must be planar). A sheet."""
+        identifier(name)
+        if at is None:
+            seeds = self._seeds([boundary], output='outline', argument='boundary')
+            result = self._add(name, 'planar_surface', seeds=seeds, roles={'outline': 0})
+            self._consumed[seeds[0]] = name
+            return result
+        seeds = self._seeds([boundary], output='sheet', argument='boundary')
+        return self._add(name, 'planar_surface', seeds=seeds, roles={'sheet': 0}, at=vector(at))
+
+    def offset_surface(self, name, source, distance, *, toward=None):
+        """A copy of a sheet moved distance mm along its normals to the side of toward=(x, y, z) (0: an exact
+        copy). A sheet; the source stays."""
+        identifier(name)
+        seeds = self._seeds([source], output='sheet', argument='source')
+        geometry = {'seeds': seeds, 'roles': {'source': 0}, 'distance': scalar(distance)}
+        if toward is not None:
+            geometry['toward'] = vector(toward)
+        return self._add(name, 'offset_surface', **geometry)
+
+    def knit(self, name, sheets, *, solid=True, tolerance_mm=0.05):
+        """Knit sheets into one: a closed solid (solid=True; SolidWorks forms it only when the sheets close up)
+        or one sheet. Consumes the sheets. Edges further apart than tolerance_mm stay open; KNIT_T_JUNCTION warns
+        where a corner of one sheet lies inside the edge of another (the knit tears there)."""
+        identifier(name)
+        if not isinstance(solid, bool):
+            raise ProgramError('INVALID_SURFACE', 'solid is True or False', component=name)
+        items = [sheets] if isinstance(sheets, (str, Component)) else list(sheets or [])
+        if len(items) < 1:
+            raise ProgramError('INVALID_SURFACE', f"knit '{name}' needs sheets", component=name)
+        seeds = self._seeds(items, output='sheet', argument='sheets')
+        result = self._add(name, 'knit', seeds=seeds, solid=solid, tolerance_mm=scalar(tolerance_mm))
+        self._consumed.update(dict.fromkeys(seeds, name))
+        return result
+
+    def thicken(self, name, sheet, thickness, *, toward=None, both=False):
+        """A solid of a sheet: thickness mm to the side of toward=(x, y, z), or thickness mm to each side with
+        both=True. Consumes the sheet."""
+        identifier(name)
+        seeds = self._seeds([sheet], output='sheet', argument='sheet')
+        geometry = {'seeds': seeds, 'roles': {'sheet': 0}, 'thickness': scalar(thickness)}
+        if toward is not None:
+            geometry['toward'] = vector(toward)
+        if both:
+            geometry['both'] = True
+        result = self._add(name, 'thicken', **geometry)
+        self._consumed[seeds[0]] = name
+        return result
+
+    def cut_with_surface(self, name, target, sheet, *, keep):
+        """Cut a solid with a sheet and keep the side with the point keep=(x, y, z) (natively a surface cut with
+        the target as its scope). Consumes the target; the sheet stays and may cut more."""
+        identifier(name)
+        target_key = self._seeds([target], argument='target')[0]
+        sheet_key = self._seeds([sheet], output='sheet', argument='sheet')[0]
+        result = self._add(name, 'cut_with_surface', seeds=[target_key, sheet_key],
+                           roles={'target': 0, 'sheet': 1}, keep=vector(keep))
+        self._consumed[target_key] = name
+        return result
+
+    # -----------------------------------------------------------------------------------------
+    # Zones and trimmed sheets
+    # -----------------------------------------------------------------------------------------
+
+    def split_region(self, name, host, outline, *, direction=None):
+        """A zone of the faces of a body (natively a projected split line): the outline (consumed), projected along
+        direction onto the host, splits its faces there; model.appearance(region, rgb) colours the faces inside it
+        after every build, also once a Boolean took the host. The host keeps its body and its name and stays usable.
+        direction runs from the outline to the faces (default: the side of the outline plane where the host lies).
+        A helper: no body."""
+        identifier(name)
+        host_key = self._host(host)
+        outline_key = self._seeds([outline], output='outline', argument='outline')[0]
+        geometry = {'seeds': [host_key, outline_key], 'roles': {'host': 0, 'outline': 1}}
+        if direction is not None:
+            geometry['direction'] = vector(direction)
+        result = self._add(name, 'split_region', **geometry)
+        self._consumed[outline_key] = name
+        return result
+
+    def trim_sheet(self, name, sheet, outline, *, keep, direction=None):
+        """Trim a sheet by an outline projected along direction (natively a split line and Delete Face): the pieces
+        on the side of the point keep=(x, y, z) stay; the outline sees the inside of the outline. Consumes the sheet
+        and the outline. A sheet."""
+        identifier(name)
+        sheet_key = self._seeds([sheet], output='sheet', argument='sheet')[0]
+        outline_key = self._seeds([outline], output='outline', argument='outline')[0]
+        geometry = {'seeds': [sheet_key, outline_key], 'roles': {'sheet': 0, 'outline': 1}, 'keep': vector(keep)}
+        if direction is not None:
+            geometry['direction'] = vector(direction)
+        result = self._add(name, 'trim_sheet', **geometry)
+        self._consumed.update({sheet_key: name, outline_key: name})
+        return result
+
+    # -----------------------------------------------------------------------------------------
+    # Recipes: a few nodes of S1-S6 each, named after the recipe
+    # -----------------------------------------------------------------------------------------
+
+    def _recipe_side(self, kind, name, outline, direction):
+        """(outline key, plane frame of the outline in numbers, into): into is the unit normal of the outline plane
+        on the side of direction (from the outline into the host), else against the plane normal (the normal points
+        out of the host, as a face normal does)."""
+        identifier(name)
+        key = self._seeds([outline], output='outline', argument='outline')[0]
+        g = next(n for n in self.nodes if n['id'] == key)['geometry']
+        if g.get('plane') in STANDARD_PLANES:
+            frame = STANDARD_PLANES[g['plane']]
+        else:
+            plane_key = g['seeds'][0]
+            plane_node = next(n for n in self.nodes if n['id'] == plane_key)
+            frame = plane_frame(resolve(plane_node['geometry'], self.values), plane_key)
+        normal = tuple(float(v) for v in frame['normal'])
+        if direction is None:
+            return key, frame, tuple(-v for v in normal)
+        d = [float(v) for v in resolve(vector(direction), self.values)]
+        length = math.sqrt(sum(v * v for v in d))
+        cosine = sum(a * b for a, b in zip(d, normal)) / length if length > 1e-12 else 0.
+        if abs(cosine) < DIRECTION_COS:
+            raise ProgramError('INVALID_DIRECTION', f"{kind} '{name}': direction runs from the outline {key} into the "
+                               'host and must cross its plane', component=name)
+        return key, frame, (normal if cosine > 0 else tuple(-v for v in normal))
+
+    def _copy_outline(self, key, new_name, plane=None, move=None):
+        """Another outline with the segments of key (an outline is consumed by one extrude): on the same plane, or
+        on plane (a plane component) with model points moved by move."""
+        geometry = copy_module.deepcopy(next(n for n in self.nodes if n['id'] == key)['geometry'])
+        if plane is not None:
+            geometry.pop('plane', None)
+            geometry['seeds'] = [plane]
+            if geometry.get('coords') == 'model':
+                def moved(p):
+                    return tuple(scalar(p[i]) + move[i] for i in range(3))
+                for segment in geometry['segments']:
+                    if 'center' in segment:
+                        segment['center'] = moved(segment['center'])
+                    if 'points' in segment:
+                        segment['points'] = [moved(p) for p in segment['points']]
+        self._add(new_name, 'outline', **geometry)
+        return new_name
+
+    def _positive(self, kind, name, label, value, allow_zero=False):
+        number = float(scalar(value).evaluate(self.values))
+        if not (number >= 0 if allow_zero else number > 0):
+            wanted = '0 or more' if allow_zero else 'positive'
+            raise ProgramError('INVALID_RECIPE', f"{kind} '{name}': {label} must be {wanted} (got {number:g})",
+                               component=name, value=number)
+        return number
+
+    def _record_recipe(self, kind, name, host, outline, result, start, **facts):
+        self.recipes.append({'name': name, 'kind': kind, 'host': host, 'outline': outline, 'result': result,
+                             'nodes': [node['id'] for node in self.nodes[start:]], **facts})
+
+    def recess(self, name, host, outline, *, depth, draft=0, floor='plane', direction=None):
+        """A recess (niche) in host shaped by outline, depth mm deep along direction (from the outline into the host;
+        default against the normal of the outline plane).
+
+        floor='plane': a flat floor depth mm under the outline plane (put the plane on the surface, e.g. fitted to
+        points of it), the outline being the floor; walls open toward the surface at draft degrees (natively the
+        outline moved onto the floor plane and cut outward through all with an outward draft: the lamp niche of the
+        car body). floor='offset': the floor follows the host face depth mm under it (natively a cut to an offset of the
+        face hit from inside the outline), straight walls. Consumes host and outline; returns the recessed body.
+        Internal nodes: <name>_Floor and <name>_FloorOutline (floor='plane').
+        """
+        key, frame, into = self._recipe_side('recess', name, outline, direction)
+        host_key = self._host(host)
+        start = len(self.nodes)
+        self._positive('recess', name, 'depth', depth)
+        angle = float(scalar(draft).evaluate(self.values))
+        if not 0 <= angle < 90:
+            raise ProgramError('INVALID_RECIPE', f"recess '{name}': draft is 0 to below 90 degrees", component=name)
+        outward = tuple(-v for v in into)
+        if floor == 'plane':
+            move = tuple(scalar(v) * scalar(depth) for v in into)
+            floor_plane = self.plane(name + '_Floor', origin=tuple(scalar(o) + m for o, m in zip(frame['origin'], move)),
+                                     normal=tuple(float(v) for v in frame['normal']),
+                                     x_dir=tuple(float(v) for v in frame['x_axis']))
+            floor_outline = self._copy_outline(key, name + '_FloorOutline', plane=floor_plane.name, move=move)
+            self._consumed[key] = name
+            result = self.extrude(name, floor_outline, operation='cut', direction=outward, until='through_all',
+                                  draft=(draft, 'outward') if angle > 0 else None, scope=[host_key])
+        elif floor == 'offset':
+            if angle > 0:
+                raise ProgramError('INVALID_RECIPE', f"recess '{name}': a floor that follows the face has straight "
+                                   "walls; a drafted recess has a flat floor: floor='plane'", component=name)
+            result = self.extrude(name, key, operation='cut', direction=into,
+                                  until=('offset_from_face', FaceRef(host_key, None, into), -scalar(depth)),
+                                  scope=[host_key])
+        else:
+            raise ProgramError('INVALID_RECIPE', f"recess '{name}': floor is 'plane' or 'offset'", component=name)
+        self._record_recipe('recess', name, host_key, key, name, start, into=list(into), floor=floor)
+        return result
+
+    def inlay(self, name, host, outline, *, inset=0.3, thickness=0.8, proud=None, direction=None):
+        """A separate body set into a pocket of host: glass, a lens, an emblem plate. Returns (host with the pocket,
+        the inlay).
+
+        The pocket follows the host face (thickness + inset under it along direction, from the outline into the
+        host); the inlay fills it from the floor, thickness thick, its top inset under the face, or proud mm above
+        it with proud= (the outline plane must then lie farther out). Same outline for both: they touch at the
+        walls. Natively a cut to an offset of the face, a boss up to the pocket floor and a cut of the boss to an
+        offset of the floor. Consumes host and outline; internal nodes <name>_Pocket, <name>_Blank and two outline
+        copies.
+        """
+        key, frame, into = self._recipe_side('inlay', name, outline, direction)
+        host_key = self._host(host)
+        start = len(self.nodes)
+        thick = self._positive('inlay', name, 'thickness', thickness)
+        if proud is None:
+            self._positive('inlay', name, 'inset', inset, allow_zero=True)
+            pocket_depth = scalar(thickness) + scalar(inset)
+        else:
+            if not self._positive('inlay', name, 'proud', proud) < thick:
+                raise ProgramError('INVALID_RECIPE', f"inlay '{name}': proud must be less than the thickness (the "
+                                   'inlay stands in a pocket of the rest)', component=name)
+            pocket_depth = scalar(thickness) - scalar(proud)
+        blank_outline = self._copy_outline(key, name + '_BlankOutline')
+        top_outline = self._copy_outline(key, name + '_TopOutline')
+        pocket = self.extrude(name + '_Pocket', key, operation='cut', direction=into,
+                              until=('offset_from_face', FaceRef(host_key, None, into), -pocket_depth),
+                              scope=[host_key])
+        blank = self.extrude(name + '_Blank', blank_outline, direction=into,
+                             until=('up_to_face', FaceRef(pocket.name, None, into)))
+        piece = self.extrude(name, top_outline, operation='cut', direction=into,
+                             until=('offset_from_face', FaceRef(pocket.name, None, into), scalar(thickness)),
+                             scope=[blank.name])
+        self._record_recipe('inlay', name, host_key, key, name, start, into=list(into), pocket=pocket.name)
+        return pocket, piece
+
+    def raised_strip(self, name, host, outline, height, *, direction=None):
+        """A strip standing height mm proud of the host face inside outline, as a body of its own (a window frame, a
+        trim strip): its underside follows the face. Natively a boss from the outline up to the host body and a cut
+        of the boss to an offset of the host face. The host stays as it is; returns the strip. Internal nodes
+        <name>_Blank and <name>_TopOutline.
+        """
+        key, frame, into = self._recipe_side('raised_strip', name, outline, direction)
+        host_key = self._host(host)
+        start = len(self.nodes)
+        self._positive('raised_strip', name, 'height', height)
+        top_outline = self._copy_outline(key, name + '_TopOutline')
+        blank = self.extrude(name + '_Blank', key, direction=into, until=('up_to_body', host_key))
+        strip = self.extrude(name, top_outline, operation='cut', direction=into,
+                             until=('offset_from_face', FaceRef(host_key, None, into), scalar(height)),
+                             scope=[blank.name])
+        self._record_recipe('raised_strip', name, host_key, key, name, start, into=list(into))
+        return strip
+
+    def facet(self, name, host, outline, *, direction=None):
+        """A flat face cut into host: everything of host on the outer side of the outline plane inside the outline
+        goes (natively a cut through all from the plane outward, no draft); the plane becomes a face of host there.
+        direction runs from the outline into the host (default against the plane normal). Consumes host and
+        outline; returns the cut body.
+        """
+        key, frame, into = self._recipe_side('facet', name, outline, direction)
+        host_key = self._host(host)
+        start = len(self.nodes)
+        result = self.extrude(name, key, operation='cut', direction=tuple(-v for v in into), until='through_all',
+                              scope=[host_key])
+        self._record_recipe('facet', name, host_key, key, name, start, into=list(into))
+        return result
+
+    def groove(self, name, host, points, *, width=0.3, depth=None, direction=None, max_piece_mm=15):
+        """A groove width mm wide along a line on host (a panel gap, a parting line). The spline through points is
+        projected onto the live host at every build (along direction, or to the closest point), split where the
+        points turn more than 30 degrees and into pieces of at most max_piece_mm, and a tube of diameter width is cut
+        along each piece (natively a sweep cut with a circular profile), its centre on the surface: depth width/2; a
+        depth other than that moves the centre along direction. Consumes host; returns the grooved body."""
+        identifier(name)
+        host_key = self._host(host)
+        geometry = {'seeds': [host_key], 'points': self._point_list(points, 3, f"groove '{name}'"),
+                    'width': scalar(width), 'max_piece_mm': scalar(max_piece_mm)}
+        if depth is not None:
+            geometry['depth'] = scalar(depth)
+        if direction is not None:
+            geometry['direction'] = vector(direction)
+        start = len(self.nodes)
+        result = self._add(name, 'groove', **geometry)
+        self._consumed[host_key] = name
+        self._record_recipe('groove', name, host_key, None, name, start)
+        return result
 
     def _cone(self, component):
         """The component and everything it consumed, transitively, in program order."""
@@ -709,6 +1310,7 @@ class ShapeProgram:
         for node in cone:
             geometry = self._renamed(copy_module.deepcopy(node['geometry']), rename)
             self._add(rename[node['id']], node['kind'], **geometry)
+            self._outputs[rename[node['id']]] = self._outputs[node['id']]
         for item, consumer in list(self._consumed.items()):
             if item in rename and consumer in rename:
                 self._consumed[rename[item]] = rename[consumer]
@@ -942,8 +1544,14 @@ class ShapeProgram:
     def mirror(self, name, components, *, plane="Right"):
         if plane not in {"Front", "Top", "Right"}:
             raise ProgramError("INVALID_PLANE", "Mirror uses Front, Top or Right")
-        seeds = self._seeds(components)
-        return self._add(name, "mirror", seeds=seeds, plane=plane)
+        seeds = self._seeds(components, output=('solid', 'sheet'))
+        outputs = {self._outputs[seed] for seed in seeds}
+        if len(outputs) > 1:
+            raise ProgramError('INVALID_COMPONENT_TYPE', f"mirror '{name}': mirror solids and surfaces separately",
+                               component=name, seeds=seeds)
+        result = self._add(name, "mirror", seeds=seeds, plane=plane)
+        self._outputs[name] = outputs.pop()
+        return result
 
     def pattern(self, name, components, *, count, step=None, axis=None, center=(0, 0, 0)):
         """One native body pattern; like mirror it copies its input, so the component holds the copies."""
@@ -967,6 +1575,7 @@ class ShapeProgram:
             raise ProgramError("EMPTY_PROGRAM", "The program creates no shapes")
         resolved = []
         body_counts = {}
+        self._freeform_plans = {}
         for node in self.nodes:
             try:
                 resolved.append(self._compile_node(node, body_counts))
@@ -987,7 +1596,9 @@ class ShapeProgram:
                 "component_call_lines": {name: lines[1] for name, lines in self.lines.items()
                                          if lines[1] and lines[1] != lines[0]},
                 **({"accepted_warnings": list(self.accepted_warnings)} if self.accepted_warnings else {}),
-                **({"appearances": self._checked_appearances()} if self.appearances else {})}
+                **({"appearances": self._checked_appearances()} if self.appearances else {}),
+                # The recipes (S7) and the nodes each one made, for the draft checks; not part of the hash.
+                **({"recipes": [dict(item) for item in self.recipes]} if self.recipes else {})}
 
     def _checked_appearances(self):
         known = {node['id'] for node in self.nodes}
@@ -1036,6 +1647,8 @@ class ShapeProgram:
             if g['thickness']<=0:
                 raise ProgramError('INVALID_THICKNESS', f"surface_patch '{name}': thickness must be positive",
                                    value=g['thickness'])
+        elif kind in FREEFORM_KINDS:
+            count = self._freeform_node(kind, name, g, body_counts)
         elif kind == 'anchored_extrude':
             if body_counts[g['seeds'][0]] != 1:
                 raise ProgramError('ANCHOR_BODY_SCOPE', 'An anchor host must own exactly one body')
@@ -1124,6 +1737,49 @@ class ShapeProgram:
         if numbers and max(numbers) > 1e6:
             raise ProgramError("MODEL_SIZE_LIMIT", "Model coordinates exceed 1 km")
         return {**node, "geometry": g}
+
+    def _freeform_node(self, kind, name, g, body_counts):
+        """Check a plane, outline, curve, extrude or surface with its native plan; the number of solid bodies it
+        makes."""
+        plan = plan_freeform(kind, name, g, self._freeform_plans)
+        self._freeform_plans[name] = plan
+        if kind in SHEET_KINDS:
+            if kind == 'cut_with_surface':
+                if body_counts[plan['target']] != 1:
+                    raise ProgramError('SURFACE_BODY_SCOPE', f"cut_with_surface '{name}': the target {plan['target']} "
+                                       f"has {body_counts[plan['target']]} bodies; it must have one",
+                                       target=plan['target'])
+                return 1
+            return 1 if self._outputs[name] == 'solid' else 0
+        if kind == 'groove':
+            if body_counts[plan['host']] != 1:
+                raise ProgramError('GROOVE_BODY_SCOPE', f"groove '{name}': the host {plan['host']} has "
+                                   f"{body_counts[plan['host']]} bodies; it must have one", host=plan['host'])
+            return 1
+        if kind == 'split_region':
+            if body_counts[plan['host']] != 1:
+                raise ProgramError('SPLIT_BODY_SCOPE', f"split_region '{name}': the host {plan['host']} has "
+                                   f"{body_counts[plan['host']]} bodies; it must have one", host=plan['host'])
+            return 0
+        if kind in HELPER_KINDS:
+            if kind == 'surface_curve' and body_counts[g['seeds'][0]] != 1:
+                raise ProgramError('INVALID_SURFACE_SCOPE', f"surface_curve '{name}': the host "
+                                   f"{g['seeds'][0]} must have one body", host=g['seeds'][0])
+            return 0
+        seeds, roles = g['seeds'], g['roles']
+        for role, what in (('body', 'the end body'), ('face_host', 'the host of the end face')):
+            if role in roles and body_counts[seeds[roles[role]]] != 1:
+                raise ProgramError('EXTRUDE_BODY_SCOPE', f"extrude '{name}': {what} {seeds[roles[role]]} has "
+                                   f"{body_counts[seeds[roles[role]]]} bodies; it must have one",
+                                   target=seeds[roles[role]])
+        if plan['operation'] == 'new':
+            return plan['outer_loops']
+        if plan['operation'] == 'join':
+            if body_counts[plan['scope'][0]] != 1:
+                raise ProgramError('EXTRUDE_BODY_SCOPE', f"extrude '{name}': a join merges into one body; "
+                                   f"{plan['scope'][0]} has {body_counts[plan['scope'][0]]}", target=plan['scope'][0])
+            return 1
+        return sum(body_counts[key] for key in plan['scope'])
 
     @staticmethod
     def _panel_sectors(g, name):
@@ -1267,9 +1923,27 @@ def _parameters_in(expr):
 
 
 def math_functions(model):
-    """Math beyond sin, cos and sqrt: the symbolic ones follow parameters, the rest take numbers."""
+    """Math of shape programs. sin, cos, sqrt, tan, hypot, radians and degrees follow a parameter into native
+    equations (an argument with a parameter gives an expression) and give plain numbers otherwise, so a helper can
+    compare, take abs() or raise to a power what they return; the rest take numbers only.
+
+    Until 6.44 sin, cos and sqrt gave an expression for numbers too (found writing car-body-lite: sin(0.5) > 0 and
+    abs(sqrt(4)) raised TypeError while tan and hypot gave numbers). The evaluated geometry is the same to the bit, so
+    a part saved before keeps every component on its next edit; program_hash (taken from the expression graph)
+    differs, and an equation curve that multiplies a parameter by such a constant is written once more with its
+    factors in the other order (the same value).
+    """
     def symbolic(value):
         return isinstance(value, Expr) and _parameters_in(value)
+
+    def sin(x):
+        return model.sin(x) if symbolic(x) else math.sin(_number(x, 'sin'))
+
+    def cos(x):
+        return model.cos(x) if symbolic(x) else math.cos(_number(x, 'cos'))
+
+    def sqrt(x):
+        return model.sqrt(x) if symbolic(x) else math.sqrt(_number(x, 'sqrt'))
 
     def tan(x):
         return model.sin(x) / model.cos(x) if symbolic(x) else math.tan(_number(x, 'tan'))
@@ -1288,7 +1962,8 @@ def math_functions(model):
     def numeric(name, function):
         return lambda *args: function(*(_number(v, name) for v in args))
 
-    functions = {'tan': tan, 'hypot': hypot, 'radians': radians, 'degrees': degrees}
+    functions = {'sin': sin, 'cos': cos, 'sqrt': sqrt, 'tan': tan, 'hypot': hypot, 'radians': radians,
+                 'degrees': degrees}
     for name in ('atan', 'asin', 'acos', 'atan2', 'floor', 'ceil', 'exp', 'log', 'fabs', 'copysign'):
         functions[name] = numeric(name, getattr(math, name))
     functions['e'] = math.e
@@ -1393,7 +2068,7 @@ def _run_program(code, parameters, recipe_versions):
                 reversed=reversed, sorted=sorted, any=any, all=all, set=set, frozenset=frozenset,
                 isinstance=isinstance, map=map, filter=filter, divmod=divmod, ValueError=ValueError)
     namespace = {"__builtins__": safe, "model": model, "pi": math.pi, LOOP_STEP_NAME: loop_step,
-                 "sin": model.sin, "cos": model.cos, "sqrt": model.sqrt, **math_functions(model)}
+                 **math_functions(model)}
     remaining = 50000
     def trace(frame, event, arg):
         nonlocal remaining

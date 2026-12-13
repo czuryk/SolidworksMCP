@@ -109,20 +109,46 @@ def reconcile_native(automation,doc,record,program,timer=None):
     consumers={seed:s['id'] for s in after if s['id'] in preserved
                for seed in (s['seeds'] if s['kind']=='combine' else s.get('consumes',[]))}
     actual={persist(doc,b) for b in automation._get_solid_bodies(doc)}
-    found=set()
+    from .shape_sheets import sheet_bodies
+    actual_sheets={persist(doc,b) for b in sheet_bodies(doc)}
+    found=set();found_sheets=set()
     for name,component in native['components'].items():
         component['bodies']=[];component.pop('consumed_by',None)
+        if 'sheets' in component:component['sheets']=[]
         if name in consumers:
             component['consumed_by']=consumers[name];component['face_count']=0
             continue
+        for output in native['ownership'][name].get('sheet_outputs',[]):
+            # Surface bodies come back by identity too, when a knit or thicken that absorbed them was removed.
+            try:
+                sheet=typed(restore(doc,output['persistent_id']),'IBody2')
+            except ProgramError as exc:
+                raise ProgramError('NATIVE_MAPPING_STALE',
+                    f"The surface body {output['name']} of the preserved component {name} is gone after removing "
+                    f"{', '.join(plan['remove'][:8])}",component=name,body=output['name'],
+                    removed=plan['remove'][:16]) from exc
+            ref=persist(doc,sheet)
+            if ref not in actual_sheets or ref in found_sheets:
+                raise ProgramError('NATIVE_BODY_MAPPING_STALE','Cannot restore unique surface ownership: '+name)
+            found_sheets.add(ref);sheet.Name=output['name'];component['sheets'].append(output['name'])
         for output in native['ownership'][name]['outputs']:
-            body=typed(restore(doc,output['persistent_id']),'IBody2')
+            try:
+                body=typed(restore(doc,output['persistent_id']),'IBody2')
+            except ProgramError as exc:
+                # Name what went missing: a preserved feature that lost its body when the removed ones went.
+                raise ProgramError('NATIVE_MAPPING_STALE',
+                    f"The body {output['name']} of the preserved component {name} is gone after removing "
+                    f"{', '.join(plan['remove'][:8])}: it depends on them natively without the program saying so",
+                    component=name,body=output['name'],removed=plan['remove'][:16]) from exc
             ref=persist(doc,body)
             if ref not in actual or ref in found:
                 raise ProgramError('NATIVE_BODY_MAPPING_STALE','Cannot restore unique body ownership: '+name)
             found.add(ref);body.Name=output['name'];component['bodies'].append(output['name'])
     if found!=actual:
         raise ProgramError('NATIVE_BODY_MAPPING_STALE','Reconciliation left unowned solid bodies')
+    if any('sheets' in item for item in native['components'].values()) and found_sheets!=actual_sheets:
+        raise ProgramError('NATIVE_BODY_MAPPING_STALE','Reconciliation left unowned surface bodies',
+                           unowned=len(actual_sheets-found_sheets))
     subset=reduced_program(program,preserved)
     native['recipe_topology']=topology([s for s in after if s['id'] in preserved])
     # Existing definitions may change together with topology. They still update

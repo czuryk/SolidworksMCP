@@ -11,11 +11,16 @@ NUMERIC_MM = 1e-7
 CLEARANCE_SLACK_MM = 1e-3
 
 
+# Pairs of one inspect_model call (maxItems of body_pairs in shape_tools.py). The pairs are measured
+# one after another; 8 made a 20-joint figure need three calls.
+MAX_BODY_PAIRS = 32
+
+
 def validate_pairs(queries):
     if queries is None:
         return []
-    if not isinstance(queries, list) or not 1 <= len(queries) <= 8:
-        raise ProgramError('INVALID_BODY_PAIRS', 'Supply one to eight targeted body pairs')
+    if not isinstance(queries, list) or not 1 <= len(queries) <= MAX_BODY_PAIRS:
+        raise ProgramError('INVALID_BODY_PAIRS', f'Supply one to {MAX_BODY_PAIRS} targeted body pairs')
     ids = set()
     for q in queries:
         # scale: the model is printed this many times larger; clearance limits are then print mm.
@@ -172,6 +177,84 @@ def measure_pair(doc, a, b, query=None):
             **({'raw_mm': round(distance, 6)} if distance is not None else {}),
             **({'within_numeric_tolerance': True} if passed and strict is False else {})}
     return evidence
+
+
+MAX_INTERFERENCE_PAIRS = 400
+
+
+def validate_interference(options):
+    """V2: {bodies: [names] (default every solid body), min_clearance_mm (0.1), max_pairs (200)} or None."""
+    if options is None:
+        return None
+    if not isinstance(options, dict) or set(options) - {'bodies', 'min_clearance_mm', 'max_pairs'}:
+        raise ProgramError('INVALID_INTERFERENCE', 'interference is {bodies, min_clearance_mm, max_pairs}')
+    bodies = options.get('bodies')
+    if bodies is not None and (not isinstance(bodies, list) or not 2 <= len(bodies) <= 200 or
+                               not all(isinstance(name, str) and name for name in bodies)):
+        raise ProgramError('INVALID_INTERFERENCE', 'interference.bodies is a list of 2 to 200 body names')
+    clearance = options.get('min_clearance_mm', .1)
+    if isinstance(clearance, bool) or not isinstance(clearance, (int, float)) or not 0 <= clearance <= 100:
+        raise ProgramError('INVALID_INTERFERENCE', 'min_clearance_mm is 0 to 100 mm')
+    pairs = options.get('max_pairs', 200)
+    if isinstance(pairs, bool) or not isinstance(pairs, int) or not 1 <= pairs <= MAX_INTERFERENCE_PAIRS:
+        raise ProgramError('INVALID_INTERFERENCE', f'max_pairs is 1 to {MAX_INTERFERENCE_PAIRS}')
+    return {'bodies': bodies, 'min_clearance_mm': float(clearance), 'max_pairs': pairs}
+
+
+def box_distance(a, b):
+    """Distance between two boxes [x0, y0, z0, x1, y1, z1] mm: a lower bound of the distance of their bodies."""
+    gaps = [max(a[i] - b[i + 3], b[i] - a[i + 3], 0.) for i in range(3)]
+    return math.sqrt(sum(gap * gap for gap in gaps))
+
+
+def interference_scan(automation, doc, options):
+    """Every pair of bodies at once. Pairs whose boxes lie farther apart than the clearance
+    are skipped; the others get ClosestDistance and an intersection of copies (measure_pair), nearest boxes first,
+    at most max_pairs. Overlaps, clearances below min_clearance_mm and unmeasured pairs come back by name."""
+    import time
+    started = time.perf_counter()
+    found = {str(com_get(b, 'Name')): b for b in automation._get_solid_bodies(doc)}
+    wanted = options.get('bodies')
+    if wanted is not None:
+        missing = [name for name in wanted if name not in found]
+        if missing:
+            raise ProgramError('BODY_NOT_FOUND', ', '.join(missing[:8]), bodies=missing)
+        found = {name: found[name] for name in wanted}
+    boxes = {}
+    for name, body in found.items():
+        box = com_get(body, 'GetBodyBox', default=None)
+        if box:
+            boxes[name] = [float(v) * 1000. for v in list(box)[:6]]
+    names = sorted(boxes)
+    margin = options['min_clearance_mm'] + CLEARANCE_SLACK_MM
+    candidates, pruned = [], 0
+    for index, a in enumerate(names):
+        for b in names[index + 1:]:
+            gap = box_distance(boxes[a], boxes[b])
+            if gap > margin:
+                pruned += 1
+            else:
+                candidates.append((gap, a, b))
+    candidates.sort()
+    checked = candidates[:options['max_pairs']]
+    overlaps, close, unknown = [], [], []
+    for _, a, b in checked:
+        evidence = measure_pair(doc, found[a], found[b], {'min_clearance_mm': options['min_clearance_mm']})
+        if evidence['relation'] == 'OVERLAP':
+            overlaps.append({'a': a, 'b': b, 'volume_mm3': round(evidence['intersection_volume_mm3'], 4)})
+        elif evidence['relation'] in ('SEPARATED', 'CONTACT_OR_NEAR'):
+            if evidence['clearance_mm'] + CLEARANCE_SLACK_MM < options['min_clearance_mm']:
+                close.append({'a': a, 'b': b, 'clearance_mm': round(evidence['clearance_mm'], 4),
+                              **({'points_mm': [[round(v, 3) for v in p] for p in evidence['closest_points_mm']]}
+                                 if evidence.get('closest_points_mm') else {})})
+        else:
+            unknown.append({'a': a, 'b': b, 'errors': [item.get('code') for item in evidence['errors']][:3]})
+    total = len(names) * (len(names) - 1) // 2
+    return {'bodies': len(names), 'pairs': total, 'pruned_by_box': pruned, 'checked': len(checked),
+            'not_checked': len(candidates) - len(checked), 'min_clearance_mm': options['min_clearance_mm'],
+            'overlaps': overlaps, 'too_close': close, 'unknown': unknown,
+            'passed': (not overlaps and not close and not unknown and len(candidates) == len(checked)),
+            'elapsed_ms': round((time.perf_counter() - started) * 1000)}
 
 
 def local_evidence(automation, doc, query, a, b, bodies, cache_key=None):

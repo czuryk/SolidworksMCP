@@ -55,6 +55,16 @@ class BodyOperations:
             logger.debug(f"GetBodies2 failed: {e}")
             return []
 
+    def _get_sheet_bodies(self, doc, include_hidden: bool = True):
+        """Get sheet (surface) bodies of a part document (list, possibly empty)."""
+        try:
+            bodies = doc.GetBodies2(int(SwBodyType.swSheetBody),
+                                    not include_hidden)
+            return list(bodies) if bodies else []
+        except Exception as e:
+            logger.debug(f"GetBodies2 (sheets) failed: {e}")
+            return []
+
     def _find_body(self, doc, name: str):
         """Find a solid body by exact name (hidden bodies included)."""
         for body in self._get_solid_bodies(doc, include_hidden=True):
@@ -146,6 +156,10 @@ class BodyOperations:
                 return err
 
             body = self._find_body(doc, name)
+            if body is None:
+                # Surface bodies (sheets) too: export_model needs them hidden (VISIBLE_SURFACE_BODIES).
+                body = next((b for b in (doc.GetBodies2(1, False) or [])
+                             if str(com_get(b, "Name", default="")) == name), None)
             if body is None:
                 names = [com_get(b, "Name", default="?")
                          for b in self._get_solid_bodies(doc)]

@@ -4,6 +4,7 @@ import asyncio
 import base64
 import io
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -134,13 +135,20 @@ class IntegrationBoundaryTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp)/'image.png'
             Image.new('RGB', (1600, 800), (35, 70, 140)).save(path)
-            result = tool_result_content('observe_model', {
-                'success': True, 'message': 'test',
-                'data': {'images': [{'view': 'front', 'path': str(path)}]}})
+            observed = {'success': True, 'message': 'test', 'data': {'images': [{'view': 'front', 'path': str(path)}]}}
+            result = tool_result_content('observe_model', observed, 'inline')
             frame = next(c for c in result.content if c.type == 'image')
             with Image.open(io.BytesIO(base64.b64decode(frame.data))) as img:
                 self.assertEqual(img.size, (1400, 700))
                 self.assertEqual(img.getpixel((100,100)), (35,70,140))
+            # D7: a thumbnail unless the call asks for the full image.
+            with patch.dict(os.environ, {}, clear=False):
+                os.environ.pop('SOLIDWORKS_MCP_RETURN_IMAGES', None)
+                os.environ.pop('SOLIDWORKS_MCP_INLINE_IMAGES', None)
+                preview = tool_result_content('observe_model', observed)
+            frame = next(c for c in preview.content if c.type == 'image')
+            with Image.open(io.BytesIO(base64.b64decode(frame.data))) as img:
+                self.assertEqual(img.size, (256, 128))
             legacy = tool_result_content('take_screenshot', {
                 'success': True, 'message': 'test',
                 'data': {'path': str(path), 'frame_unreadable': True}})

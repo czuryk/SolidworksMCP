@@ -30,26 +30,48 @@ and inspect native body health. Export SLDPRT, STEP and per-body STL with
 validation results and file hashes. See exactly what passed and what still needs
 checking.
 
-## New in 6.31-6.33
+## What's new since 6.33
 
-- **Reverse engineering from a mesh.** Compare the built bodies with an STL, OBJ or
-  PLY reference in 3D: distances both ways, clusters tied to the program components,
-  and the findings distances hide, such as turned faces, moved or missing edges and
-  surfaces uniformly off below the tolerance. Study the reference itself without
-  SOLIDWORKS: sections, height maps, crease lines and primitive fits.
-- **Faster on large parts.** Edits, inspections and exports of parts with hundreds
-  of components run several times faster; delivery checks are cached per revision,
-  and after an edit only the changed bodies are checked again.
-- **Printable multi-part models.** Fit checks for coaxial pins and holes, local
-  gaps, stability on the build plate and the thinnest walls, with intended relief
-  accepted explicitly.
-- **Colours.** Colour components in the shape program or any open part by rule, and
-  export a coloured STEP and a 3MF with body names.
-- **Works with more MCP clients.** Flat schemas, a portable profile for strict
-  function-calling APIs, repair of arguments sent as text and compact answers.
-  Claude Code waits for a whole build or export in one call.
-- **Turntable for a video.** `present_model` frames the model for the whole turn,
-  adds a 3D look and turns it in small even steps for a screen recording.
+- **Assemblies.** Read an assembly and place, move, fix and check its components; split
+  a multibody part into part files and an assembly; describe an assembly as a short
+  program with ports, mates, subassemblies, patterns, mirrors and motion checks; drive
+  its parts top down from shared parameters or a master skeleton part; make
+  subassemblies flexible; deliver it as STEP, an STL per part and 3MF.
+- **Scripts for parts without a shape program.** `execute_python` runs script files
+  with arguments in a session namespace, shows its output while it runs and can take a
+  checkpoint first. Helpers build and measure features, bodies, planes, sketches,
+  curves, surfaces, fillets and chamfers, and every answer says what the script
+  changed, also after a failure.
+- **Checked operations.** `extrude_checked`, `sweep_checked`, `revolve_checked` and
+  `loft_checked` build a feature, check it against what was asked (volume, rays, the
+  bodies it may change), delete a wrong result and say why nothing was built;
+  `insert_and_pocket` cuts an insert and its pocket with a clearance for multi-colour
+  3D printing.
+- **A safer feature tree.** Checkpoints of a part, `feature_health`, `delete_features`
+  without a cascade and no What's Wrong dialog in the way; commands that suppress,
+  move a sketch to another plane, group, reorder and roll back, each with a checkpoint,
+  a body comparison and an undo call.
+- **More in shape programs.** Planes, outlines with arcs and splines, curves on a live
+  surface and extrudes with end conditions, draft and scope; boundary, loft, planar and
+  offset surfaces, knit, thicken and cut with a surface; zones of faces and trimmed
+  sheets; one-line recipes for a recess, an inlay, a raised strip, a facet and a groove.
+- **Inspection in numbers.** `probe_model` measures the built part or its draft (height
+  maps, sections, rays, the difference to a reference); curvature and smoothness of
+  faces; overhangs and undercuts for printing; interference of every pair of bodies,
+  insertion paths and kernel faults.
+- **Import and export.** STEP, IGES and Parasolid files open as new parts with a
+  diagnosis of their bodies; STL meshes come from the tessellation of SOLIDWORKS
+  itself, so exports run several times faster; parts of more than 64 bodies and whole
+  assemblies are delivered.
+- **Faster on large parts.** Scripts run inside one SOLIDWORKS command scope (COM calls
+  more than ten times faster), the feature tree is read up to 35 times faster, rays against
+  many bodies about 70 times faster, colour rules read and repaint only the bodies
+  concerned, and after a small change only the changed bodies are measured again.
+- **Session reliability.** Documents open silently without the external references
+  dialog, a voluntary session lease keeps restarts away from a long job,
+  `restart_solidworks` can save the unsaved documents first or end a hung SOLIDWORKS
+  outside the queue, and a session journal that cannot be written no longer
+  quarantines the session.
 
 [Full release notes](CHANGELOG.md)
 
@@ -77,15 +99,16 @@ or [follow the installation steps](docs/setup.md#install-the-companion-skill).
 
 - [`get_model_context`](docs/tools.md#get_model_context) — Read the active model, parameters, bodies and editable source.
 - [`model_api_lookup`](docs/tools.md#model_api_lookup) — Find modeling commands, examples and ready-to-use joint templates.
-- [`execute_model_code`](docs/tools.md#execute_model_code) — Preview, build, edit or revert a native parametric model.
+- [`execute_model_code`](docs/tools.md#execute_model_code) — Preview, build, edit or revert a native parametric part or assembly.
 - [`observe_model`](docs/tools.md#observe_model) — Capture native views, custom camera angles and close-ups.
 - [`measure_reference`](docs/tools.md#measure_reference) — Measure dimensions and selected details in a reference image.
 - [`compare_reference`](docs/tools.md#compare_reference) — Compare model proportions with a reference image or mesh and highlight deviations.
 - [`compare_mesh`](docs/tools.md#compare_mesh) — Compare the built bodies with a reference 3D mesh: distances, clusters and shape findings.
 - [`probe_reference`](docs/tools.md#probe_reference) — Measure a reference mesh: renders, sections, height maps, crease lines and fits.
 - [`section_reference`](docs/tools.md#section_reference) — Compare one plane section of the bodies and the reference mesh.
-- [`inspect_model`](docs/tools.md#inspect_model) — Check native geometry, dimensions, fits and printability.
-- [`export_model`](docs/tools.md#export_model) — Export validated SLDPRT, STEP and per-body STL with a results manifest.
+- [`inspect_model`](docs/tools.md#inspect_model) — Check native geometry, dimensions, fits, printability, smoothness and assembly motion.
+- [`probe_model`](docs/tools.md#probe_model) — Measure the built part or its draft: rays, height maps, sections and the difference to a reference mesh.
+- [`export_model`](docs/tools.md#export_model) — Export a validated part or assembly as SLDPRT, STEP, STL and 3MF with a results manifest.
 
 [And more.](docs/tools.md)
 
@@ -112,7 +135,14 @@ Discover and call these operations through [`expert_tools`](docs/tools.md#expert
 - [`linear_pattern`](docs/tools.md#linear_pattern) — Repeat features along a direction at a defined spacing.
 - [`circular_pattern`](docs/tools.md#circular_pattern) — Repeat features around an axis at a defined angle.
 - [`reference_plane`](docs/tools.md#reference_plane) — Create a construction plane offset from an existing plane or face.
+- [`feature_health`](docs/tools.md#feature_health) — List every feature with an error or a warning, and the solid bodies, in one call.
+- [`delete_features`](docs/tools.md#delete_features) — Delete exactly the named features; a dependent refuses the call instead of a silent cascade.
+- [`suppress_features`](docs/tools.md#suppress_features) — Suppress or unsuppress features and report what changed with them.
+- [`reorder_feature`](docs/tools.md#reorder_feature) — Move a feature in the tree, into a folder, to the top or the end.
+- [`rollback_to`](docs/tools.md#rollback_to) — Move the rollback bar before a feature or back to the end.
+- [`set_sketch_plane`](docs/tools.md#set_sketch_plane) — Put a sketch onto another plane, keeping the geometry by default.
 - [`create_multibody_insert`](docs/tools.md#create_multibody_insert) — Build a matching insert and host pocket with verified clearance.
+- [`split_part_to_assembly`](docs/tools.md#split_part_to_assembly) — Turn a multibody part into part files and an assembly in the same place.
 - [`check_clearance`](docs/tools.md#check_clearance) — Measure the gap or overlap between two named bodies.
 - [`probe_section`](docs/tools.md#probe_section) — Sample a section of visible geometry with a radial set of rays.
 - [`probe_rays`](docs/tools.md#probe_rays) — Locate the first visible surface hit along each ray in a batch.
@@ -123,11 +153,16 @@ Discover and call these operations through [`expert_tools`](docs/tools.md#expert
 - [`present_model`](docs/tools.md#present_model) — Turn the model in front of the camera for a screen recording, framed for the whole turn.
 - [`open_document`](docs/tools.md#open_document) — Open an existing SOLIDWORKS document.
 - [`save_document`](docs/tools.md#save_document) — Save the active document to its current or a specified path.
+- [`import_file`](docs/tools.md#import_file) — Open a STEP, IGES or Parasolid file as a new part and diagnose its bodies.
+- [`create_checkpoint`](docs/tools.md#create_checkpoint) — Copy a part to a checkpoint before risky work.
+- [`restore_checkpoint`](docs/tools.md#restore_checkpoint) — Put a part back as it was at a checkpoint.
 - [`run_transaction`](docs/tools.md#run_transaction) — Execute supported operations with checkpoints, checks and rollback.
 - [`execute_cad_plan`](docs/tools.md#execute_cad_plan) — Run a bounded operation sequence with conditions and references to earlier results.
-- [`execute_python`](docs/tools.md#execute_python) — Run custom Python against the live SOLIDWORKS API with shared COM helpers.
+- [`execute_python`](docs/tools.md#execute_python) — Run Python scripts against the live SOLIDWORKS API with checked build helpers.
+- [`register_helpers`](docs/tools.md#register_helpers) — Run your own helper files before every `execute_python` script.
 - [`get_capabilities`](docs/tools.md#get_capabilities) — Check supported operations, export formats and optional vectorization readiness.
 - [`restart_solidworks`](docs/tools.md#restart_solidworks) — Restart SOLIDWORKS with unsaved-document checks and verified reconnection.
+- [`session_lease`](docs/tools.md#session_lease) — Keep restarts of a shared SOLIDWORKS session away from a long job.
 
 [And more.](docs/tools.md#expert-index)
 
@@ -168,6 +203,11 @@ model.revolve("Pedestal", [(0, 20), (Height / 4, 20), (Height, 8)])
 
 Pass it to `execute_model_code` in `analyze` mode to preview, then `create` with a
 new absolute `.SLDPRT` path to build. [Continue with the modeling guide](docs/modeling-guide.md).
+
+Existing parts without a shape program are changed by `execute_python` scripts with
+checked build helpers, and assemblies are described as short assembly programs:
+see [parts without a shape program](docs/modeling-guide.md#parts-without-a-shape-program)
+and [assemblies](docs/modeling-guide.md#assemblies).
 
 ## Explore
 

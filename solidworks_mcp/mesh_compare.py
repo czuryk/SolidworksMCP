@@ -72,7 +72,7 @@ def transform_matrix(transform):
 
 
 _REFERENCE_CACHE = {}
-REFERENCE_CACHE_SIZE = 2
+REFERENCE_CACHE_SIZE = 6       # probe_reference(meshes=...) loads several parts of one reference per call
 
 
 def load_reference(path, transform=None):
@@ -1228,6 +1228,57 @@ def section_segments(triangles, origin, normal):
     return ordered.reshape(-1, 2, 3)
 
 
+ZONE_SLACK_MM = 1e-6      # a section in a face of the zone box (a flat zone) stays inside it
+
+
+def crop_to_box(triangles, low, high):
+    """The triangles whose bounding box meets the box [low, high]: only they can cut a section inside it."""
+    triangles = np.asarray(triangles, float).reshape(-1, 3, 3)
+    keep = np.all((triangles.min(axis=1) <= high + ZONE_SLACK_MM) & (triangles.max(axis=1) >= low - ZONE_SLACK_MM),
+                  axis=1)
+    return triangles[keep]
+
+
+def clip_segments(segments, low, high):
+    """The parts of 3D segments (S, 2, 3) inside the box [low, high] (Liang-Barsky); empty pieces are dropped."""
+    segments = np.asarray(segments, float).reshape(-1, 2, 3)
+    if not len(segments):
+        return segments
+    low, high = np.asarray(low, float) - ZONE_SLACK_MM, np.asarray(high, float) + ZONE_SLACK_MM
+    start, step = segments[:, 0], segments[:, 1] - segments[:, 0]
+    enter, leave = np.zeros(len(segments)), np.ones(len(segments))
+    for axis in range(3):
+        along = step[:, axis]
+        flat = np.abs(along) < 1e-12
+        safe = np.where(flat, 1., along)
+        a, b = (low[axis] - start[:, axis]) / safe, (high[axis] - start[:, axis]) / safe
+        enter = np.where(flat, enter, np.maximum(enter, np.minimum(a, b)))
+        leave = np.where(flat, leave, np.minimum(leave, np.maximum(a, b)))
+        # A segment parallel to this slab is inside it or wholly out.
+        leave = np.where(flat & ((start[:, axis] < low[axis]) | (start[:, axis] > high[axis])), -1., leave)
+    keep = leave - enter > 1e-12
+    return np.stack([start + step * enter[:, None], start + step * leave[:, None]], axis=1)[keep]
+
+
+def box_section_bounds(low, high, origin, normal, u, v):
+    """[[u, v] min, max] of the polygon where the plane cuts the box [low, high]; None when the plane misses it."""
+    corners = np.array([[x, y, z] for x in (low[0], high[0]) for y in (low[1], high[1]) for z in (low[2], high[2])],
+                       float)
+    side = (corners - origin) @ (np.asarray(normal, float) / np.linalg.norm(normal))
+    tolerance = ZONE_SLACK_MM
+    points = [corners[i] for i in range(8) if abs(side[i]) <= tolerance]
+    for i in range(8):
+        for j in range(i + 1, 8):
+            if bin(i ^ j).count('1') == 1 and ((side[i] < -tolerance < tolerance < side[j]) or
+                                               (side[j] < -tolerance < tolerance < side[i])):
+                points.append(corners[i] + (corners[j] - corners[i]) * (side[i] / (side[i] - side[j])))
+    if not points:
+        return None
+    relative = np.asarray(points) - origin
+    flat = np.stack([relative @ u, relative @ v], axis=1)
+    return flat.min(axis=0), flat.max(axis=0)
+
+
 def plane_basis(normal):
     normal = np.asarray(normal, float) / np.linalg.norm(normal)
     seed = np.eye(3)[int(np.argmin(np.abs(normal)))]
@@ -1236,8 +1287,10 @@ def plane_basis(normal):
     return u, np.cross(normal, u)
 
 
-def section_compare(model_triangles, reference, plane, directory=None, size=1000):
-    """Plane section of the model bodies and the reference: polylines, deviation and an image."""
+def section_compare(model_triangles, reference, plane, directory=None, size=1000, zone=None):
+    """Plane section of the model bodies and the reference: polylines, deviation and an image. zone
+    [[min x, y, z], [max x, y, z]] cuts both sections to that box and frames the image on it (D3: without it a
+    section of a whole car body answered for the whole car)."""
     if not isinstance(plane, dict):
         raise ProgramError('INVALID_ARGUMENT', 'plane is {axis: X|Y|Z, offset_mm} or {origin, normal}')
     if 'axis' in plane:
@@ -1249,16 +1302,28 @@ def section_compare(model_triangles, reference, plane, directory=None, size=1000
         u, v = {'X': (np.array([0, 0, -1.]), np.array([0, 1., 0])), 'Y': (np.array([1., 0, 0]), np.array([0, 0, -1.])),
                 'Z': (np.array([1., 0, 0]), np.array([0, 1., 0]))}[plane['axis']]
     else:
-        if set(plane) != {'origin', 'normal'}:
+        from .model_probe import plane_keys
+        if plane_keys(plane) != {'origin', 'normal'}:
             raise ProgramError('INVALID_ARGUMENT', 'plane is {origin: [x, y, z], normal: [x, y, z]}')
         origin, normal = np.asarray(plane['origin'], float), np.asarray(plane['normal'], float)
         if np.linalg.norm(normal) < 1e-9:
             raise ProgramError('INVALID_ARGUMENT', 'plane.normal must be nonzero')
         u, v = plane_basis(normal)
-    model = section_segments(model_triangles, origin, normal)
-    other = section_segments(reference, origin, normal)
+    frame = None
+    if zone is not None:
+        (low, high), = validate_boxes([zone], 'zone')
+        frame = box_section_bounds(low, high, origin, normal, u, v)
+        if frame is None:
+            raise ProgramError('INVALID_ARGUMENT', 'zone does not meet the section plane',
+                               zone=[low.tolist(), high.tolist()])
+        model = clip_segments(section_segments(crop_to_box(model_triangles, low, high), origin, normal), low, high)
+        other = clip_segments(section_segments(crop_to_box(reference, low, high), origin, normal), low, high)
+    else:
+        model = section_segments(model_triangles, origin, normal)
+        other = section_segments(reference, origin, normal)
     if not len(model) and not len(other):
-        raise ProgramError('SECTION_EMPTY', 'The plane cuts neither the model nor the reference')
+        raise ProgramError('SECTION_EMPTY', 'The plane cuts neither the model nor the reference' +
+                           (' inside the zone' if zone is not None else ''))
 
     def flat(segments):
         relative = segments - origin
@@ -1268,6 +1333,10 @@ def section_compare(model_triangles, reference, plane, directory=None, size=1000
                         'normal': [round(float(x), 6) for x in normal / np.linalg.norm(normal)],
                         'u': [round(float(x), 6) for x in u], 'v': [round(float(x), 6) for x in v]},
               'model_segments': int(len(model)), 'reference_segments': int(len(other))}
+    if frame is not None:
+        result['zone'] = {'min': [round(float(x), 4) for x in low], 'max': [round(float(x), 4) for x in high],
+                          'frame_uv_mm': [[round(float(x), 3) for x in frame[0]], [round(float(x), 3) for x in frame[1]]],
+                          'note': 'both sections are cut to the zone; the image shows the zone'}
     if len(model) and len(other):
         from scipy.spatial import cKDTree
 
@@ -1289,6 +1358,8 @@ def section_compare(model_triangles, reference, plane, directory=None, size=1000
     everything = np.vstack([p.reshape(-1, 2) for p in (model2, other2) if len(p)])
     low, high = everything.min(axis=0), everything.max(axis=0)
     result['bounds_uv_mm'] = [[round(float(x), 3) for x in low], [round(float(x), 3) for x in high]]
+    if frame is not None:
+        low, high = frame
     if directory is not None:
         from PIL import Image, ImageDraw
         target = Path(directory)

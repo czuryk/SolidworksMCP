@@ -17,6 +17,7 @@ BBOX_METHOD = 'GetExtremePoint+tessellation'
 EXTENT_AGREEMENT_MM = .005   # GetExtremePoint and the body's tessellation agree within this.
 EXTENT_WARNING_MM = .02      # A larger disagreement is reported with create/edit (NATIVE_EXTENT_DISAGREES).
 EXTENT_CACHE_STATES = 4      # Native states (path, configuration, update stamp) whose extents are kept.
+FINGERPRINT_DOCUMENTS = 4    # Documents (path, configuration) whose body prints are kept (P1 p. 5).
 AXIS_NAMES = 'XYZ'
 
 
@@ -209,17 +210,102 @@ def _cached_mesh(automation, key, name):
     return None
 
 
+def body_fingerprint(body):
+    """What a body is for its exact extents: face and edge counts, the
+    approximate box (IBody2.GetBodyBox) and the mass properties (centre, volume, area). Equal prints mean equal
+    geometry, so extents measured under an earlier update stamp of the document still hold. None when a read fails.
+
+    Measured on a copy of the car body (13.12.2026, 1477 features, 63 bodies, 10325 faces): the prints of all bodies
+    cost 3.1 s (GetMassProperties 48 ms a body, the counts and boxes 0.04 s together), while get_model_context after
+    one small feature added at the end measured the extents of every body again: 49.2 s."""
+    item = typed(body, 'IBody2') or body
+    try:
+        props = list(com_get(item, 'GetMassProperties', 1.0) or [])[:5]
+        box = list(com_get(item, 'GetBodyBox') or [])[:6]
+        counts = (int(com_get(item, 'GetFaceCount')), int(com_get(item, 'GetEdgeCount')))
+    except Exception as exc:
+        if is_rpc_disconnect(exc):
+            raise
+        return None
+    if len(props) < 5 or len(box) < 6:
+        return None
+    return counts + tuple(round(float(v), 9) for v in box) + tuple(round(float(v), 12) for v in props)
+
+
+def _fingerprints(automation, key):
+    """{body name: (print, extents)} of the document of a native state key, the latest used kept last."""
+    if key is None:
+        return None
+    table = getattr(automation, '_extent_prints', None)
+    if not isinstance(table, dict):
+        table = {}
+        try:
+            automation._extent_prints = table
+        except Exception:
+            return None
+    document = key[:2]
+    found = table.pop(document, None)
+    table[document] = found if isinstance(found, dict) else {}
+    while len(table) > FINGERPRINT_DOCUMENTS:
+        del table[next(iter(table))]
+    return table[document]
+
+
+def _reused(value):
+    """Extents kept from an earlier measure of an equal body: the geometry (box, points) holds, the face index and
+    the feature of a disagreement may not (another face order, a renamed feature: the review of 6.46.0rc34)."""
+    box, report = copy.deepcopy(value)
+    for item in report.get('disagreements') or []:
+        item.pop('face_index', None)
+        item.pop('feature', None)
+    report['reused'] = True
+    return box, report
+
+
+def _mesh_matches(mesh, faces, body):
+    """Whether a cached tessellation can be the body's: one face index per face, and inside the native box (the
+    update stamp repeats after a revert, so a mesh of another geometry can sit under the same stamp)."""
+    try:
+        owners, triangles = np.asarray(mesh['faces']), np.asarray(mesh['triangles'], dtype=float).reshape(-1, 3)
+        if not len(owners) or int(owners.max()) + 1 != len(faces):
+            return False
+        values = [float(v) * 1000. for v in list(com_get(body, 'GetBodyBox', default=None) or [])[:6]]
+        if len(values) < 6:
+            return True
+        low, high = triangles.min(axis=0), triangles.max(axis=0)
+        return bool(np.all(low >= np.asarray(values[:3]) - 0.5) and np.all(high <= np.asarray(values[3:6]) + 0.5))
+    except Exception as exc:
+        if is_rpc_disconnect(exc):
+            raise
+        return False
+
+
+def content_key(doc, state):
+    """The state of a document for its cached extents: path, configuration and update stamp, and as content_state
+    of the revision the feature count, the save flag and the hash of the saved file (the review of 6.46.0rc34: the
+    update stamp repeats after a revert, so two geometries could share it; the file hash is kept per size and time)."""
+    from .assembly_reading import file_fingerprint
+    return (state['path'].lower(), state['configuration'], state['update_stamp'],
+            int(com_get(doc, 'GetFeatureCount', default=0) or 0), bool(com_get(doc, 'GetSaveFlag', default=False)),
+            file_fingerprint(state['path']))
+
+
 def body_extents(automation, doc, bodies):
     """{body name: (bbox, report)} by robust_bbox; kept per native state of the document.
 
-    bodies: {name: IBody2}. The state is the path, configuration and native update stamp, so
-    get_model_context, inspect_model, observe_model and export_model of one revision measure
-    each body once. A body whose native extremes cannot be read is left out.
+    bodies: {name: IBody2}. The state is the path, configuration and native update stamp with the feature count, the
+    save flag and the hash of the saved file (content_key), so get_model_context, inspect_model, observe_model and
+    export_model of one revision measure each body once. A body whose native extremes cannot be read is left out.
+    Under a new state a body whose print (body_fingerprint) equals the one of its last measure keeps those extents
+    (6.46.0rc34): after a small change only the changed bodies are measured again; such a report says reused and has
+    no face index or feature of the earlier measure.
     """
     try:
         state = geometry_state(doc)
-        key = (state['path'].lower(), state['configuration'], state['update_stamp'])
-    except Exception:
+        key = content_key(doc, state)
+    except Exception as exc:
+        if is_rpc_disconnect(exc):
+            raise
         key = None
     cache = getattr(automation, '_extent_cache', None)
     if not isinstance(cache, dict):
@@ -229,18 +315,26 @@ def body_extents(automation, doc, bodies):
         except Exception:
             pass
     stored = dict(cache.get(key) or {}) if key is not None else {}
+    prints = _fingerprints(automation, key)
     result = {}
     for name, body in bodies.items():
         if name in stored:
             result[name] = copy.deepcopy(stored[name])
+            continue
+        fingerprint = body_fingerprint(body) if prints is not None else None
+        known = prints.get(name) if prints is not None else None
+        if fingerprint is not None and known is not None and known[0] == fingerprint:
+            result[name] = _reused(known[1])
+            stored[name] = copy.deepcopy(result[name])
             continue
         mesh = None
         cached = _cached_mesh(automation, key, name)
         if cached is not None:
             try:
                 faces = list(com_get(body, 'GetFaces') or [])
-                triangles = np.asarray(cached['triangles'], dtype=float)
-                mesh = (triangles.reshape(-1, 3), np.repeat(np.asarray(cached['faces']), 3), faces)
+                if _mesh_matches(cached, faces, body):
+                    triangles = np.asarray(cached['triangles'], dtype=float)
+                    mesh = (triangles.reshape(-1, 3), np.repeat(np.asarray(cached['faces']), 3), faces)
             except Exception as exc:
                 if is_rpc_disconnect(exc):
                     raise
@@ -251,6 +345,8 @@ def body_extents(automation, doc, bodies):
             continue
         result[name] = value
         stored[name] = copy.deepcopy(value)
+        if fingerprint is not None:
+            prints[name] = (fingerprint, copy.deepcopy(value))
     if key is not None:
         cache.pop(key, None)
         cache[key] = stored
@@ -544,6 +640,41 @@ def fault_summary(items):
             'points_mm': points[:FAULT_DETAIL_LIMIT]}
 
 
+def kernel_fault_brief(automation, doc, names=None, codes_limit=8, unreadable=None):
+    """[{body, count, codes}] of the solid bodies the kernel rejects (IBody2.Check3, about
+    0.3 s for a whole car body part); names limits the check to those bodies. Two faults "bad loops" (code 20) lived in
+    BODY from the early passes and broke every Boolean with it while feature_health answered healthy. unreadable (a
+    list) collects the bodies whose Check3 could not be read: they are neither faulty nor checked (the review of
+    6.46.0rc21 found them counted as checked and sound)."""
+    found = []
+    for body in automation._get_solid_bodies(doc) or []:
+        name = str(com_get(body, 'Name'))
+        if names is not None and name not in names:
+            continue
+        try:
+            faults = typed(com_get(typed(body, 'IBody2'), 'Check3'), 'IFaultEntity')
+            count = int(com_get(faults, 'Count'))
+        except Exception as exc:
+            if is_rpc_disconnect(exc):
+                raise
+            if unreadable is not None:
+                unreadable.append(name)
+            continue
+        if count <= 0:
+            continue
+        codes = []
+        for index in range(min(count, codes_limit)):
+            try:
+                code = int(faults.ErrorCode(index))
+            except Exception:
+                continue
+            label = FAULT_CODES.get(code, f'code_{code}')
+            if label not in codes:
+                codes.append(label)
+        found.append({'body': name, 'count': count, 'codes': codes})
+    return found
+
+
 def kernel_faults(automation, doc, ownership=None, names=None):
     """Bodies the kernel rejects: every fault (up to 20 a body) with its code, kind, point and components.
 
@@ -655,7 +786,7 @@ def fault_action(item):
             'A loft or a Boolean with nearly coincident faces is the usual cause; revert or change the program')
 
 
-PRINTABILITY_KEYS = {'min_wall_mm', 'up', 'contact_tolerance_mm', 'accept', 'scale'}
+PRINTABILITY_KEYS = {'min_wall_mm', 'up', 'contact_tolerance_mm', 'accept', 'scale', 'overhang_deg'}
 
 
 def _scale(value, what):
@@ -664,6 +795,120 @@ def _scale(value, what):
     if isinstance(value, bool) or not isinstance(value, (int, float)) or not 0 < value <= 100:
         raise ProgramError('INVALID_ARGUMENT', f'{what} scale is a number in (0, 100]: print mm per model mm')
     return float(value)
+
+
+INSERTION_SAMPLES = 1500
+CONTACT_HIT_MM = 1e-3
+SHADED_DEVIATION = 'swImageQualityShadedDeviation'      # 32 in the SW2026 type library
+CHORD_FALLBACK_MM = .05
+
+
+def chord_tolerance(doc):
+    """How far the display tessellation may lie from the true faces, in mm: the shaded image quality deviation of
+    the document (SW2026: 0.043 mm on a 40 mm part, 0.17 mm on a 240 mm one; the samples of a curved insert floor
+    lay up to 0.010 mm inside its host). CHORD_FALLBACK_MM when it cannot be read."""
+    from .com_utils import resolve_solidworks_constant
+    try:
+        extension = typed(typed(doc, 'IModelDoc2').Extension, 'IModelDocExtension')
+        value = float(extension.GetUserPreferenceDouble(resolve_solidworks_constant(SHADED_DEVIATION), 0)) * 1000.
+    except Exception as exc:
+        if is_rpc_disconnect(exc):
+            raise
+        return CHORD_FALLBACK_MM
+    return value if math.isfinite(value) and value > 0 else CHORD_FALLBACK_MM
+
+
+def insertion_options(value):
+    """{body, host, direction, samples} of insertion, or None."""
+    if value is None:
+        return None
+    if not isinstance(value, dict) or set(value) - {'body', 'host', 'direction', 'samples'} or \
+            not {'body', 'host', 'direction'} <= set(value):
+        raise ProgramError('INVALID_INSERTION', 'insertion is {body, host, direction, samples}')
+    if not all(isinstance(value[key], str) and value[key] for key in ('body', 'host')) or value['body'] == value['host']:
+        raise ProgramError('INVALID_INSERTION', 'body and host are two different body names')
+    direction = value['direction']
+    if (not isinstance(direction, list) or len(direction) != 3 or
+            any(isinstance(v, bool) or not isinstance(v, (int, float)) for v in direction) or
+            sum(float(v) ** 2 for v in direction) < 1e-12):
+        raise ProgramError('INVALID_INSERTION', 'direction is [dx, dy, dz], not all zero')
+    samples = value.get('samples', INSERTION_SAMPLES)
+    if isinstance(samples, bool) or not isinstance(samples, int) or not 50 <= samples <= 20000:
+        raise ProgramError('INVALID_INSERTION', 'samples is 50 to 20000')
+    length = math.sqrt(sum(float(v) ** 2 for v in direction))
+    return {'body': value['body'], 'host': value['host'], 'direction': [float(v) / length for v in direction],
+            'samples': samples}
+
+
+def surface_samples(triangles, count):
+    """About count points spread over a tessellated surface: the vertices and, by area, points inside the
+    triangles (a box has eight vertices only: 6.45.0rc8 through MCP sampled an insert at 8 points)."""
+    triangles = np.asarray(triangles, float).reshape(-1, 3, 3)
+    vertices = np.unique(np.round(triangles.reshape(-1, 3), 4), axis=0)
+    if len(triangles) == 0:
+        return vertices
+    areas = .5 * np.linalg.norm(np.cross(triangles[:, 1] - triangles[:, 0], triangles[:, 2] - triangles[:, 0]),
+                                axis=1)
+    total = float(areas.sum())
+    extra = []
+    if total > 0 and len(vertices) < count:
+        budget = count - len(vertices)
+        for triangle, area in zip(triangles, areas):
+            # A barycentric grid of k steps holds (k + 1)(k + 2) / 2 points; its share of the budget follows the area.
+            share = budget * float(area) / total
+            k = int(max(1, round(math.sqrt(2 * share))))
+            for i in range(k + 1):
+                for j in range(k + 1 - i):
+                    a, b = i / k, j / k
+                    extra.append(triangle[0] + a * (triangle[1] - triangle[0]) + b * (triangle[2] - triangle[0]))
+    points = np.unique(np.round(np.vstack([vertices] + ([np.asarray(extra)] if extra else [])), 4), axis=0)
+    if len(points) > count:
+        points = points[np.linspace(0, len(points) - 1, count).astype(int)]
+    return points
+
+
+def insertion_check(automation, doc, options, revision):
+    """V5: does body slide into host along direction? Rays from points of its surface go back along the path (minus
+    direction) to the host only: a hit means host material lies in the way. On the car body the agent wrote
+    hl_fit_check.py to learn whether a headlight goes into its pocket along the axis."""
+    from .native_mesh import document_meshes, mesh_cache_key
+    from .script_helpers import ray_cast
+    names = {str(com_get(b, 'Name')): b for b in automation._get_solid_bodies(doc)}
+    missing = [name for name in (options['body'], options['host']) if name not in names]
+    if missing:
+        raise ProgramError('BODY_NOT_FOUND', ', '.join(missing), bodies=missing)
+    triangles = document_meshes(automation, doc, {options['body']}, cache_key=mesh_cache_key(doc, revision))[
+        options['body']]
+    points = surface_samples(triangles, options['samples'])
+    back = [-v for v in options['direction']]
+    tolerance = max(CONTACT_HIT_MM, chord_tolerance(doc))
+    rows = ray_cast(points.tolist(), back, bodies=[names[options['host']]], mode='all', doc=doc)
+    blocked, contact = [], 0
+    for point, row in zip(points.tolist(), rows):
+        hits = list(row or [])
+        started_inside = False
+        # F8: a sample of the tessellation lies inside the host by up to the chord error where a curved face of
+        # the body rests on the host (an insert on a curved floor read 30 % blocked): the ray leaves the host at
+        # once, and only what lies ahead after that blocks.
+        while hits and hits[0].get('kind') == 'exit' and hits[0]['distance'] <= tolerance:
+            hits.pop(0)
+            started_inside = True
+        if not hits:
+            contact += started_inside
+        elif hits[0]['distance'] <= CONTACT_HIT_MM:
+            contact += 1
+        else:
+            blocked.append((point, hits[0]['distance']))
+    blocked.sort(key=lambda item: item[1])
+    return {'body': options['body'], 'host': options['host'], 'direction': options['direction'],
+            'samples': len(points), 'blocked_share': round(len(blocked) / max(len(points), 1), 4),
+            'contact_share': round(contact / max(len(points), 1), 4),
+            'blocked_at': [{'point_mm': [round(v, 3) for v in point], 'host_after_mm': round(distance, 4)}
+                           for point, distance in blocked[:8]],
+            'passes': not blocked, 'contact_tolerance_mm': round(tolerance, 4),
+            'method': 'rays from points spread over the tessellated surface of body (its vertices and points inside '
+                      'its triangles, by area) back along the insertion path, host only; a ray that leaves the host '
+                      'within contact_tolerance_mm (the chord error of the tessellation) is contact'}
 
 
 def printability_options(value):
@@ -677,12 +922,17 @@ def printability_options(value):
     options = {} if value is True else value
     if not isinstance(options, dict) or set(options) - PRINTABILITY_KEYS:
         raise ProgramError('INVALID_ARGUMENT',
-                           'printability is true or {min_wall_mm, up, contact_tolerance_mm, accept, scale}')
-    from ..mesh_checks import DEFAULT_MIN_WALL_MM, validate_accept
+                           'printability is true or {min_wall_mm, up, contact_tolerance_mm, accept, scale, '
+                           'overhang_deg}')
+    from ..mesh_checks import DEFAULT_MIN_WALL_MM, OVERHANG_DEG, validate_accept
     scale = _scale(options.get('scale'), 'printability')
+    overhang = options.get('overhang_deg', OVERHANG_DEG)
+    if isinstance(overhang, bool) or not isinstance(overhang, (int, float)) or not 0 < overhang < 90:
+        raise ProgramError('INVALID_ARGUMENT', 'overhang_deg is the steepest overhang from the vertical, in (0, 90)')
     return {'min_wall_mm': options.get('min_wall_mm', DEFAULT_MIN_WALL_MM), 'up': options.get('up', 'Y'),
             'contact_tolerance_mm': options.get('contact_tolerance_mm', 0.),
-            'accept': validate_accept(options.get('accept')), **({'scale': scale} if scale != 1. else {})}
+            'accept': validate_accept(options.get('accept')), 'overhang_deg': float(overhang),
+            **({'scale': scale} if scale != 1. else {})}
 
 
 def model_print_options(options):
@@ -780,15 +1030,28 @@ def tessellation_report(automation, doc, facts, by_name, deviation_mm=.02):
     A failing body lists defect places (edge samples with their vertices) and whether one of the
     alternative tessellations export_model tries would pass.
     """
-    from ..mesh_acceptance import inspect_mesh
-    from ..mesh_cleanup import mesh_diagnostics
     settings = automation._resolve_stl_settings({'quality': 'custom', 'binary': True, 'preserve_origin': True,
                                                  'deviation_mm': deviation_mm, 'angle_tolerance_deg': 10,
                                                  'max_triangles': 1000000}, 'mm')
+    # One native STL session for every body and retessellation: one 3MF of the bodies, options set
+    # once and restored.
+    bodies = {fact['name']: by_name[fact['name']] for fact in facts if fact['name'] in by_name}
+    known = {fact['name']: {'bbox': fact['bbox'], 'volume': fact.get('volume')} for fact in facts
+             if fact['name'] in bodies}
+    with automation._stl_export_scope(doc, settings, bodies=bodies, facts=known) as session:
+        report = _tessellation_report(automation, doc, facts, by_name, deviation_mm, settings)
+        batch = getattr(session, 'batch_report', None)
+        if batch:
+            report['stl_batch'] = batch
+        return report
+
+
+def _tessellation_report(automation, doc, facts, by_name, deviation_mm, settings):
+    from ..mesh_acceptance import inspect_mesh
+    from ..mesh_cleanup import mesh_diagnostics
 
     def mesh_of(body, chosen):
-        triangles, _ = automation._tessellate_body(body, chosen)
-        return np.asarray([[p0, p1, p2] for _, p0, p1, p2 in triangles], float)
+        return automation._body_stl_triangles(doc, body, chosen)
 
     report, failing = [], []
     for index, fact in enumerate(facts):
@@ -819,41 +1082,64 @@ def tessellation_report(automation, doc, facts, by_name, deviation_mm=.02):
                                                 for i in diagnostics['degenerate_facets'][:5]]
             except Exception:
                 pass
-            for factor, angle in ((.6, 7.), (1.6, 12.)):
-                trial = {**settings, 'deviation_mm': deviation_mm * factor, 'angle_tolerance_deg': angle}
+            from .native_stl import retry_settings
+            for trial in retry_settings(settings, deviation_mm):
                 try:
                     retried = inspect_mesh(mesh_of(body, trial), fact.get('volume') or 0., fact['bbox'],
                                            deviation_mm, fact.get('extreme_points_mm'))
                 except Exception:
                     continue
                 if retried['passed']:
-                    item['passes_with_retessellation'] = {'deviation_mm': round(deviation_mm * factor, 5),
-                                                          'angle_tolerance_deg': angle,
-                                                          'note': 'export_model tries this tessellation itself'}
+                    item['passes_with_retessellation'] = {
+                        'deviation_mm': round(trial['deviation_mm'], 5),
+                        'angle_tolerance_deg': trial['angle_tolerance_deg'],
+                        **({'selection': trial['selection']} if trial.get('selection') else {}),
+                        'note': 'export_model tries this tessellation itself'}
                     break
             else:
                 item['action'] = ('export_model will refuse this body: move the tangent fillets or faces that meet at '
                                   'the defect places apart (about 0.05 mm), or try mesh_cleanup="bounded"')
         report.append(item)
+    writer = 'SolidWorks mesh of each body (one 3MF of the part; STL of its faces when that fails)'
     return {'bodies': report, 'failing': failing, 'passed': not failing and all(r.get('passed') for r in report),
-            'deviation_mm': deviation_mm,
-            'method': 'ITessellation with the export settings; the export validator (closed, manifold, oriented, '
+            'deviation_mm': deviation_mm, 'stl_backend': settings['backend'],
+            'method': writer + ' with the export settings; the export validator (closed, manifold, oriented, '
                       'no duplicate or degenerate facets, volume within 1 %, bbox)'}
 
 
 def inspect_model(automation, document_path, expected_revision, components=None,
-                  sections=None, precision='summary', body_pairs=None, printability=None):
+                  sections=None, precision='summary', body_pairs=None, printability=None, interference=None,
+                  insertion=None, motion=None, smoothness=None, full_facts=None):
     if precision not in {'summary', 'delivery', 'tessellation'}:
         raise ProgramError('INVALID_ARGUMENT', 'precision must be summary, delivery or tessellation')
+    from .assembly_inspection import motion_options
+    motion = motion_options(motion)
     printability = printability_options(printability)
     sections = validate_sections(sections)
     body_pairs = validate_pairs(body_pairs)
-    doc, record, revision = require_target(automation, document_path, expected_revision)
+    from .body_relations import validate_interference
+    interference = validate_interference(interference)
+    insertion = insertion_options(insertion)
+    from .surface_checks import smoothness_options
+    smoothness = smoothness_options(smoothness)
+    doc, record, revision = require_target(automation, document_path, expected_revision, assembly=True)
+    from .assembly_reading import is_assembly
+    if is_assembly(doc) and smoothness is not None:
+        raise ProgramError('ASSEMBLY_NOT_SUPPORTED', 'smoothness measures the faces of a part: open the part of a '
+                           'component', document=str(document_path))
+    if is_assembly(doc):
+        # Interference and body_pairs of components; AS5: motion.
+        from .assembly_inspection import inspect_assembly
+        return inspect_assembly(automation, doc, document_path, revision, components, sections, precision,
+                                body_pairs, printability, interference, insertion, motion)
+    if motion is not None:
+        raise ProgramError('ASSEMBLY_REQUIRED', 'motion turns or slides components of an assembly: document_path '
+                           'names a part', document=str(document_path))
     # Every read below is batched in one command scope: outside it each COM call on a large part
     # costs 0.1-0.4 s (a 1151-feature walk took 684 s instead of 6 s).
     with read_scope(automation):
         return _inspect_bound(automation, doc, record, revision, document_path, components, sections,
-                              precision, body_pairs, printability)
+                              precision, body_pairs, printability, interference, insertion, smoothness, full_facts)
 
 
 def exact_extents(automation, doc, facts):
@@ -878,10 +1164,49 @@ def exact_extents(automation, doc, facts):
     return exact, by_name, reports
 
 
+MAX_INSPECTED_BODIES = 1000     # bodies a whole-part check (interference, printability) may take; facts in brief
+
+
+def inspection_scope(automation, doc, components, sections, precision, body_pairs, printability, interference,
+                     insertion):
+    """The bodies inspect_model reads facts of on a part of more than 64 visible bodies (a
+    part of 401 bodies refused every inspection with INVALID_BODY_SCOPE). Checks of named bodies read those only;
+    checks of the whole part (interference without bodies, printability, sections, delivery) take every visible body,
+    the first 64 with full facts and the others with name and extents. {} keeps the usual scope."""
+    if components is not None:
+        return {}
+    visible = [b for b in automation._get_solid_bodies(doc) or [] if bool(com_get(b, 'Visible', default=True))]
+    if len(visible) <= 64:
+        return {}
+    whole = bool(printability) or bool(sections) or precision != 'summary' or (
+        bool(interference) and not interference.get('bodies'))
+    if whole:
+        return {'max_bodies': MAX_INSPECTED_BODIES, 'full_facts': 64}
+    named = []
+    for query in body_pairs or []:
+        for side in ('a', 'b'):
+            if isinstance(query.get(side), dict) and 'body' in query[side]:
+                named.append(query[side]['body'])
+    if insertion:
+        named += [insertion['body'], insertion['host']]
+    if interference and interference.get('bodies'):
+        named += list(interference['bodies'])
+    named = list(dict.fromkeys(named))
+    if named and len(named) <= 64:
+        return {'body_names': named}
+    return {'max_bodies': MAX_INSPECTED_BODIES, 'full_facts': 64}
+
+
 def _inspect_bound(automation, doc, record, revision, document_path, components, sections, precision,
-                   body_pairs, printability):
+                   body_pairs, printability, interference=None, insertion=None, smoothness=None, full_facts=None):
     state = geometry_state(doc)
-    facts, bbox, signature = collect_facts(automation, doc, record, components, revision)
+    scope = inspection_scope(automation, doc, components, sections, precision, body_pairs, printability, interference,
+                             insertion)
+    if full_facts is not None and scope.get('full_facts') is not None:
+        # export_model(max_bodies=...) of the finishing pass: every body of the delivery with its full facts (mass
+        # properties, kernel), not the first 64 only.
+        scope['full_facts'] = max(int(scope['full_facts']), int(full_facts))
+    facts, bbox, signature = collect_facts(automation, doc, record, components, revision, **scope)
     facts = [dict(fact) for fact in facts]
     exact, by_name, reports = exact_extents(automation, doc, facts)
     section_facts = measure_sections(automation, doc, record, sections)
@@ -894,6 +1219,14 @@ def _inspect_bound(automation, doc, record, revision, document_path, components,
                                             body_pairs)
         if bool(com_get(doc, 'GetSaveFlag')) != dirty_before:
             raise ProgramError('INSPECTION_STATE_CHANGED', 'Body-pair inspection changed the document dirty state')
+    interference_facts = None
+    if interference:
+        from .body_relations import interference_scan
+        dirty_before = bool(com_get(doc, 'GetSaveFlag'))
+        interference_facts = interference_scan(automation, doc, interference)
+        if bool(com_get(doc, 'GetSaveFlag')) != dirty_before:
+            raise ProgramError('INSPECTION_STATE_CHANGED', 'Interference inspection changed the document dirty state')
+    insertion_facts = insertion_check(automation, doc, insertion, revision) if insertion else None
     check = None
     if precision == 'delivery':
         from .delivery_check import delivery_check, require_healthy
@@ -934,6 +1267,19 @@ def _inspect_bound(automation, doc, record, revision, document_path, components,
         print_facts = with_print_scale(check_printability(meshes, components=boxes,
                                                           **model_print_options(printability)),
                                        printability.get('scale', 1.))
+    smooth_facts = None
+    if smoothness:
+        # Curvature, ripples and edge continuity of the faces (surface_checks).
+        from .surface_checks import smoothness as measure_smoothness
+        wanted = smoothness['bodies'] or [fact['name'] for fact in facts]
+        unknown = sorted(set(wanted) - {str(com_get(body, 'Name')) for body in automation._get_solid_bodies(doc)})
+        if unknown:
+            raise ProgramError('UNKNOWN_BODY', 'smoothness names bodies the part does not have: ' + ', '.join(unknown),
+                               bodies=unknown)
+        try:
+            smooth_facts = measure_smoothness(wanted, grid=smoothness['grid'], edges=smoothness['edges'], doc=doc)
+        except ValueError as exc:
+            raise ProgramError('SMOOTHNESS_LIMIT', str(exc), bodies=wanted) from exc
     ensure_unchanged(automation, doc, state)
     if body_signature(automation._get_solid_bodies(doc)) != signature or document_revision(doc, record) != revision:
         raise ProgramError('INSPECTION_STATE_CHANGED', 'Native state changed during inspection')
@@ -942,6 +1288,9 @@ def _inspect_bound(automation, doc, record, revision, document_path, components,
               'bbox_method': method,
               'parameters': global_values(doc, record) if record else {}, 'sections': section_facts,
               'body_pairs': pair_facts, **({'printability': print_facts} if print_facts else {}),
+              **({'interference': interference_facts} if interference_facts is not None else {}),
+              **({'insertion': insertion_facts} if insertion_facts is not None else {}),
+              **({'smoothness': smooth_facts} if smooth_facts is not None else {}),
               'acceptance': 'MEASURED_NOT_DELIVERY_VALIDATED', 'cad_entities_created': 0}
     if tessellation is not None:
         result['tessellation'] = tessellation

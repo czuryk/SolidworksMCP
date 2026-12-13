@@ -24,6 +24,7 @@ import pythoncom
 
 from ..constants import SwErrors, SwEndConditions
 from .com_utils import com_get
+from .feature_index import tree_entries
 
 logger = logging.getLogger(__name__)
 
@@ -52,15 +53,9 @@ class FeatureOperations:
         """
         last_sketch = None
         try:
-            feat = com_get(doc, "FirstFeature", default=None)
-            while feat is not None:
-                try:
-                    feat_type = com_get(feat, "GetTypeName2", default=None)
-                    if feat_type == "ProfileFeature":
-                        last_sketch = com_get(feat, "Name", default=None)
-                except:
-                    pass
-                feat = com_get(feat, "GetNextFeature", default=None)
+            for entry in tree_entries(self, doc, include_sub=False):
+                if entry.type == "ProfileFeature":
+                    last_sketch = entry.name
         except Exception as e:
             logger.debug(f"_find_last_sketch error: {e}")
         return last_sketch
@@ -88,18 +83,11 @@ class FeatureOperations:
                 pass
 
             # Count sketches and features
-            feat = com_get(doc, "FirstFeature", default=None)
-            while feat is not None:
-                try:
-                    feat_type = com_get(feat, "GetTypeName2", default=None)
-                    info["feature_count"] += 1
-                    if feat_type == "ProfileFeature":
-                        info["sketch_count"] += 1
-                        info["sketch_names"].append(
-                            com_get(feat, "Name", default="?"))
-                except:
-                    pass
-                feat = com_get(feat, "GetNextFeature", default=None)
+            for entry in tree_entries(self, doc, include_sub=False):
+                info["feature_count"] += 1
+                if entry.type == "ProfileFeature":
+                    info["sketch_count"] += 1
+                    info["sketch_names"].append(entry.name)
         except Exception as e:
             logger.debug(f"_get_sketch_info error: {e}")
         return info
@@ -326,18 +314,23 @@ class FeatureOperations:
                     SwErrors.swFeatureError,
                     {"diagnostics": sketch_info})
 
-            # Determine end condition
+            # Determine end condition. Through all in both directions is two directions of
+            # ThroughAll (Sd=False, as advanced_cut does): the literal 2 sent before was
+            # swEndCondThroughNext, and swEndCondThroughAllBoth (9) with Sd=True cut one side only
+            # (live, SW2026 SP2.1).
+            single = True
+            end_cond_2 = 0
             if through_all:
+                end_cond = int(SwEndConditions.swEndCondThroughAll)
                 if both_directions:
-                    end_cond = 2  # swEndCondThroughAllBoth
-                else:
-                    end_cond = 1  # swEndCondThroughAll
+                    single = False
+                    end_cond_2 = end_cond
                 cut_depth = 0
             else:
                 if both_directions:
-                    end_cond = 6  # swEndCondMidPlane
+                    end_cond = int(SwEndConditions.swEndCondMidPlane)
                 else:
-                    end_cond = 0  # swEndCondBlind
+                    end_cond = int(SwEndConditions.swEndCondBlind)
                 cut_depth = depth_m
 
             feat = None
@@ -347,11 +340,11 @@ class FeatureOperations:
             # Verified working parameter signature from SolidWorks API testing
             try:
                 feat = doc.FeatureManager.FeatureCut3(
-                    True,           # Sd - single direction
+                    single,         # Sd - single direction
                     False,          # Flip
                     False,          # Dir
                     end_cond,       # T1 - end condition
-                    0,              # T2 - end condition 2
+                    end_cond_2,     # T2 - end condition 2
                     cut_depth,      # D1 - depth
                     0,              # D2 - depth 2
                     False, False,   # Dchk1, Dchk2 - draft on/off
@@ -374,11 +367,11 @@ class FeatureOperations:
             if feat is None:
                 try:
                     feat = doc.FeatureManager.FeatureCut4(
-                        True,           # Sd
+                        single,         # Sd
                         False,          # Flip
                         False,          # Dir
                         end_cond,       # T1
-                        0,              # T2
+                        end_cond_2,     # T2
                         cut_depth,      # D1
                         0,              # D2
                         False, False,   # Dchk1, Dchk2
@@ -526,33 +519,16 @@ class FeatureOperations:
 
     def list_features(self) -> Dict:
         """
-        List all features in the active document
-        FIXED v4.0: Uses properties (FirstFeature, GetNextFeature, GetTypeName2)
-        instead of method calls for SW 2025 compatibility.
+        List all features in the active document: one walk inside a command
+        scope (feature_index.tree_entries).
         """
         try:
             doc, err = self.get_active_doc()
             if err:
                 return err
 
-            features = []
-
-            # com_get: works whether members are dynamic properties or
-            # typed makepy methods
-            feat = com_get(doc, "FirstFeature", default=None)
-
-            while feat is not None:
-                try:
-                    name = com_get(feat, "Name", default="<unknown>")
-                    feat_type = com_get(feat, "GetTypeName2", default="<unknown>")
-                    features.append({
-                        "name": name,
-                        "type": feat_type,
-                    })
-                except:
-                    pass
-
-                feat = com_get(feat, "GetNextFeature", default=None)
+            features = [{"name": entry.name, "type": entry.type or "<unknown>"}
+                        for entry in tree_entries(self, doc, include_sub=False)]
 
             return self._result(True, f"{len(features)} features found",
                               SwErrors.swSuccess,

@@ -1332,12 +1332,14 @@ class ViewOperations:
                 from PIL import Image
                 with Image.open(path) as source:
                     img = source.copy()
+                # The size SaveAs3 wrote: the graphics area in IModelView.Transform pixels (observe_model mapping).
+                source_width, source_height = img.width, img.height
                 img.thumbnail((width or img.width, height or img.height),
                               Image.Resampling.LANCZOS)
                 img.save(path)
                 result.setdefault("data", {}).update(
-                    width=img.width, height=img.height,
-                    size_bytes=os.path.getsize(path))
+                    width=img.width, height=img.height, source_width=source_width,
+                    source_height=source_height, size_bytes=os.path.getsize(path))
             return result
         except Exception as e:
             logger.error(f"Screenshot error: {e}\n{traceback.format_exc()}")

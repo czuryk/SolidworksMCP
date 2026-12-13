@@ -122,22 +122,26 @@ def run(request):
                      "diagnostic_path": diagnostic_path})
 
     mesh_paths = []
-    for index, body_name in enumerate(selected_names):
-        _update_diagnostic(
-            diagnostic_path, state, "native_mesh_export_started",
-            active_body=body_name)
-        mesh_path = os.path.join(mesh_directory, f"body-{index:03d}.stl")
-        export = automation._export_body_stl(
-            doc, body_objects[body_name], mesh_path, settings)
-        inspection = automation._inspect_stl(mesh_path)
-        triangles = int(export.get("triangles") or
-                        inspection.get("triangles") or 0)
-        state["body_triangles"][body_name] = triangles
-        state["triangle_count"] = sum(state["body_triangles"].values())
-        mesh_paths.append(mesh_path)
-        _update_diagnostic(
-            diagnostic_path, state, "native_mesh_exported",
-            active_body=body_name, mesh_path=mesh_path)
+    # One native STL session for all bodies: one 3MF of the selected bodies, options set once and
+    # restored, selection given back.
+    with automation._stl_export_scope(
+            doc, settings, bodies={name: body_objects[name] for name in selected_names}):
+        for index, body_name in enumerate(selected_names):
+            _update_diagnostic(
+                diagnostic_path, state, "native_mesh_export_started",
+                active_body=body_name)
+            mesh_path = os.path.join(mesh_directory, f"body-{index:03d}.stl")
+            export = automation._export_body_stl(
+                doc, body_objects[body_name], mesh_path, settings)
+            inspection = automation._inspect_stl(mesh_path)
+            triangles = int(export.get("triangles") or
+                            inspection.get("triangles") or 0)
+            state["body_triangles"][body_name] = triangles
+            state["triangle_count"] = sum(state["body_triangles"].values())
+            mesh_paths.append(mesh_path)
+            _update_diagnostic(
+                diagnostic_path, state, "native_mesh_exported",
+                active_body=body_name, mesh_path=mesh_path)
     _update_diagnostic(
         diagnostic_path, state, "native_capture_complete", active_body=None)
     return automation._result(

@@ -4,10 +4,11 @@
 
 ## Current candidate
 
-Current candidate: **6.33.0rc1**. Its changes since 6.30.0rc1 (see the
-[changelog](../CHANGELOG.md)) passed the unit and regression suite below and were
-exercised in live modeling sessions on SOLIDWORKS 2026; the full native
-qualification matrix was last run for 6.30.0rc1.
+Current candidate: **6.46.0rc51**. Its changes since 6.30.0rc1 (see the
+[changelog](../CHANGELOG.md)) passed the unit and regression suite below. Each
+feature added since 6.33.0rc1 was checked live on SOLIDWORKS 2026 SP2.1 with the
+opt-in live tests named below, and again through a restarted MCP server; the full
+native qualification matrix was last run for 6.30.0rc1.
 
 The 6.30.0rc1 native qualification
 matrix passed on **SOLIDWORKS 2026 SP2.1** on October 12–13, 2026: all 12 fixture
@@ -60,6 +61,24 @@ and reconciliation after restarting the MCP process. It does not hang or kill So
 Opt-in live acceptance: `tests/live_shape_program.py`, `tests/live_shape_edit.py`,
 `tests/live_shape_clearance.py`, and `tests/live_shape_mcp.py`. Each creation test
 requires a new explicit .SLDPRT path. Run only one live CAD test at a time.
+
+Live tests added since 6.33 cover assemblies (`tests/live_assembly_*.py`,
+`tests/live_split_to_assembly.py`, `tests/live_inspect_motion.py`), checked
+operations (`tests/live_extrude_checked.py`, `tests/live_sweep_tree.py`,
+`tests/live_loft_checked.py`, `tests/live_revolve_checked.py`,
+`tests/live_insert_pocket.py`, `tests/live_insert_hosts.py`), shape-program
+constructors and sheet edits (`tests/live_shape_freeform.py`,
+`tests/live_shape_surfaces.py`, `tests/live_shape_regions.py`,
+`tests/live_shape_recipes.py`, `tests/live_surface_edits.py`,
+`tests/live_trim_mutual.py`, `tests/live_fillet_split.py`), the feature tree
+(`tests/live_feature_health.py`, `tests/live_delete_features.py`,
+`tests/live_checkpoints.py`), a car-body-style part built from one shape
+program (`tests/live_car_body_lite.py`) and the forced restart of a hung call
+(`tests/live_restart_stuck.py`, which ends SOLIDWORKS twice: run it only with
+nothing else open). The module docstring of each test gives
+its command line. They need an open, idle SOLIDWORKS session and new output
+paths. Run them one at a time, and not together with the unit suite or a working
+MCP server: all of them share the session files in `%LOCALAPPDATA%\SolidworksMCP`.
 These tests do not replace live acceptance
 for COM behavior: qualifying another SOLIDWORKS major version should also cover
 standard planes, planar faces, existing-sketch activation, view recovery,
@@ -79,6 +98,10 @@ schemas and writer exclusion, creates another native part and decodes the
 inline images. Neither replaces the final short-prompt reconstruction benchmark.
 
 ## Publication checks
+
+The 6.46.0rc51 snapshot passed all **2,153** unit and regression tests on
+December 13, 2026, with the generated tool reference checked against the server
+(commands below).
 
 The 6.33.0rc1 snapshot passed all **884** unit and regression tests on November 17,
 2026, with the generated tool reference and the bundled skill checked against the

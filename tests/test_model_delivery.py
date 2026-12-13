@@ -2,9 +2,10 @@
 import asyncio
 import json
 import os
+import shutil
 import tempfile
 import unittest
-from contextlib import ExitStack
+from contextlib import ExitStack, nullcontext
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock,patch
@@ -20,6 +21,24 @@ VERTICES=np.array([[0.,0,0],[1.,0,0],[0,1.,0],[0,0,1.]])
 FACES=np.array([[0,2,1],[0,1,3],[0,3,2],[1,2,3]])
 TETRA=VERTICES[FACES]
 BOX={'min':[0.,0,0],'max':[1.,1,1]}
+
+
+class SelectionDouble:
+    """ISelectionMgr of a document double: selected (object, type, mark) items."""
+    def __init__(self,items):
+        self.items=list(items)
+    def GetSelectedObjectCount2(self,mark):
+        return len(self.items)
+    def GetSelectedObject6(self,index,mark):
+        return self.items[index-1][0]
+    def GetSelectedObjectMark(self,index):
+        return self.items[index-1][2]
+    def CreateSelectData(self):
+        return SimpleNamespace(Mark=0)
+    def AddSelectionListObjects(self,array,data):
+        added=list(getattr(array,'value',array))
+        self.items.extend((item,None,data.Mark) for item in added)
+        return len(added)
 
 
 class MeshAcceptanceTests(unittest.TestCase):
@@ -81,6 +100,12 @@ class DeliveryTests(unittest.TestCase):
             triangles=[((0,0,1),*tri) for tri in self.mesh]
             HighLevelOperations._write_stl(path,triangles,True,'fixture')
         self.sw._export_body_stl.side_effect=stl
+        # The native STL session (options, selection, 3MF of all bodies) has nothing to do on the double.
+        self.scopes=[]
+        def scope(doc,settings,**kwargs):
+            self.scopes.append(kwargs)
+            return nullcontext()
+        self.sw._stl_export_scope.side_effect=scope
         def step(path):
             Path(path).write_text('ISO-10303-21;\nHEADER;\nENDSEC;\nDATA;\n#1=MANIFOLD_SOLID_BREP(\'\',#2);\n#2=CLOSED_SHELL(\'\',());\n#3=(LENGTH_UNIT() NAMED_UNIT(*) SI_UNIT(.MILLI.,.METRE.));\nENDSEC;\nEND-ISO-10303-21;\n'+' '*128)
             return {'success':True}
@@ -97,8 +122,15 @@ class DeliveryTests(unittest.TestCase):
     def export(self,**kwargs):
         return export_model(self.sw,str(self.source),'r1',str(self.root/'delivery'),**kwargs)
 
+    def forget_diagnostics(self,error):
+        """A rejected STL is kept in a new folder under %TEMP% by default (by design): the test removes it."""
+        target=(getattr(error,'details',None) or {}).get('diagnostics_directory')
+        if target and Path(target).parent==Path(tempfile.gettempdir())/'SolidworksMCP'/'export-diagnostics':
+            self.addCleanup(shutil.rmtree,target,True)
+
     def assert_code(self,code,**kwargs):
         with self.assertRaises(ProgramError) as cm:self.export(**kwargs)
+        self.forget_diagnostics(cm.exception)
         self.assertEqual(cm.exception.code,code)
         self.assertFalse((self.root/'delivery').exists())
         self.assertFalse(list(self.root.glob('.solidworks-mcp-delivery-*')))
@@ -172,13 +204,102 @@ class DeliveryTests(unittest.TestCase):
         before={p.relative_to(folder).as_posix():p.read_bytes() for p in folder.rglob('*') if p.is_file()}
         self.mesh=TETRA[:-1]
         with self.assertRaises(ProgramError) as cm:self.export(replace=True)
+        self.forget_diagnostics(cm.exception)
         self.assertEqual(cm.exception.code,'STL_VALIDATION_FAILED')
         self.assertEqual(before,{p.relative_to(folder).as_posix():p.read_bytes() for p in folder.rglob('*') if p.is_file()})
         self.assertEqual(sorted(p.name for p in self.root.iterdir()),['delivery','source.SLDPRT'])
 
+    def test_a_rejected_native_body_is_written_again_from_its_faces(self):
+        # Live on SW2026: a selected body lost a small face; the faces of the body gave a closed mesh.
+        self.sw._resolve_stl_settings.return_value={'backend':'solidworks_native_stl','deviation_mm':.02,
+                                                    'angle_tolerance_deg':10}
+        calls=[]
+        def stl(doc,body,path,settings):
+            selection=settings.get('selection') or 'batch';calls.append(selection)
+            Path(path).parent.mkdir(parents=True,exist_ok=True)
+            mesh=TETRA if selection=='faces' else TETRA[:-1]
+            HighLevelOperations._write_stl(path,[((0,0,1),*tri) for tri in mesh],True,'fixture')
+            return {'tessellation':{'selection':selection,'facet_count':len(mesh),'elapsed_sec':.5}}
+        self.sw._export_body_stl.side_effect=stl
+        result=self.export()
+        stl_file=next(f for f in result['files'] if f['kind']=='stl')
+        self.assertEqual(calls,['batch','faces'])
+        # The session got every body and its exact facts for the 3MF of the part.
+        self.assertEqual(list(self.scopes[0]['bodies']),['Part/One'])
+        self.assertEqual(self.scopes[0]['facts']['Part/One'],{'bbox':BOX,'volume':1/6})
+        self.assertTrue(stl_file['inspection']['passed'])
+        self.assertEqual(stl_file['inspection']['retessellated']['selection'],'faces')
+        self.assertEqual([item['selection'] for item in stl_file['stl_attempts']],['batch','faces'])
+        self.assertEqual([item['passed'] for item in stl_file['stl_attempts']],[False,True])
+        self.assertEqual(stl_file['stl_sec'],1.0)
+        from solidworks_mcp.shape_responses import compact_export
+        compact=next(f for f in compact_export(result)['files'] if f['kind']=='stl')
+        self.assertEqual(compact['retessellated']['selection'],'faces')
+        self.assertEqual(compact['stl_sec'],1.0)
+
+    def user_selection(self):
+        """The user had a plane (mark 2) and a face (mark 0) selected before the export."""
+        manager=SelectionDouble([('plane',4,2),('face',2,0)])
+        self.doc.SelectionManager=manager
+        self.doc.ClearSelection2=lambda everything:manager.items.clear()
+        seen={}
+        original=self.sw.export_file.side_effect
+        def step(path):
+            seen['at_step']=list(manager.items)
+            return original(path)
+        self.sw.export_file.side_effect=step
+        return manager,seen
+
+    def test_the_user_selection_is_selected_again_after_the_export(self):
+        # Live on SW2026: export_model cleared the selection for the STEP export and never gave it back.
+        manager,seen=self.user_selection()
+        self.export()
+        self.assertEqual(seen['at_step'],[])
+        self.assertEqual(sorted((item,mark) for item,_,mark in manager.items),[('face',0),('plane',2)])
+
+    def test_the_user_selection_is_selected_again_after_a_refused_export(self):
+        manager,seen=self.user_selection()
+        self.mesh=TETRA[:-1]
+        self.assert_code('STL_VALIDATION_FAILED',diagnostics_directory=str(self.root/'diagnostics'))
+        self.assertEqual(sorted((item,mark) for item,_,mark in manager.items),[('face',0),('plane',2)])
+
+    def test_meshes_from_the_3mf_are_not_checked_one_by_one(self):
+        # The source check reads the whole file and the revision (0.05-0.13 s per body on SW2026):
+        # a mesh taken from the 3MF of all bodies is covered by one check after the 3MF.
+        session=SimpleNamespace(batch_report={'matched':1},cached=lambda name,settings:TETRA)
+        self.sw._stl_export_scope.side_effect=lambda doc,settings,**kwargs:nullcontext(session)
+        self.unchanged.reset_mock()
+        export_model(self.sw,str(self.source),'r1',str(self.root/'from_3mf'))
+        from_batch=self.unchanged.call_count
+        session.cached=lambda name,settings:None
+        self.unchanged.reset_mock()
+        export_model(self.sw,str(self.source),'r1',str(self.root/'from_faces'))
+        self.assertEqual(self.unchanged.call_count,from_batch+1)
+
     def test_wrong_body_set_rejected_before_export(self):
         self.assert_code('BODY_SET_MISMATCH',expected_bodies=['Other'])
         self.sw.export_file.assert_not_called()
+
+    def test_more_than_64_bodies_need_max_bodies(self):
+        # Finishing pass (6.46.0rc27): the default answer is unchanged, max_bodies raises the limit explicitly and the
+        # delivery inspection then reads full facts of every body (the 65th had no volume: NATIVE_BODY_INVALID).
+        bodies=[SimpleNamespace(Name=f'B{i}',Visible=True) for i in range(70)]
+        self.sw._get_solid_bodies.return_value=bodies
+        with self.assertRaises(ProgramError) as cm:self.export()
+        self.assertEqual(cm.exception.code,'INVALID_BODY_SET')
+        self.assertIn('1\u201364',str(cm.exception))
+        self.assertIn('max_bodies=70',str(cm.exception))
+        self.sw.export_file.assert_not_called()
+        seen={}
+        def inspect(automation,path,revision,precision='summary',full_facts=None):
+            seen['full_facts']=full_facts
+            raise ProgramError('STOP_HERE','inspected')
+        with patch('solidworks_mcp.automation.model_delivery.inspect_model',side_effect=inspect):
+            with self.assertRaises(ProgramError) as cm:self.export(max_bodies=80)
+        self.assertEqual((cm.exception.code,seen['full_facts']),('STOP_HERE',80))
+        for bad in (0,1001,True,'80'):
+            with self.assertRaises(ProgramError) as cm:self.export(max_bodies=bad)
+            self.assertEqual(cm.exception.code,'INVALID_ARGUMENT')
 
     def test_dirty_or_unrebuilt_part_rejected(self):
         self.doc.GetSaveFlag=True;self.assert_code('DOCUMENT_DIRTY')
@@ -280,7 +401,7 @@ class CompactToolsTests(unittest.IsolatedAsyncioTestCase):
         with patch.dict(os.environ,{'SOLIDWORKS_MCP_TOOL_PROFILE':'shape'}):compact=await list_tools()
         with patch.dict(os.environ,{'SOLIDWORKS_MCP_TOOL_PROFILE':'expert'}):full=await list_tools()
         names={t.name for t in compact}
-        self.assertLessEqual(len(names),16)   # compare_mesh and section_reference joined the main tools
+        self.assertLessEqual(len(names),17)   # compare_mesh, section_reference and probe_model joined the main tools
         self.assertTrue({'execute_model_code','inspect_model','export_model','expert_tools'}<=names)
         self.assertNotIn('draw_line',names);self.assertIn('draw_line',{t.name for t in full})
         self.assertLess(len(json.dumps([t.model_dump() for t in compact])),len(json.dumps([t.model_dump() for t in full]))*.2)

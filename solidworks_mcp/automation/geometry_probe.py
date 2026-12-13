@@ -5,12 +5,15 @@ Ray probing (the single most-used capability for reverse-engineering
 reference geometry) and precise closed-contour sketching in model
 coordinates.
 
-IModeler.GetRayIntersections is missing from the SW2026 typelib, so ray
-hits are found via Extension.SelectByRay + SelectionManager.GetSelectionPoint2.
+IModeler.GetRayIntersections is missing from the SW2026 typelib. probe_ray and
+edge/vertex probes find hits via Extension.SelectByRay + GetSelectionPoint2;
+probe_rays for faces and bodies uses IModelDocExtension.RayIntersections
+(1000 rays per native call, normals and face ids; script_helpers.ray_cast).
 """
 
 import math
 import logging
+import time
 import traceback
 from typing import Dict, List, Optional
 
@@ -167,6 +170,11 @@ class GeometryProbeOperations:
             if err:
                 return err
 
+            if sel_type.lower() in ("face", "body"):
+                fast = self._probe_rays_native(doc, rays, unit)
+                if fast is not None:
+                    return fast
+
             sel_map = {"face": SwSelectTypeCode.swSelFACES,
                        "edge": SwSelectTypeCode.swSelEDGES,
                        "vertex": SwSelectTypeCode.swSelVERTICES,
@@ -204,6 +212,43 @@ class GeometryProbeOperations:
         except Exception as e:
             logger.error(f"Probe rays error: {e}\n{traceback.format_exc()}")
             return self._result(False, f"Error: {e}", SwErrors.swUnknownError)
+
+    def _probe_rays_native(self, doc, rays, unit):
+        """probe_rays for faces and bodies through RayIntersections (C4): 1000 rays per native call
+        instead of one SelectByRay each, with the outward normal and a stable face_id per hit.
+
+        Visible solid bodies only (SelectByRay also hit surface bodies). None when the rays or the
+        part do not suit it; the caller then probes ray by ray as before.
+        """
+        from .script_helpers import ray_cast
+        try:
+            origins = [[self._units.to_meters(c, unit) * 1000. for c in ray["origin"]] for ray in rays]
+            directions = [list(ray["direction"]) for ray in rays]
+            started = time.perf_counter()
+            hits = ray_cast(origins, directions, mode="first", faces=True, doc=doc)
+        except (KeyError, TypeError, ValueError) as exc:
+            logger.debug(f"Native ray probe not used: {exc}")
+            return None
+        conv = self._units.from_meters
+        results, hit_count = [], 0
+        for ray, hit in zip(rays, hits):
+            if hit is None:
+                results.append({"hit": False, "origin": ray["origin"], "direction": ray["direction"]})
+                continue
+            hit_count += 1
+            face = hit.get("face")
+            results.append({
+                "hit": True, "origin": list(ray["origin"]), "direction": list(ray["direction"]),
+                "body_name": hit["body"],
+                "entity_name": (com_get(face, "GetName", default=None) or None) if face is not None else None,
+                "entity_type": int(SwSelectTypeCode.swSelFACES),
+                "point": [round(conv(v / 1000., unit), 5) for v in hit["point"]],
+                "distance": round(conv(hit["distance"] / 1000., unit), 5),
+                "normal": hit["normal"], "face_id": hit.get("face_id")})
+        return self._result(True, f"{hit_count}/{len(rays)} rays hit", SwErrors.swSuccess,
+                            {"results": results, "total": len(rays), "hits": hit_count,
+                             "method": "RayIntersections",
+                             "elapsed_ms": round((time.perf_counter() - started) * 1000)})
 
     def probe_section(self, axis: str = "z", value: float = 0.0,
                       origin: List[float] = None, n_rays: int = 36,

@@ -1,0 +1,563 @@
+"""Native planes, outlines, curves and extrudes of shape programs.
+
+Every entity is placed from the resolved numbers of the program (shape_freeform.plan_freeform): planes through
+three exact 3D-sketch points, outline entities mapped into the native sketch frame with ModelToSketchTransform,
+splines through points, no equations. The components are rebuilt when those numbers change.
+
+An extrude is built once with the flags that follow from its plan and then checked: the material it added or
+removed lies on the side of the outline plane it was asked for (the centroid of the change), and along a ray
+from a point inside the profile it ends where it should (depth, the end body or face, the offset). A variant
+that fails is deleted again (its outline stays) and the other direction or offset side is tried once, then
+EXTRUDE_DIRECTION_UNRESOLVED lists both attempts. Flags measured on SW2026 SP2.1 (6.37, extrude_checked): a boss
+with Dir=False runs along the sketch normal, a cut against it; Ddir1=True grows the profile away from the
+sketch; an offset cut past the face from above needed OffsetReverse1=True.
+"""
+
+from __future__ import annotations
+
+import math
+
+import pythoncom
+from win32com.client import VARIANT
+
+from ..shape_freeform import (FACE_ENDS, check_projection, dot, norm, scale, sub)
+from ..shape_program import ProgramError
+from .com_utils import array_r8, com_get, resolve_solidworks_constant, typed
+from .shape_parametric import persist
+
+END_TOLERANCE_MM = 0.02       # an extrude ends within this of where it should along the interior ray
+FACE_TOLERANCE_MM = 1e-4      # a ray hit lies on the end face
+NO_CHANGE_MM3 = 1e-6
+
+
+def build_freeform(c, spec):
+    from ..shape_freeform import SHEET_KINDS
+    if spec['kind'] in ('split_region', 'trim_sheet'):
+        from .shape_regions import build_region, build_trim
+        return (build_region if spec['kind'] == 'split_region' else build_trim)(c, spec)
+    if spec['kind'] == 'groove':
+        from .shape_recipes import build_groove
+        return build_groove(c, spec)
+    if spec['kind'] in SHEET_KINDS:
+        from .shape_sheets import build_sheet
+        return build_sheet(c, spec)
+    {'plane': build_plane, 'port': build_port, 'outline': build_outline, 'curve': build_curve,
+     'surface_curve': build_surface_curve, 'extrude': build_extrude}[spec['kind']](c, spec)
+
+
+# ---------------------------------------------------------------------------------------------
+# Native helpers
+# ---------------------------------------------------------------------------------------------
+
+def ray_hits(doc, bodies, origins, direction):
+    """Per ray from origins (mm) along direction against the bodies: every hit ahead of it, nearest first, as
+    {distance, point, normal, body (index), enter, exit}."""
+    options = resolve_solidworks_constant('swRayPtsOptsENTRY_EXIT') | resolve_solidworks_constant('swRayPtsOptsNORMALS')
+    enter, leave = (resolve_solidworks_constant('swRayPtsResultsENTER'),
+                    resolve_solidworks_constant('swRayPtsResultsEXIT'))
+    points = [origins] if isinstance(origins[0], (int, float)) else list(origins)
+    results = [[] for _ in points]
+    extension = typed(doc.Extension, 'IModelDocExtension')
+    native_bodies = VARIANT(pythoncom.VT_ARRAY | pythoncom.VT_DISPATCH, list(bodies))
+    for start in range(0, len(points), 1000):
+        chunk = points[start:start + 1000]
+        count = int(extension.RayIntersections(
+            native_bodies, array_r8([v / 1000. for p in chunk for v in p]), array_r8(list(direction) * len(chunk)),
+            options, 1e-8, 1e-7, True) or 0)
+        values = list(com_get(doc, 'GetRayIntersectionsPoints') or []) if count > 0 else []
+        for hit in range(count if len(values) == 9 * count else 0):
+            row = values[9 * hit:9 * hit + 9]
+            ray = int(row[1])
+            if not 0 <= ray < len(chunk):
+                continue
+            xyz = tuple(v * 1000. for v in row[3:6])
+            distance = dot(sub(xyz, chunk[ray]), direction)
+            if distance > -1e-6:
+                flags = int(row[2])
+                results[start + ray].append({'distance': distance, 'point': xyz, 'normal': tuple(row[6:9]),
+                                             'body': int(row[0]), 'enter': bool(flags & enter),
+                                             'exit': bool(flags & leave)})
+    for hits in results:
+        hits.sort(key=lambda item: item['distance'])
+    return results
+
+
+def live_body(c, component, role):
+    """The one live body of a component, or an error naming the component that consumed it."""
+    item = c.components.get(component) or {}
+    bodies = item.get('bodies') or []
+    if not bodies and item.get('consumed_by'):
+        raise ProgramError('HOST_CONSUMED', f"{role} {component} is consumed by {item['consumed_by']}",
+                           component=c.component, host=component, consumed_by=item['consumed_by'], stage=c.stage)
+    c.require(len(bodies) == 1, f'{role} {component} must own one live body, it has {len(bodies)}',
+              'EXTRUDE_BODY_SCOPE', host=component)
+    body = c.a._find_body(c.doc, bodies[0])
+    c.require(body is not None, f'The body {bodies[0]} of {component} is missing', 'NATIVE_BODY_MAPPING_STALE')
+    return body
+
+
+def component_bodies(c, component):
+    """The live body objects of a component (none when it was consumed)."""
+    found = []
+    for name in (c.components.get(component) or {}).get('bodies') or []:
+        body = c.a._find_body(c.doc, name)
+        c.require(body is not None, f'The body {name} of {component} is missing', 'NATIVE_BODY_MAPPING_STALE')
+        found.append(body)
+    return found
+
+
+def refplane_normal(feature):
+    """The unit normal of a native reference plane: the third row of IRefPlane.Transform."""
+    plane = typed(com_get(feature, 'GetSpecificFeature2'), 'IRefPlane')
+    data = list(com_get(com_get(plane, 'Transform'), 'ArrayData'))
+    return tuple(float(v) for v in data[6:9])
+
+
+def mass(bodies):
+    """(volume mm3, centroid mm) of bodies."""
+    volume, moment = 0., [0., 0., 0.]
+    for body in bodies:
+        props = list(typed(body, 'IBody2').GetMassProperties(1.0))
+        v = float(props[3]) * 1e9
+        volume += v
+        moment = [m + v * float(x) * 1000. for m, x in zip(moment, props[:3])]
+    return volume, (tuple(m / volume for m in moment) if volume > 0 else None)
+
+
+def face_on(face, point):
+    q = typed(face, 'IFace2').GetClosestPointOn(*[v / 1000. for v in point])
+    return q is not None and math.dist(point, [v * 1000. for v in q[:3]]) < FACE_TOLERANCE_MM
+
+
+def find_face(c, body, face):
+    """The face of the live host a model.face ray hits first (FACE_MISS, FACE_AMBIGUOUS)."""
+    from .shape_anchor import face_at, ray_hit
+    try:
+        xyz = ray_hit(c.doc, body, face['origin'], face['direction'])
+        return face_at(body, xyz), xyz
+    except ProgramError as exc:
+        code = 'FACE_MISS' if exc.code == 'ANCHOR_NO_HIT' else 'FACE_AMBIGUOUS'
+        raise ProgramError(code, f"model.face on {face['host']}: " + (
+            'the ray from origin along direction hits no face of it' if code == 'FACE_MISS' else
+            'the ray touches an edge, a seam or a tangent face; move origin away from the boundary'),
+            component=c.component, host=face['host'], origin=list(face['origin']),
+            direction=list(face['direction']), stage=c.stage) from None
+
+
+# ---------------------------------------------------------------------------------------------
+# Planes, outlines, curves
+# ---------------------------------------------------------------------------------------------
+
+def build_plane(c, spec):
+    name, frame = spec['id'], spec['freeform']['frame']
+    feature = c.frame_plane(name, frame['origin'], frame['normal'])
+    c.stage = 'native_plane'
+    normal = refplane_normal(feature)
+    deviation = max(abs(a - b) for a, b in zip(normal, frame['normal']))
+    c.require(deviation < 1e-6, f'The native plane normal {normal} differs from {frame["normal"]}',
+              'PLANE_NORMAL_MISMATCH', deviation=deviation)
+    c.components[name] = {'feature': name, 'bodies': [], 'face_count': 0, 'output': 'plane',
+                          'frame': {key: list(frame[key]) for key in ('origin', 'x_axis', 'y_axis', 'normal')},
+                          'native_normal': list(normal), 'normal_deviation': deviation,
+                          **({'fit_rms_mm': frame['fit_rms_mm'], 'fit_max_mm': frame['fit_max_mm']}
+                             if 'fit_rms_mm' in frame else {})}
+
+
+def build_port(c, spec):
+    """A port: coordinate system, Z axis and plane from one 3D sketch, read back and
+    checked against the frame (automation.ports); hidden with the other helpers when the part is finished."""
+    from .ports import make_port, port_names
+    name, frame = spec['id'], spec['freeform']['frame']
+    c.stage = 'native_port'
+    made = make_port(c.a, c.doc, name, frame, hide=False)
+    names = port_names(name)
+    c.support.extend(names[key] for key in ('sketch', 'coordinate_system', 'axis', 'plane')
+                     if key in made.get('features', {}))
+    c.require(made['ok'], made.get('message', 'The native port failed'), made.get('reason', 'PORT_NATIVE_FAILED'),
+              **{key: made[key] for key in ('deviation_mm', 'deviation_cos', 'axis_cos', 'plane_cos') if key in made})
+    c.doc.ClearSelection2(True)
+    c.components[name] = {'feature': name, 'bodies': [], 'face_count': 0, 'output': 'port',
+                          'frame': {key: list(frame[key]) for key in ('origin', 'x_axis', 'y_axis', 'z_axis')},
+                          'port_features': {key: names[key] for key in ('axis', 'plane')},
+                          'deviation_mm': made['deviation_mm']}
+
+
+def _entities_off(c):
+    """Sketch entities without automatic relations: (restore callable)."""
+    sm = c.doc.SketchManager
+    option = resolve_solidworks_constant('swSketchAutomaticRelations')
+    old_relations = c.a.app.GetUserPreferenceToggle(option)
+    old_add = sm.AddToDB
+    c.a.app.SetUserPreferenceToggle(option, False)
+    sm.AddToDB = True
+
+    def restore():
+        sm.AddToDB = old_add
+        c.a.app.SetUserPreferenceToggle(option, old_relations)
+    return restore
+
+
+def build_outline(c, spec):
+    doc, name, plan = c.doc, spec['id'], spec['freeform']
+    c.stage = 'native_outline'
+    if 'standard' in plan['plane']:
+        plane = c.standard_plane(plan['plane']['standard'])
+    else:
+        plane = c.a._find_feature(doc, plan['plane']['component'])
+        c.require(plane is not None, f"The plane {plan['plane']['component']} has no native feature")
+    sm = c.begin_profile(plane)
+    restore = _entities_off(c)
+    made = []
+    try:
+        for loop in plan['loops']:
+            for item in loop:
+                if item['kind'] == 'line':
+                    entity = sm.CreateLine(*c.local(item['points'][0]), *c.local(item['points'][1]))
+                elif item['kind'] == 'arc':
+                    a, m, b = item['points']
+                    entity = sm.Create3PointArc(*c.local(a), *c.local(b), *c.local(m))
+                elif item['kind'] == 'circle':
+                    entity = sm.CreateCircleByRadius(*c.local(item['center']), item['radius'] / 1000.)
+                else:
+                    points = list(item['points']) + ([item['points'][0]] if item.get('closed') else [])
+                    entity = c.a._create_spline(sm, [c.local(p) for p in points])
+                c.require(entity is not None, f"SolidWorks refused segment {item['segment']} ({item['kind']})",
+                          'OUTLINE_NATIVE_FAILED', segment=item['segment'])
+                made.append(entity)
+    finally:
+        restore()
+    regions = int(typed(com_get(sm, 'ActiveSketch'), 'ISketch').GetSketchRegionCount())
+    c.finish_sketch(name)
+    c.require(regions == len(plan['loops']), f'The native outline has {regions} regions, the program '
+              f"{len(plan['loops'])} loops: segments overlap or a loop does not close natively",
+              'OUTLINE_NATIVE_REGIONS', regions=regions, loops=len(plan['loops']))
+    c.components[name] = {'feature': name, 'bodies': [], 'face_count': 0, 'output': 'outline',
+                          'regions': regions, 'entities': len(made),
+                          'plane': plan['plane'].get('standard') or plan['plane']['component']}
+
+
+def _spline_sketch(c, name, points, closed):
+    doc, sm = c.doc, c.doc.SketchManager
+    doc.ClearSelection2(True)
+    sm.Insert3DSketch(True)
+    restore = _entities_off(c)
+    try:
+        coordinates = [[v / 1000. for v in p] for p in list(points) + ([points[0]] if closed else [])]
+        if len(coordinates) == 2:
+            entity = sm.CreateLine(*coordinates[0], *coordinates[1])
+        else:
+            entity = c.a._create_spline(sm, coordinates)
+    finally:
+        restore()
+    c.require(entity is not None, 'SolidWorks refused the curve', 'CURVE_NATIVE_FAILED')
+    return c.finish_sketch(name, True)
+
+
+def build_curve(c, spec):
+    name, plan = spec['id'], spec['freeform']
+    c.stage = 'native_curve'
+    _spline_sketch(c, name, plan['points'], plan['closed'])
+    c.components[name] = {'feature': name, 'bodies': [], 'face_count': 0, 'output': 'curve',
+                          'points': len(plan['points']), 'closed': plan['closed']}
+
+
+def project_on_body(c, body, samples, direction):
+    """Projections of model points onto a live body: first ray hit along direction, or the closest point."""
+    if direction is not None:
+        return [hits[0]['point'] if hits else None for hits in ray_hits(c.doc, [body], samples, direction)]
+    faces = [typed(face, 'IFace2') for face in com_get(body, 'GetFaces') or []]
+    result = []
+    for point in samples:
+        best = None
+        for face in faces:
+            q = face.GetClosestPointOn(*[v / 1000. for v in point])
+            if q is None:
+                continue
+            xyz = tuple(v * 1000. for v in q[:3])
+            if best is None or math.dist(point, xyz) < math.dist(point, best):
+                best = xyz
+        result.append(best)
+    return result
+
+
+def build_surface_curve(c, spec):
+    name, plan = spec['id'], spec['freeform']
+    c.stage = 'native_surface_curve'
+    body = live_body(c, plan['host'], 'The host')
+    projected = check_projection(name, plan, project_on_body(c, body, plan['samples'], plan['direction']))
+    _spline_sketch(c, name, projected, False)
+    gaps = [norm(sub(p, s)) for s, p in zip(plan['samples'], projected)]
+    c.components[name] = {'feature': name, 'bodies': [], 'face_count': 0, 'output': 'curve',
+                          'host': plan['host'], 'points': len(projected),
+                          'projection': 'direction' if plan['direction'] is not None else 'closest_point',
+                          'max_projection_mm': round(max(gaps), 4)}
+
+
+# ---------------------------------------------------------------------------------------------
+# Extrudes
+# ---------------------------------------------------------------------------------------------
+
+def _end_spec(c, plan):
+    """The extrude_checked end, the objects it selects and where the extrude must end along the interior ray."""
+    end = plan['end']
+    kind = end['type']
+    native_end = {'type': kind, 'depth': plan['depth'] if kind in ('blind', 'mid_plane') else None}
+    expected = {'blind': plan['depth']}.get(kind)
+    record = {}
+    origin, direction = plan['interior'], plan['direction']
+    if kind == 'up_to_next':
+        # SolidWorks stops at whatever body comes next (SW2026 SP2.1): a boss at the first face it meets, a cut
+        # where it leaves the first body it enters, in scope or not.
+        bodies = [body for key in end['next'] for body in component_bodies(c, key)]
+        hits = ray_hits(c.doc, bodies, origin, direction)[0] if bodies else []
+        if plan['operation'] == 'cut':
+            hit = next((h for h in hits if h['exit']), None)
+        else:
+            hit = hits[0] if hits else None
+        expected = None if hit is None else hit['distance']
+        if hit is not None:
+            record = {'next_body': str(com_get(bodies[hit['body']], 'Name')), 'next_distance_mm': round(expected, 4)}
+    if kind == 'up_to_body':
+        target = live_body(c, end['body'], 'The end body')
+        native_end['body'] = target
+        hits = ray_hits(c.doc, [target], origin, direction)[0]
+        expected = hits[0]['distance'] if hits else None
+    if kind in FACE_ENDS:
+        host = live_body(c, end['face']['host'], 'The host of the end face')
+        face, xyz = find_face(c, host, end['face'])
+        native_end['face'] = face
+        hits = [h for h in ray_hits(c.doc, [host], origin, direction)[0] if face_on(face, h['point'])]
+        c.require(bool(hits), f"The face of {end['face']['host']} at {[round(v, 3) for v in xyz]} is not ahead of "
+                  'the outline along the extrude: a ray from inside the profile does not reach it',
+                  'FACE_BEHIND_PROFILE', interior=[round(v, 4) for v in origin],
+                  direction=[round(v, 6) for v in direction], face_point=[round(v, 4) for v in xyz])
+        expected = hits[0]['distance']
+        record = {'face_point': [round(v, 4) for v in xyz], 'face_id': persist(c.doc, face),
+                  'face_distance_mm': round(expected, 4)}
+        if kind == 'offset_from_face':
+            native_end.update(offset=abs(end['distance']), translate=end['translate'])
+            slope = abs(dot(hits[0]['normal'], direction)) if not end['translate'] else 1.
+            expected -= end['distance'] / max(slope, 1e-6)
+    return native_end, expected, record
+
+
+def _measure_end(c, plan, bodies):
+    """mm along the extrude direction from the outline plane to where the extrude ends on the interior ray:
+    the first face a boss leaves through, the floor a cut leaves; None without one."""
+    direction = plan['direction']
+    if plan['operation'] == 'cut':
+        start = plan['interior']
+        hits = ray_hits(c.doc, bodies, start, direction)[0] if bodies else []
+        floor = next((h for h in hits if h['distance'] > 1e-4), None)
+        return None if floor is None else floor['distance']
+    start = sub(plan['interior'], scale(direction, 1e-3))
+    hits = ray_hits(c.doc, bodies, start, direction)[0] if bodies else []
+    cap = next((h for h in hits if h['exit'] and h['distance'] > 2e-3), None)
+    return None if cap is None else cap['distance'] - 1e-3
+
+
+def _attempt(c, plan, sketch, native_end, flags, scope_objects, before, untouched, expected):
+    """Build one variant and judge it: (feature, record, result bodies)."""
+    from . import extrude_checked
+    from .script_helpers import error_code
+    doc = c.doc
+    kind = 'cut' if plan['operation'] == 'cut' else 'boss'
+    angle = plan['draft'][0] if plan['draft'] else 0.
+    record = {'flags': {k: v for k, v in flags.items() if v is not None}}
+    try:
+        feature = extrude_checked.build(c.a, doc, kind, sketch, native_end, flags, angle, scope_objects,
+                                        plan['operation'] == 'join')
+    except LookupError as exc:
+        doc.ClearSelection2(True)
+        raise ProgramError('EXTRUDE_SELECTION_FAILED', str(exc), component=c.component, stage=c.stage) from None
+    doc.ClearSelection2(True)
+    if feature is None:
+        record['reason'] = 'NO_FEATURE'
+        return None, record, []
+    bodies = c.bodies()
+    names = {str(com_get(b, 'Name')) for b in bodies}
+    result = [b for b in bodies if str(com_get(b, 'Name')) not in untouched]
+    code, warning = error_code(feature)
+    volume, centroid = mass(result)
+    delta = volume - before[0]
+    record.update(volume_delta_mm3=round(delta, 4), bodies=len(result))
+    if code and not warning:
+        from .feature_health import error_name
+        record.update(reason='FEATURE_ERROR', code=code, code_name=error_name(code))
+    elif not untouched.issubset(names):
+        record['reason'] = 'SCOPE_VIOLATED'
+    elif abs(delta) < NO_CHANGE_MM3:
+        record['reason'] = 'NO_CHANGE'
+    else:
+        if plan['end']['type'] != 'mid_plane':
+            # Centroid of the material added (boss) or taken away (cut), against the outline plane.
+            moment = [volume * a - before[0] * b for a, b in zip(centroid or (0, 0, 0), before[1] or (0, 0, 0))]
+            change = [m / delta for m in moment]
+            side = dot(sub(change, plan['interior']), plan['direction'])
+            record['side_mm'] = round(side, 4)
+            if side <= 0:
+                record['reason'] = 'WRONG_SIDE'
+        if 'reason' not in record and expected is not None:
+            measured = _measure_end(c, plan, result)
+            record.update(end_mm=None if measured is None else round(measured, 4), expected_end_mm=round(expected, 4))
+            cut = plan['operation'] == 'cut'
+            # A cut up to the next body goes through it: the ray then runs on at least to where that body ended.
+            through = cut and plan['end']['type'] == 'up_to_next'
+            # A blind cut may leave the body before its depth: no floor is no contradiction.
+            if measured is None and not (cut and plan['end']['type'] in ('blind', 'up_to_next')):
+                record['reason'] = 'END_NOT_FOUND'
+            elif measured is not None and (measured < expected - END_TOLERANCE_MM if through else
+                                           abs(measured - expected) > END_TOLERANCE_MM):
+                record['reason'] = 'END_MISMATCH'
+    if 'reason' in record:
+        return feature, record, result
+    record['ok'] = True
+    return feature, record, result
+
+
+def refusal_hint(plan, end_record):
+    """Why SolidWorks made no feature in either direction, from what was measured on SW2026 SP2.1 (6.38), or None.
+
+    A boss up to next ends at the first body ahead that covers the whole outline, following its faces, and is
+    refused when no single body does (two plates each under half of it, a shelf under half of it). A cut up to
+    next goes through the first body ahead that covers the whole outline and cuts the bodies in scope on the way;
+    it is refused when that body is outside the scope. A boss up to a body is refused when the body covers only
+    part of the outline; up to a face, the face is extended past its edges.
+    """
+    kind, operation = plan['end']['type'], plan['operation']
+    first = end_record.get('next_body')
+    where = (f'the first body along the extrude from inside the outline is {first}' if first else
+             'nothing lies ahead of the outline along the extrude')
+    face = "('up_to_face', model.face(...)), whose face is extended past its edges"
+    if kind == 'up_to_next' and operation == 'cut':
+        return ('a cut up to next goes through the first body ahead that covers the whole outline and cuts the bodies '
+                f'in scope on the way; SolidWorks makes nothing when that body is not in scope ({where}): add it to '
+                'scope, or end the cut at a depth, through_all or a face')
+    if kind == 'up_to_next':
+        return ('a boss up to next ends at the first body ahead that covers the whole outline; SolidWorks makes '
+                f'nothing when no single body does ({where}): end it at a depth or with {face}')
+    if kind == 'up_to_body' and operation != 'cut':
+        return (f"SolidWorks makes no boss up to {plan['end']['body']} when that body covers only part of the "
+                f'outline: move the outline under the body, end it at a depth or with {face}')
+    return None
+
+
+def initial_flags(plan, cosine):
+    """The flags an extrude is built with first. cosine: of the native sketch normal and the extrude direction.
+
+    A boss with Dir=False runs along the sketch normal, a cut against it (SW2026 SP2.1); Ddir1=True grows the
+    profile away from the sketch (draft outward); an offset first stops before the face (OffsetReverse1=False).
+    """
+    along = cosine > 0
+    boss = plan['operation'] != 'cut'
+    end = plan['end']
+    return {'reverse': False if end['type'] == 'mid_plane' else (not along if boss else along),
+            'draft_outward': None if not plan['draft'] else plan['draft'][1] == 'outward',
+            # A cut from above that runs past the face took OffsetReverse1=True (6.37, extrude_checked).
+            'offset_reverse': end['distance'] < 0 if end['type'] == 'offset_from_face' else None}
+
+
+def next_flags(plan, flags, attempts):
+    """The variant after a rejected one, or None. The direction follows from the sketch normal, so the side of an
+    offset is tried first (SolidWorks makes no feature, or one that ends on the other side of the face), then the
+    other direction once."""
+    same_direction = [a for a in attempts if a['flags']['reverse'] == flags['reverse']]
+    if flags['offset_reverse'] is not None and len(same_direction) == 1 and \
+            attempts[-1].get('reason') in ('END_MISMATCH', 'NO_FEATURE', 'NO_CHANGE', 'FEATURE_ERROR', 'END_NOT_FOUND'):
+        return {**flags, 'offset_reverse': not flags['offset_reverse']}
+    if plan['end']['type'] != 'mid_plane' and len({a['flags']['reverse'] for a in attempts}) == 1:
+        return {**flags, 'reverse': not flags['reverse'], 'offset_reverse': attempts[0]['flags'].get('offset_reverse')}
+    return None
+
+
+def build_extrude(c, spec):
+    from .shape_anchor import plane_basis
+    doc, name, plan = c.doc, spec['id'], spec['freeform']
+    c.stage = 'native_extrude'
+    sketch = c.a._find_feature(doc, plan['profile'])
+    c.require(sketch is not None, f"The outline {plan['profile']} has no native sketch", 'EXTRUDE_PROFILE_MISSING')
+    normal = plane_basis(doc, sketch)[2]
+    cosine = dot(normal, plan['direction'])
+    c.require(abs(abs(cosine) - 1) < 1e-6, 'The native outline plane is not the planned one',
+              'PROFILE_FRAME_MISMATCH', sketch_normal=[round(v, 9) for v in normal])
+    scope_names = []
+    for key in plan['scope']:
+        owned = (c.components.get(key) or {}).get('bodies') or []
+        if not owned:
+            consumer = (c.components.get(key) or {}).get('consumed_by')
+            raise ProgramError('COMPONENT_CONSUMED', f'The scope component {key} has no live body'
+                               + (f'; {consumer} consumed it' if consumer else ''), component=name,
+                               scope=key, consumed_by=consumer, stage=c.stage)
+        scope_names += owned
+    def resolve():
+        # Body and face objects go stale when a rejected variant is deleted: find them again per attempt.
+        objects = [c.a._find_body(doc, body) for body in scope_names]
+        c.require(all(objects), 'A scope body is missing', 'NATIVE_BODY_MAPPING_STALE')
+        return (objects, *_end_spec(c, plan))
+    scope_objects, native_end, expected, end_record = resolve()
+    before_names = c.body_names()
+    untouched = before_names - set(scope_names)
+    before = mass(scope_objects) if scope_objects else (0., None)
+    flags = initial_flags(plan, cosine)
+    attempts, feature, result = [], None, []
+    for _ in range(3):
+        if attempts:
+            scope_objects, native_end, expected, end_record = resolve()
+        feature, record, result = _attempt(c, plan, sketch, native_end, flags, scope_objects, before, untouched,
+                                           expected)
+        attempts.append(record)
+        if record.get('ok'):
+            break
+        if feature is not None:
+            deleted = bool(c.a._delete_feature_object(doc, feature, str(com_get(feature, 'Name'))))
+            restored = deleted and c.body_names() == before_names and (not scope_names or abs(
+                mass([c.a._find_body(doc, body) for body in scope_names])[0] - before[0]) < 1e-3)
+            c.require(restored, 'A rejected extrude variant could not be removed cleanly', 'EXTRUDE_ROLLBACK_FAILED',
+                      attempts=attempts)
+            feature = None
+        flags = next_flags(plan, flags, attempts)
+        if flags is None:
+            break
+    if feature is None:
+        reasons = [a.get('reason') for a in attempts]
+        text = refusal_hint(plan, end_record) if set(reasons) == {'NO_FEATURE'} else None
+        hint = {'hint': text} if text else {}
+        raise ProgramError('EXTRUDE_DIRECTION_UNRESOLVED' if 'WRONG_SIDE' in reasons or 'END_MISMATCH' in reasons
+                           else 'EXTRUDE_FAILED', f'extrude {name}: no variant built as planned ('
+                           + ', '.join(str(r) for r in reasons) + ')' + (f"; {hint['hint']}" if hint else ''),
+                           component=name, stage=c.stage, attempts=attempts, end=plan['end']['type'],
+                           sketch_normal=[round(v, 9) for v in normal],
+                           direction=[round(v, 9) for v in plan['direction']], **hint)
+    feature.Name = name
+    planned = spec_bodies(c, plan, len(scope_names))
+    c.require(len(result) == planned, f'extrude {name} made {len(result)} bodies, {planned} planned' + (
+        ': the joined boss does not touch its scope body' if plan['operation'] == 'join' else
+        ': the cut split a body' if plan['operation'] == 'cut' else ''),
+        'EXTRUDE_JOIN_DISCONNECTED' if plan['operation'] == 'join' else 'EXTRUDE_BODY_COUNT',
+        bodies=len(result), planned=planned, attempts=attempts)
+    outputs = []
+    for index, body in enumerate(result):
+        wanted = name if len(result) == 1 else f'{name}_{index + 1}'
+        body.Name = wanted
+        actual = str(com_get(body, 'Name'))
+        c.require(actual == wanted, f'SolidWorks kept the body name {actual} instead of {wanted}',
+                  'BODY_RENAME_REFUSED', requested=wanted, actual=actual)
+        outputs.append(actual)
+    for key in [plan['profile']] + (plan['scope'] if plan['operation'] != 'new' else []):
+        c.components[key]['bodies'] = []
+        c.components[key]['face_count'] = 0
+        c.components[key]['consumed_by'] = name
+    c.components[name] = {'feature': name, 'bodies': outputs,
+                          'face_count': sum(int(com_get(b, 'GetFaceCount')) for b in result),
+                          'dependencies': list(spec['seeds']), 'operation': plan['operation'],
+                          'end': plan['end']['type'],
+                          'extrude': {'flags': attempts[-1]['flags'], 'attempts': attempts,
+                                      'sketch_normal': [round(v, 9) for v in normal],
+                                      'direction': [round(v, 9) for v in plan['direction']], **end_record}}
+    doc.ClearSelection2(True)
+
+
+def spec_bodies(c, plan, scope_bodies):
+    if plan['operation'] == 'new':
+        return plan['outer_loops']
+    return 1 if plan['operation'] == 'join' else scope_bodies

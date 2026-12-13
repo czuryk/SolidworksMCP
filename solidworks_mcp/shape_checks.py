@@ -113,6 +113,43 @@ def union_connectivity(program, drafted):
     return warnings
 
 
+def extrude_end_coverage(program, drafted):
+    """EXTRUDE_END_UNCOVERED: extrudes up to a body or up to next that SolidWorks makes nothing of (a create fails
+    minutes later). Rays from the outline against the exact draft solids of the bodies it may end at."""
+    from .shape_freeform import FREEFORM_KINDS, coverage_warning, end_coverage, in_path, plan_freeform
+    from .shape_solids import _trimesh, solid_bounds
+    lines = program.get('component_lines') or {}
+    plans, meshes, warnings = {}, {}, []
+    for node in program.get('nodes') or []:
+        kind, name = node['kind'], node['id']
+        if kind not in FREEFORM_KINDS:
+            continue
+        plan = plans[name] = plan_freeform(kind, name, node['geometry'], plans)
+        if kind != 'extrude':
+            continue
+        end = plan['end']
+        if end['type'] == 'up_to_body' and plan['operation'] != 'cut':
+            keys = [end['body']]
+        elif end['type'] == 'up_to_next':
+            keys = list(end.get('next') or [])
+        else:
+            continue
+        solids = {key: (drafted.get(key) or {}).get('solid') for key in keys}
+        if not keys or any(solid is None or solid.is_empty() for solid in solids.values()):
+            continue            # without an exact draft solid there is no evidence either way
+        if end['type'] == 'up_to_next':
+            # A body off the swept outline is met by no ray: leave it out before its mesh is built.
+            keys = [key for key in keys if in_path(plan, plans[plan['profile']], solid_bounds(solids[key]))]
+        for key, solid in solids.items():
+            if key not in meshes:
+                meshes[key] = _trimesh(solid)
+        coverage = end_coverage(plan, plans[plan['profile']], {key: meshes[key] for key in keys})
+        warning = coverage_warning(name, plan, coverage, lines.get(name))
+        if warning:
+            warnings.append(warning)
+    return warnings
+
+
 def edge_feature_room(program, drafted):
     """Fillets and chamfers larger than the body leaves room for (native EDGE_FEATURE_FAILED).
 
@@ -400,16 +437,161 @@ def patch_curvature(program, drafted):
     return warnings
 
 
+def boundary_ripples(program):
+    """BOUNDARY_DIR2_RIPPLE_RISK: boundary surfaces with dir2 curves across more than two dir1 curves."""
+    from .shape_sheets import ripple_warning
+    lines = program.get('component_lines') or {}
+    warnings = []
+    for node in program.get('nodes') or []:
+        if node['kind'] != 'boundary_surface':
+            continue
+        roles = node['geometry'].get('roles') or {}
+        warning = ripple_warning(node['id'], {'dir1': roles.get('dir1') or [], 'dir2': roles.get('dir2') or []},
+                                 lines.get(node['id']))
+        if warning:
+            warnings.append(warning)
+    return warnings
+
+
+SURFACE_REFUSALS = {
+    'PLANAR_SURFACE_NOT_PLANAR': 'the open edge loop the cap closes does not lie in one plane (deviation_mm): '
+                                 'SolidWorks makes no planar surface; cap a planar loop or close it with a '
+                                 'boundary_surface',
+    'PLANAR_SURFACE_NO_LOOP': 'the sheet has no open edge to close',
+    'SPLIT_OUTSIDE_FACES': 'the outline projected along the direction meets no face: SolidWorks makes no split line; '
+                           'move the outline over the faces or give direction=',
+    'SPLIT_DIRECTION_AMBIGUOUS': 'the body lies on both sides of the outline plane: give direction=(x, y, z), the '
+                                 'way from the outline to the faces',
+    'TRIM_REMOVES_ALL': 'nothing of the sheet lies on the side of keep: move keep onto the part to keep',
+    'TRIM_REMOVES_NOTHING': 'the outline leaves the whole sheet on the side of keep: nothing would be trimmed',
+}
+
+
+def region_coverage(program, drafted):
+    """SPLIT_OUTSIDE_FACES and SPLIT_DIRECTION_AMBIGUOUS for split regions, from rays of the outline against the
+    exact draft solid of the host (trim_sheet reports the same from its draft)."""
+    from .shape_freeform import FREEFORM_KINDS, plan_freeform
+    from .shape_program import ProgramError
+    from .shape_regions import choose_direction, outline_hits
+    from .shape_solids import _trimesh
+    lines = program.get('component_lines') or {}
+    plans, warnings = {}, []
+    for node in program.get('nodes') or []:
+        kind, name = node['kind'], node['id']
+        if kind not in FREEFORM_KINDS:
+            continue
+        plan = plans[name] = plan_freeform(kind, name, node['geometry'], plans)
+        if kind != 'split_region':
+            continue
+        solid = (drafted.get(plan['host']) or {}).get('solid')
+        if solid is None or solid.is_empty():
+            continue            # without an exact draft solid there is no evidence either way
+        mesh = _trimesh(solid)
+        try:
+            choose_direction(kind, name, plan, lambda d: outline_hits(plan, mesh.vertices, mesh.faces, d))
+        except ProgramError as exc:
+            warnings.append({'code': exc.code, 'component': name, **({'line': lines[name]} if lines.get(name) else {}),
+                             'host': plan['host'], 'outline': plan['outline'], 'action': SURFACE_REFUSALS[exc.code]})
+    return warnings
+
+
+def surface_refusals(program, drafted):
+    """Surface components whose draft raised a predicted native refusal (a cap on a loop that is not planar)."""
+    meta = getattr(drafted, 'meta', None) or {}
+    lines = program.get('component_lines') or {}
+    warnings = []
+    for name, error in (meta.get('errors') or {}).items():
+        code = error.get('code')
+        if code in SURFACE_REFUSALS:
+            warnings.append({'code': code, 'component': name, **({'line': lines[name]} if lines.get(name) else {}),
+                             **{key: error[key] for key in ('deviation_mm', 'sheet', 'outline', 'target')
+                                if key in error},
+                             'action': SURFACE_REFUSALS[code]})
+    return warnings
+
+
+RECIPE_ACTIONS = {
+    'RECIPE_FLOOR_OUTSIDE': 'the flat floor of the recess lies outside {host}: the cut from it would run through '
+                            '{host}. The outline plane normal points into the host: give direction=(x, y, z) from '
+                            'the outline into the host',
+    'RECIPE_NO_EFFECT': 'the {kind} changes nothing of {host} in the draft: the outline lies on the wrong side of it '
+                        'or its plane normal points into it; give direction=(x, y, z) from the outline into the host, '
+                        'or move the outline over the host',
+    'RECIPE_REMOVES_MOST': 'the facet takes {share:.0%} of {host}: it cuts away the side the outline plane normal '
+                           'points to; give direction=(x, y, z) from the outline into the part to keep',
+}
+
+
+def recipe_effects(program, drafted):
+    """Recipes whose draft shows the outline on the wrong side of the host (S7): RECIPE_FLOOR_OUTSIDE (a flat recess
+    floor outside the host: the cut would run through it), RECIPE_NO_EFFECT (a recess, facet or inlay pocket that
+    removes nothing) and RECIPE_REMOVES_MOST (a facet that takes more than half of its host)."""
+    from .shape_freeform import FREEFORM_KINDS, plan_freeform
+    from .shape_solids import _trimesh
+    lines = program.get('component_lines') or {}
+    recipes = [item for item in program.get('recipes') or [] if item['kind'] in ('recess', 'facet', 'inlay')]
+    if not recipes:
+        return []
+    plans = {}
+    for node in program.get('nodes') or []:
+        if node['kind'] in FREEFORM_KINDS:
+            plans[node['id']] = plan_freeform(node['kind'], node['id'], node['geometry'], plans)
+    warnings = []
+    for recipe in recipes:
+        name, kind = recipe['name'], recipe['kind']
+        result = (drafted.get(recipe.get('pocket') or recipe['result']) or {}).get('solid')
+        host = (drafted.get(recipe['host']) or {}).get('solid')
+        if result is None or host is None or result.is_empty() or host.is_empty():
+            continue            # without both exact draft solids there is no evidence
+        removed = host.volume() - result.volume()
+        code = None
+        if kind == 'recess' and recipe.get('floor') == 'plane':
+            floor = (plans.get(recipe['result']) or {}).get('interior')
+            if floor is not None and not bool(_trimesh(host).contains([floor])[0]):
+                code = 'RECIPE_FLOOR_OUTSIDE'
+        if code is None and removed <= 1e-6:
+            code = 'RECIPE_NO_EFFECT'
+        if code is None and kind == 'facet' and removed > .5 * host.volume():
+            code = 'RECIPE_REMOVES_MOST'
+        if code is None:
+            continue
+        warnings.append({'code': code, 'component': name, 'recipe': kind, 'host': recipe['host'],
+                         **({'line': lines[name]} if lines.get(name) else {}),
+                         'into': [round(v, 6) for v in recipe.get('into') or []],
+                         'action': RECIPE_ACTIONS[code].format(kind=kind, host=recipe['host'],
+                                                               share=removed / host.volume())})
+    return warnings
+
+
+def knit_junctions(program, drafted):
+    """KNIT_T_JUNCTION: a corner of one knitted sheet inside an open edge of another (from the drafted sheets)."""
+    from .shape_sheets import junction_warnings
+    lines = program.get('component_lines') or {}
+    warnings = []
+    for node in program.get('nodes') or []:
+        if node['kind'] != 'knit':
+            continue
+        keys = list(node['geometry'].get('seeds') or [])
+        sheets = [(drafted.get(key) or {}).get('sheet') for key in keys]
+        if len(keys) < 2 or any(sheet is None for sheet in sheets):
+            continue            # an undrafted sheet gives no evidence either way
+        warnings.extend(junction_warnings(node['id'], keys, sheets, lines.get(node['id'])))
+    return warnings
+
+
 def program_warnings(program, drafted=None):
     """Warnings that predict native failures; drafted (draft_components) is shared when the caller has it.
 
     Without a draft only the checks that do not need one run (tube bends, steep lofts, limits).
     """
     found = []
-    checks = [tube_bends, steep_lofts, expansion_warnings, lambda p: wide_masks(p, drafted)]
+    checks = [tube_bends, steep_lofts, expansion_warnings, lambda p: wide_masks(p, drafted), boundary_ripples]
     if drafted is not None:
         checks += [lambda p: contact_warnings(p, drafted), lambda p: patch_curvature(p, drafted),
-                   lambda p: union_connectivity(p, drafted), lambda p: edge_feature_room(p, drafted)]
+                   lambda p: union_connectivity(p, drafted), lambda p: edge_feature_room(p, drafted),
+                   lambda p: extrude_end_coverage(p, drafted), lambda p: knit_junctions(p, drafted),
+                   lambda p: surface_refusals(p, drafted), lambda p: region_coverage(p, drafted),
+                   lambda p: recipe_effects(p, drafted)]
     for check in checks:
         try:
             found.extend(check(program))

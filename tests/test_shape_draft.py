@@ -116,6 +116,40 @@ class ExtentTests(unittest.TestCase):
         self.assertNotIn('Column0', extents['estimated'])
 
 
+class SmoothLoftTests(unittest.TestCase):
+    """A smooth sectioned_solid as SolidWorks builds it (6.42; outputs/mcp641/probe_loft.py, native extents of
+    get_model_context): a natural cubic per section parameter over the mean distance between matching points."""
+    PROBE = ("model.sectioned_solid('Uneven', [(0, 12, 9), (30, 16, 11), (40, 8, 6)])\n"
+             "model.sectioned_solid('Lean', [(0, 10, 10, 0, 0), (20, 12, 8, 3, 0), (35, 9, 9, 5, 2), "
+             "(60, 6, 7, 4, 4)], center_xz=(60, 0))\n")
+
+    def test_the_bulge_between_sections_is_the_native_one(self):
+        extents = draft_extents(run_program(self.PROBE))
+        # Native: Uneven 17.8773 wide at y 21.5 where its ruled draft gave 14.9; Lean leans past its sections.
+        self.assertTrue(near(extents['bodies']['Uneven'], [-17.8773, 0, -12.2641, 17.8773, 40, 12.2641], .011))
+        self.assertTrue(near(extents['bodies']['Lean'], [49.7496, 0, -10, 75.1085, 60, 11.8096], .011))
+        self.assertEqual(extents['estimated'], [])
+
+    def test_the_rings_follow_the_measured_interpolation(self):
+        from solidworks_mcp.shape_draft import draft_sections
+        rows = draft_sections({'sections': [(0, 12, 9), (30, 16, 11), (40, 8, 6)]})
+        # Section extremes along native rays (probe_loft_rays.py): x 17.09459 and z 11.87886 at y = 15.
+        heights = rows[:, 0]
+        self.assertAlmostEqual(float(np.interp(15, heights, rows[:, 1])), 17.09459, delta=.003)
+        self.assertAlmostEqual(float(np.interp(15, heights, rows[:, 2])), 11.87886, delta=.003)
+        np.testing.assert_allclose(rows[[0, -1]], [[0, 12, 9, 0, 0], [40, 8, 6, 0, 0]], atol=1e-9)
+        self.assertGreater(len(rows), 3)
+
+    def test_ruled_and_two_section_lofts_keep_their_sections(self):
+        from solidworks_mcp.shape_draft import draft_sections
+        sections = [(0, 12, 9), (30, 16, 11), (40, 8, 6)]
+        self.assertEqual(len(draft_sections({'sections': sections, 'spans': 'linear'})), 3)
+        self.assertEqual(len(draft_sections({'sections': sections[:2]})), 2)
+        extents = draft_extents(run_program("model.sectioned_solid('R', [(0, 12, 9), (30, 16, 11), (40, 8, 6)], "
+                                            "spans='linear')"))
+        self.assertEqual(extents['bodies']['R'], [-16.0, 0.0, -11.0, 16.0, 40.0, 11.0])
+
+
 class SilhouetteTests(unittest.TestCase):
     def test_views_follow_the_native_standard_views(self):
         drafted = draft_components(run_program(FIGURE))

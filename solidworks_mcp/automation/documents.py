@@ -19,6 +19,80 @@ from .com_utils import com_get, resolve_solidworks_constant, typed
 logger = logging.getLogger(__name__)
 
 
+def save_in_place(doc) -> Dict:
+    """Save an open document to its own file, silently: {ok, errors, warnings, method}.
+
+    Save3 has [in,out] errors/warnings parameters: the typed wrapper needs explicit placeholders and returns a
+    tuple (ok, errors, warnings); the dynamic call without VARIANT out parameters raises Type mismatch. Works for
+    any open document, not only the active one (restart_solidworks(save_unsaved=true) saves them all).
+    """
+    ok, errors_v, warnings_v, saved_via = False, 0, 0, ""
+    md_typed = typed(doc, "IModelDoc2")
+    if md_typed is not None:
+        try:
+            ret = md_typed.Save3(int(SwSaveAsOptions.swSaveAsOptions_Silent), 0, 0)
+            if isinstance(ret, tuple):
+                ok = bool(ret[0])
+                errors_v = ret[1] if len(ret) > 1 else 0
+                warnings_v = ret[2] if len(ret) > 2 else 0
+            else:
+                ok = bool(ret)
+            saved_via = "IModelDoc2.Save3(typed)"
+        except Exception as e:
+            logger.debug(f"Typed Save3 failed: {e}")
+    if not ok and not saved_via:
+        # Dynamic fallback with VARIANT byref out-params
+        try:
+            errors = win32com.client.VARIANT(pythoncom.VT_BYREF | pythoncom.VT_I4, 0)
+            warnings = win32com.client.VARIANT(pythoncom.VT_BYREF | pythoncom.VT_I4, 0)
+            ok = bool(doc.Save3(int(SwSaveAsOptions.swSaveAsOptions_Silent), errors, warnings))
+            errors_v = errors.value
+            warnings_v = warnings.value
+            saved_via = "Save3(dynamic)"
+        except Exception as e:
+            logger.debug(f"Dynamic Save3 failed: {e}")
+    return {'ok': ok, 'errors': errors_v, 'warnings': warnings_v, 'method': saved_via}
+
+
+OPEN_SILENT = 1   # swOpenDocOptions_Silent
+# swOpenDocOptions_OverrideDefaultLoadLightweight without LoadLightweight (128): the components of an assembly load
+# fully resolved whatever the system option says (OpenDoc6(1 | 64) measured on SW2026).
+OPEN_RESOLVED = 64
+# swFileLoadWarning_e flags an open reports; the names come from the SolidWorks type library, these few are certain.
+LOAD_WARNINGS = {1: 'IdMismatch', 2: 'ReadOnly', 4: 'SharingViolation', 32: 'NeedsRegen', 128: 'AlreadyOpen'}
+_load_warning_names = None
+
+
+def load_warning_names():
+    """{bit: name} of swFileLoadWarning_e from swconst (the type library), else the certain few."""
+    global _load_warning_names
+    if _load_warning_names is None:
+        names = dict(LOAD_WARNINGS)
+        try:
+            from .com_utils import get_constants_module
+            module = get_constants_module()
+            table = getattr(getattr(module, 'constants', None), '__dict__', {}) if module is not None else {}
+            for name, value in table.items():
+                if name.startswith('swFileLoadWarning_') and isinstance(value, int) and value > 0 and \
+                        not value & (value - 1):
+                    names[value] = name.removeprefix('swFileLoadWarning_')
+        except Exception:
+            pass
+        _load_warning_names = names
+    return _load_warning_names
+
+
+def load_warnings(value):
+    """The names of the swFileLoadWarning_e flags set in value (an unknown flag by its number)."""
+    value = int(value or 0)
+    if not value:
+        return []
+    names = load_warning_names()
+    found = [name for bit, name in sorted(names.items()) if value & bit]
+    rest = value & ~sum(bit for bit in names if value & bit)
+    return found + ([str(rest)] if rest else [])
+
+
 class DocumentOperations:
     """
     Mixin class for document operations
@@ -187,17 +261,28 @@ class DocumentOperations:
             logger.error(f"Create drawing error: {e}\n{traceback.format_exc()}")
             return self._result(False, f"Error: {e}", SwErrors.swFileLoadError)
 
-    def open_document(self, filepath: str) -> Dict:
+    def open_document(self, filepath: str, options: int = None, external_references: str = 'skip') -> Dict:
         """
         Open an existing document
 
         Args:
             filepath: Path to SolidWorks file
+            options: swOpenDocOptions_e flags for OpenDoc6 (1 = silent: errors are returned, not shown in
+                dialogs; restart_solidworks reopens documents that way). Default: silent unless
+                external_references is "ask".
+            external_references: "skip" (default) opens silently and leaves referenced documents closed (no "Open
+                External Referenced documents" dialog, which waited for a person on the car body); "load" opens
+                silently with the referenced documents in memory (OpenDoc7); "ask" shows the SolidWorks dialogs as
+                before.
 
         Returns:
             Result dictionary
         """
         try:
+            if external_references not in ('skip', 'load', 'ask'):
+                return self._error('INVALID_ARGUMENT', 'external_references is skip, load or ask')
+            if options is None:
+                options = 0 if external_references == 'ask' else OPEN_SILENT
             if not self.is_connected:
                 r = self.connect()
                 if not r["success"]:
@@ -209,6 +294,8 @@ class DocumentOperations:
 
             # Determine document type from extension
             ext = os.path.splitext(filepath)[1].lower()
+            if ext == '.sldasm' and external_references != 'ask':
+                options = int(options) | OPEN_RESOLVED
             type_map = {
                 ".sldprt": SwDocumentTypes.swDocPART,
                 ".sldasm": SwDocumentTypes.swDocASSEMBLY,
@@ -220,11 +307,21 @@ class DocumentOperations:
             errors = win32com.client.VARIANT(pythoncom.VT_BYREF | pythoncom.VT_I4, 0)
             warnings = win32com.client.VARIANT(pythoncom.VT_BYREF | pythoncom.VT_I4, 0)
 
-            doc = self._sw_app.OpenDoc6(filepath, int(doc_type), 0, "", errors, warnings)
+            if external_references == 'load':
+                app = typed(self._sw_app, 'ISldWorks')
+                spec = typed(app.GetOpenDocSpec(filepath), 'IDocumentSpecification')
+                spec.DocumentType = int(doc_type)
+                spec.Silent = True
+                spec.LoadExternalReferencesInMemory = True
+                doc = app.OpenDoc7(spec)
+                errors.value, warnings.value = int(spec.Error or 0), int(spec.Warning or 0)
+            else:
+                doc = self._sw_app.OpenDoc6(filepath, int(doc_type), int(options), "", errors, warnings)
 
             if doc is None or errors.value != 0:
                 return self._result(False, f"Failed to open (error {errors.value})",
                                   SwErrors.swFileLoadError)
+            open_warnings = load_warnings(warnings.value)
 
             title = self._get_doc_title(doc)
 
@@ -250,7 +347,9 @@ class DocumentOperations:
                               SwErrors.swSuccess,
                               {"name": title, "path": filepath,
                                "active_document_verified":True,
-                               "activation_status":activation_status})
+                               "activation_status":activation_status,
+                               "external_references": external_references,
+                               **({"open_warnings": open_warnings} if open_warnings else {})})
 
         except Exception as e:
             logger.error(f"Open document error: {e}\n{traceback.format_exc()}")
@@ -333,45 +432,10 @@ class DocumentOperations:
                                   SwErrors.swSuccess,
                                   {"path": filepath, "method": method_used})
             else:
-                # Save in place. Save3 has [in,out] errors/warnings params:
-                # the typed wrapper requires explicit placeholders and
-                # returns a tuple (ok, errors, warnings); calling the
-                # dynamic version without them raises Type mismatch.
-                ok = False
-                errors_v = 0
-                warnings_v = 0
-                saved_via = ""
-
-                md_typed = typed(doc, "IModelDoc2")
-                if md_typed is not None:
-                    try:
-                        ret = md_typed.Save3(
-                            int(SwSaveAsOptions.swSaveAsOptions_Silent), 0, 0)
-                        if isinstance(ret, tuple):
-                            ok = bool(ret[0])
-                            errors_v = ret[1] if len(ret) > 1 else 0
-                            warnings_v = ret[2] if len(ret) > 2 else 0
-                        else:
-                            ok = bool(ret)
-                        saved_via = "IModelDoc2.Save3(typed)"
-                    except Exception as e:
-                        logger.debug(f"Typed Save3 failed: {e}")
-
-                if not ok and not saved_via:
-                    # Dynamic fallback with VARIANT byref out-params
-                    try:
-                        errors = win32com.client.VARIANT(
-                            pythoncom.VT_BYREF | pythoncom.VT_I4, 0)
-                        warnings = win32com.client.VARIANT(
-                            pythoncom.VT_BYREF | pythoncom.VT_I4, 0)
-                        ok = bool(doc.Save3(
-                            int(SwSaveAsOptions.swSaveAsOptions_Silent),
-                            errors, warnings))
-                        errors_v = errors.value
-                        warnings_v = warnings.value
-                        saved_via = "Save3(dynamic)"
-                    except Exception as e:
-                        logger.debug(f"Dynamic Save3 failed: {e}")
+                # Save in place (save_in_place explains the Save3 out-parameters).
+                saved = save_in_place(doc)
+                ok, errors_v, warnings_v = saved['ok'], saved['errors'], saved['warnings']
+                saved_via = saved['method']
 
                 if not ok:
                     return self._result(False,

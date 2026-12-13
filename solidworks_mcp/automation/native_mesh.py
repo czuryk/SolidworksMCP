@@ -51,9 +51,26 @@ def body_triangles(body):
     return body_mesh(body)['triangles']
 
 
+def visible(body):
+    """Whether a solid body is shown (a body without the property counts as shown)."""
+    try:
+        return bool(com_get(body, 'Visible', default=True))
+    except Exception:
+        return True
+
+
+def hidden_solid_names(automation, doc):
+    """Names of the hidden solid bodies of a part: what comparisons, sections and silhouettes leave out."""
+    return sorted(str(com_get(body, 'Name')) for body in automation._get_solid_bodies(doc) or [] if not visible(body))
+
+
 def document_meshes(automation, doc, names=None, detail=False, cache_key=None):
     """{body name: triangles} of the solid bodies of a part; names limits the set.
 
+    Without names only the visible bodies count, as for native rays and views: a hidden helper or old body is not
+    part of what a comparison, section or silhouette measures (6.44.0rc1 through MCP: compare_mesh reported a
+    cluster 35 mm deep and 12 extra creases on a hidden body, section_reference cut it). A body named in names
+    counts even when hidden.
     detail=True gives {body name: body_mesh(...)} with vertex normals and face indices.
     cache_key (document, revision, update stamp) reuses the tessellation of the same native
     state: the silhouette of three views, printability and a mesh comparison read it once.
@@ -63,18 +80,28 @@ def document_meshes(automation, doc, names=None, detail=False, cache_key=None):
         cache = automation._mesh_cache = {}
     stored = cache.get(cache_key) if cache_key is not None else None
     meshes = dict(stored or {})
-    for body in automation._get_solid_bodies(doc):
+    wanted = []
+    for body in automation._get_solid_bodies(doc) or []:
         name = str(com_get(body, 'Name'))
-        if (names is None or name in names) and name not in meshes:
+        if names is not None:
+            if name not in names:
+                continue
+        elif not visible(body):
+            continue
+        wanted.append(name)
+        if name not in meshes:
             meshes[name] = body_mesh(body)
     if cache_key is not None:
         cache.pop(cache_key, None)
         cache[cache_key] = meshes
         while len(cache) > MESH_CACHE_SIZE:
             del cache[next(iter(cache))]
-    result = {name: (mesh if detail else mesh['triangles']) for name, mesh in meshes.items()
-              if names is None or name in names}
+    result = {name: (meshes[name] if detail else meshes[name]['triangles']) for name in wanted}
     if not result:
+        if names is None and automation._get_solid_bodies(doc):
+            raise ProgramError('MESH_EMPTY', 'Every solid body of the part is hidden: show them, or name the bodies '
+                                             'to measure (bodies=[...])',
+                               hidden_bodies=hidden_solid_names(automation, doc)[:32])
         raise ProgramError('MESH_EMPTY', 'The part has no solid body to tessellate')
     return result
 

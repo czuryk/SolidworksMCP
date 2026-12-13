@@ -246,14 +246,15 @@ def feature_owners(ownership):
 
 def rebuild_failures(automation,doc,ownership=None,limit=8):
     """Features that report an error after a rebuild, in tree order: the first one is the cause."""
+    from .feature_index import first_of_each,tree_entries
     owners=feature_owners(ownership)
     found=[]
     try:
-        for feature in automation._walk_features(doc):
-            code,warning=typed(feature,'IFeature').GetErrorCode2()
+        # An absorbed sketch comes twice in the walk (at the top and under its feature): listed once.
+        for entry in first_of_each(tree_entries(automation,doc,errors=True)):
+            code,warning=entry.error
             if not code:continue
-            name=str(com_get(feature,'Name'))
-            kind=str(com_get(feature,'GetTypeName2',default=''))
+            name=entry.name;kind=entry.type
             found.append({'feature':name,'type':kind,'code':int(code),'warning':bool(warning),
                           **({'component':owners[name]} if name in owners else {}),
                           **({'hint':FEATURE_HINTS[kind]} if kind in FEATURE_HINTS and not found else {})})
@@ -350,8 +351,9 @@ def recover_path_parameterization(doc, feature, objects, spec):
 
 
 def feature_inventory(automation,doc):
-    return {str(com_get(f,'Name')):str(com_get(f,'GetTypeName2'))
-            for f in automation._walk_features(doc)}
+    """{name: GetTypeName2} of every feature and sub-feature (feature_index.tree_entries)."""
+    from .feature_index import tree_entries
+    return {entry.name:entry.type for entry in tree_entries(automation,doc)}
 
 
 class ParametricCompiler(NativeCompiler):
@@ -1162,7 +1164,10 @@ class ParametricCompiler(NativeCompiler):
         before=self.body_names()
         sketches=[] if kind=='anchored_extrude' else [self.create_sketch(s) for s in spec['sketches']]
         doc=self.doc;doc.ClearSelection2(True)
-        if kind=='anchored_extrude':
+        if spec.get('freeform') is not None:
+            from .shape_freeform import build_freeform
+            build_freeform(self,spec)
+        elif kind=='anchored_extrude':
             from .shape_anchor import build_anchor
             build_anchor(self,spec)
         elif kind in {'sectioned_solid','variable_tube'}:
@@ -1305,8 +1310,13 @@ class ParametricCompiler(NativeCompiler):
         elif kind=='surface_panel':
             from .shape_panel import build_surface_panel
             build_surface_panel(self,spec)
-        else:
+        elif kind=='mirror' and any((self.components.get(s) or {}).get('output')=='sheet' for s in spec['seeds']):
+            from .shape_sheets import mirror_sheets
+            mirror_sheets(self,spec)
+        elif kind=='mirror':
             self.mirror(name,{'seeds':spec['seeds'],'plane':spec['plane']})
+        else:
+            raise ProgramError('UNSUPPORTED_SHAPE',f'No native recipe for {kind}',component=name,kind=kind)
         if kind=='rounded_prism' and self.sketch_dimensions.get(spec['sketches'][0]['name']):
             self.bind_dimensions(spec,self.sketch_dimensions[spec['sketches'][0]['name']])
         if spec.get('variant'):self.components[name]['recipe']=spec['variant']
@@ -1316,11 +1326,16 @@ class ParametricCompiler(NativeCompiler):
             'support':[f for f in self.support if f not in previous_support],
             'outputs':[{'name':body_name,'persistent_id':persist(doc,self.a._find_body(doc,body_name))}
                        for body_name in self.components[name]['bodies']]}
-        # Frame useful solids once per component, never each helper curve.
-        from .shape_working_view import focus_bodies
-        working_view = focus_bodies(self.a, doc, self.components[name]['bodies'])
-        if not working_view['verified']:
-            logger.warning('Shape working view component=%s status=%s', name, working_view['status'])
+        if self.components[name].get('sheets'):
+            from .shape_sheets import find_sheet
+            self.ownership[name]['sheet_outputs']=[{'name':sheet,'persistent_id':persist(doc,find_sheet(self,sheet))}
+                                                   for sheet in self.components[name]['sheets']]
+        # Frame useful solids once per component, never each helper curve (planes and outlines have none).
+        if self.components[name]['bodies']:
+            from .shape_working_view import focus_bodies
+            working_view = focus_bodies(self.a, doc, self.components[name]['bodies'])
+            if not working_view['verified']:
+                logger.warning('Shape working view component=%s status=%s', name, working_view['status'])
 
     def pattern(self,spec,sketch):
         """Native body pattern along (row) or about (circle) the line of its sketch; the copies are the component."""
@@ -1523,13 +1538,19 @@ class ParametricCompiler(NativeCompiler):
         validate_feature_health(self.a,self.doc,list(self.components)+self.support)
         from .shape_anchor import validate_anchors
         validate_anchors(self.a,self.doc,self.components)
+        if any(item.get('sheets') for item in self.components.values()):
+            # Sheets left at the end are hidden like the helpers once the part has solids: STEP and STL hold those.
+            from .shape_sheets import hide_sheets
+            hidden=hide_sheets(self.doc)
+            if hidden:logger.info('Shape surfaces hidden: %s',', '.join(hidden))
         for name in self.support:
             f=self.a._find_feature(self.doc,name)
             if f is not None:
                 self.doc.ClearSelection2(True)
                 if f.Select2(False,0):
                     kind=com_get(f,'GetTypeName2')
-                    com_get(self.doc,'BlankRefGeom' if kind in {'RefPlane','RefAxis','RefPoint','CompositeCurve','RefCurve'} else 'BlankSketch')
+                    com_get(self.doc,'BlankRefGeom' if kind in {'RefPlane','RefAxis','RefPoint','CompositeCurve','RefCurve',
+                                                               'CoordSys'} else 'BlankSketch')
         self.doc.ClearSelection2(True)
         return {'components':self.components,'support_features':self.support,
                 'parameter_bindings':self.bindings,'curves':self.curves,
@@ -1685,6 +1706,20 @@ def update_native(automation,doc,record,program,*,validate=True,timer=None,rebui
     phase(timer,'validation')
     from .shape_placement import settle_placements
 
+    # Features whose faces later features may own: surfaces (a split line, Delete Face or a knit takes their faces),
+    # split regions and their hosts (measured: the split pieces belong to the split line, an ellipsoid split all
+    # over would own no face).
+    owners={feature:component for component,item in (native.get('ownership') or {}).items()
+            for feature in item.get('features') or []}
+    split_hosts={item.get('host') for item in native['components'].values() if item.get('output')=='region'}
+
+    def faceless(name):
+        from ..shape_freeform import SHEET_KINDS
+        component=owners.get(name,name)
+        item=native['components'].get(component) or {}
+        return (item.get('output') in {'plane','outline','curve','sheet','region'} or item.get('kind') in SHEET_KINDS
+                or component in split_hosts)
+
     def validated():
         settle_placements(doc,native.get('placement_features',{}))
         validate_anchors(automation,doc,native['components'])
@@ -1695,9 +1730,11 @@ def update_native(automation,doc,record,program,*,validate=True,timer=None,rebui
             feature=typed(restore(doc,reference),'IFeature')
             if com_get(feature,'IsSuppressed'):
                 raise ProgramError('NATIVE_REBUILD_FAILED','Edited feature is suppressed: '+name)
-            # Consumed upstream features can legitimately own no remaining faces.
+            # Planes, outlines and curves own no faces; neither do consumed upstream features.
+            if faceless(name):continue
             has_booleans=any(c['kind'] in {'combine','surface_patch','place'} or c.get('native_profile')
-                             or c.get('internal_boolean') for c in native['components'].values())
+                             or c.get('internal_boolean') or (c['kind']=='extrude' and c.get('operation')!='new')
+                             for c in native['components'].values())
             if not has_booleans and com_get(feature,'GetTypeName2') not in {'MoveCopyBody','Scale'} and feature_face_count(feature)==0:
                 raise ProgramError('NATIVE_REBUILD_FAILED','Edited feature has no faces: '+name)
         expected=sum(len(v['bodies']) for v in native['components'].values())

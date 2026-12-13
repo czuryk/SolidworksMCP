@@ -127,9 +127,9 @@ call, no transform, a level table in mm. The expert tool below remains for a
 subset of bodies, line drawings and an explicit affine transform.
 
 `compare_body_silhouette_to_image` extracts selected SolidWorks bodies'
-projection
-from native `IBody2`/`ITessellation` mesh data. It does not infer the silhouette
-from the viewport screenshot.
+projection from SolidWorks' own body meshes (since 6.34 one 3MF of the selected
+bodies, the STL of a body's faces as the fallback). It does not infer the
+silhouette from the viewport screenshot.
 
 ```json
 {
@@ -158,8 +158,9 @@ conflict tolerance (normally 2%). `allow_bbox_fit=true` is diagnostic only:
 fitting both bboxes can hide scale or placement errors.
 
 The view/orientation mapping must match the reference. Keep mesh deviation well
-below the intended comparison tolerance. Native tessellation preserves model
-coordinates and does not mutate user display or tessellation preferences.
+below the intended comparison tolerance. The meshes keep model coordinates. The
+STL/3MF export options are set only for the capture, journaled and restored; display
+settings are not touched.
 
 For `candidate_source="native_mesh"`, screenshot isolation and native
 tessellation run in a killable capture process; triangle projection runs in a
@@ -224,7 +225,8 @@ The exporter:
 4. Stages files in temporary directories beside their final targets.
 5. Verifies the native SLDPRT signature.
 6. Structurally inspects STEP entities, body count, and closed shells.
-7. Exports each requested body to native STL and checks triangles and bbox.
+7. Writes each requested body's STL from SolidWorks' own mesh (one 3MF of the
+   requested bodies, the faces of a body as the fallback) and checks triangles and bbox.
 8. Calculates file hashes.
 9. Atomically replaces the targets and commits the manifest, or restores the
    previous target set on a controlled failure.
@@ -233,7 +235,7 @@ For multibody output, treat per-body STL counts and bboxes as acceptance data.
 Do not infer that a non-empty STL contains the correct body.
 
 A call waits as long as the MCP client allows (45 s through the desktop app
-bridge, up to 10 minutes with Claude Code); a longer export answers `RUNNING` and
+bridge, up to 600 s with Kiro or Claude Code); a longer export answers `RUNNING` and
 `wait_operation` reports its `stage` until the result arrives.
 `get_session_metrics.active_operation.progress` exposes the current bounded
 stage, and the returned manifest/result includes `progress_events`. Expected

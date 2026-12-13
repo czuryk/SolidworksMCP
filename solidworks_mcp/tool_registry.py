@@ -91,15 +91,301 @@ NEW_TOOLS = SHAPE_TOOLS + [
          description='Inspect installed interfaces, operations, backends, export formats and limits when diagnosing an unsupported operation. Reports optional vectorization weights, missing files, model paths and CUDA readiness. Ordinary modeling starts with get_model_context.',
          inputSchema=_object("Capabilities")),
     Tool(name="recover_environment",
-         description='Apply a bounded recovery policy: inspect UI, clear selection, exit sketch, repair Freeze Bar and at most one explicitly requested retry. Does not resolve an unknown COM outcome.',
+         description='Apply a bounded recovery policy: inspect UI, clear selection, exit sketch, repair Freeze Bar and at most one explicitly requested retry. Refuses while a dialog is open, except What\'s Wrong (the rebuild error list): it clicks its Close button, as every call does when What\'s Wrong is the only window in the way, and returns the feature errors it listed (feature_health); dialog_policy={"rebuild_error": "close"} closes it also with SOLIDWORKS_MCP_REBUILD_DIALOGS=1. Any other dialog is answered by a person in SolidWorks. Does not resolve an unknown COM outcome.',
          inputSchema=_object("Recovery request", {
              "retry_operation": _object("Optional {op,args} retry"),
-             "max_retries": {"type": "integer", "minimum": 0, "maximum": 1}})),
+             "max_retries": {"type": "integer", "minimum": 0, "maximum": 1},
+             "dialog_policy": {"type": "object", "additionalProperties": False,
+                               "properties": {"rebuild_error": {"type": "string", "enum": ["close"]}},
+                               "description": 'Only {"rebuild_error": "close"}: close What\'s Wrong even when '
+                                              'automatic closing is off'}})),
+    Tool(name="create_checkpoint",
+         description='Copy the active (or named) saved part to a checkpoint: its saved bytes in about a second, or a '
+                     'silent SaveAs copy when it has unsaved changes (up to a minute and a half on a part of 1500 '
+                     'features: save_document first). restore_checkpoint(checkpoint_id) puts it back; '
+                     'list_checkpoints shows those of a part (the last 10 are kept, per part). '
+                     'execute_python(checkpoint=true) takes one before a script and names it when the script fails.',
+         inputSchema={"type": "object", "additionalProperties": False, "required": [], "properties": {
+             "label": {"type": "string", "maxLength": 120, "description": "What the checkpoint is for"},
+             "document_path": {"type": "string",
+                               "description": "Absolute path of the part; it is activated or opened. Default: the "
+                                              "active document"}}}),
+    Tool(name="list_checkpoints",
+         description='Checkpoints of a part, newest first: id, label, time, size, feature and body counts, and '
+                     'whether unsaved changes were included.',
+         inputSchema={"type": "object", "additionalProperties": False, "required": [], "properties": {
+             "document_path": {"type": "string", "description": "Absolute path of the part. Default: the active "
+                                                                "document"}}}),
+    Tool(name="restore_checkpoint",
+         description='Put a part back as it was at a checkpoint: close it, copy the checkpoint over the file, open it '
+                     'and return its revision. The state it replaces becomes a checkpoint first, so a restore can '
+                     'be undone the same way; a failed restore puts that state back. Refuses a part with unsaved '
+                     'changes unless discard_unsaved=true.',
+         inputSchema={"type": "object", "additionalProperties": False, "required": ["checkpoint_id"], "properties": {
+             "checkpoint_id": {"type": "string", "description": "From create_checkpoint or list_checkpoints"},
+             "discard_unsaved": {"type": "boolean", "default": False,
+                                 "description": "Drop unsaved changes of the open part"}}}),
+    Tool(name="split_part_to_assembly",
+         description='Make one part file per group of bodies of a saved multibody part and an assembly of them in '
+                     'the same place. Every body keeps its name and colours (face, '
+                     'feature, body and part colours as shown). link="none" (default): a part file holds copies of '
+                     'its own bodies only, with no external reference, and the colour rules the source keeps for them '
+                     '(set_face_colors keep=true); link="derived" inserts the whole source with a live link (every '
+                     'file holds the whole source and follows it). groups: {part name: [body names]}; '
+                     'bodies in no group come back in left_out. The parts go to directory as <name>.SLDPRT, the '
+                     'assembly to assembly_path with every component fixed at the origin; the answer compares the '
+                     'volumes with the source and counts live external references. The new assembly is the active '
+                     'document afterwards.',
+         inputSchema={"type": "object", "additionalProperties": False,
+                      "required": ["document_path", "groups", "directory", "assembly_path"], "properties": {
+             "document_path": {"type": "string", "description": "Absolute path of the saved multibody part"},
+             "groups": {"type": "object", "additionalProperties": {"type": "array", "items": {"type": "string"}},
+                        "description": "{part name: [body names]}: one part file per entry"},
+             "directory": {"type": "string", "description": "Absolute folder for the part files"},
+             "assembly_path": {"type": "string", "description": "Absolute path of the new .SLDASM"},
+             "link": {"type": "string", "enum": ["none", "derived"], "default": "none"},
+             "overwrite": {"type": "boolean", "default": False}}}),
+    Tool(name="import_file",
+         description='Open a STEP (.step, .stp), IGES (.igs, .iges) or Parasolid (.x_t, .x_b) file as a new part and '
+                     'diagnose it: every solid body with volume, faces and kernel faults (IBody2.Check3), sheet '
+                     'bodies, the features the import made, and the repair when a body is faulty (delete_face with a '
+                     'patch). 3D Interconnect is off for the call (BaseBody features, no link to the file) unless '
+                     'interconnect=true; system options are restored. A modal dialog that stays open during the '
+                     'import is closed and named (dialogs_closed). Meshes are not imported: probe_reference and '
+                     'compare_mesh read them. save_as=<new .SLDPRT> saves the part. A failure after the file '
+                     'opened names the part that stays open (IMPORT_FAILED, document).',
+         inputSchema={"type": "object", "additionalProperties": False, "required": ["path"], "properties": {
+             "path": {"type": "string", "description": "Absolute path of an existing STEP, IGES or Parasolid file"},
+             "interconnect": {"type": "boolean", "default": False,
+                              "description": "Keep the part linked to the file (3D Interconnect, MBimport feature)"},
+             "save_as": {"type": "string", "description": "New absolute .SLDPRT path to save the imported part"}}}),
+    Tool(name="list_external_references",
+         description='External references of the active (or named) part: model, feature, status (broken, locked, '
+                     'in_context, out_of_context, dangling). A part with references that are not broken opens with '
+                     'the dialog "Open External Referenced documents" unless it is opened silently.',
+         inputSchema={"type": "object", "additionalProperties": False, "required": [], "properties": {
+             "document_path": {"type": "string", "description": "Absolute path of the part. Default: the active "
+                                                                "document"}}}),
+    Tool(name="break_external_references",
+         description='Break the external references of the active (or named) part once (Insert Part and other '
+                     'links): its bodies stay as they are and it opens without the references dialog; it then no '
+                     'longer follows its source. A checkpoint first; the answer proves no body changed (faces, '
+                     'box, volume) or refuses with BREAK_CHANGED_GEOMETRY and the restore. insert_features=true '
+                     'also inserts the source features and rebuilds the whole tree (it hung a 1260-feature part): '
+                     'only with confirm_insert_features=true. Does not save.',
+         inputSchema={"type": "object", "additionalProperties": False, "required": [], "properties": {
+             "document_path": {"type": "string", "description": "Absolute path of the part. Default: the active "
+                                                                "document"},
+             "insert_features": {"type": "boolean", "default": False},
+             "confirm_insert_features": {"type": "boolean", "default": False},
+             "checkpoint": {"type": "boolean", "default": True}}}),
+    Tool(name="session_lease",
+         description='A lease of the SolidWorks session for one session of the client (voluntary): acquire with a '
+                     'label gives a token; while another token holds it restart_solidworks and the automatic restart '
+                     'before a build refuse (SESSION_LEASED) and get_executor_status shows session_owner. renew keeps '
+                     'it (ttl_sec, default 3600), release ends it; it also ends when its server process is gone.',
+         inputSchema={"type": "object", "additionalProperties": False, "required": [], "properties": {
+             "action": {"type": "string", "enum": ["status", "acquire", "renew", "release"], "default": "status"},
+             "label": {"type": "string", "maxLength": 80},
+             "ttl_sec": {"type": "number", "minimum": 60, "maximum": 14400, "default": 3600},
+             "token": {"type": "string"},
+             "force": {"type": "boolean", "default": False,
+                       "description": "Take or end a lease another session holds (ask the user first)"}}}),
+    Tool(name="server_memory",
+         description='Memory of the MCP server process itself (not SolidWorks): private MB, object types, and with '
+                     'tracemalloc the lines that allocated most. start_tracing=true starts tracemalloc (it sees only '
+                     'later allocations; SOLIDWORKS_MCP_TRACEMALLOC=1 starts it with the server).',
+         inputSchema={"type": "object", "additionalProperties": False, "required": [], "properties": {
+             "start_tracing": {"type": "boolean", "default": False},
+             "stop_tracing": {"type": "boolean", "default": False},
+             "top": {"type": "integer", "minimum": 1, "maximum": 50, "default": 12},
+             "object_types": {"type": "boolean", "default": True}}}),
+    Tool(name="register_helpers",
+         description='Register helper Python files that every execute_python runs first, in the namespace of the '
+                     'script, like exec of the file. Each is compiled once and again only when the file changes, '
+                     'and tracebacks name its lines. The list belongs to the server process: every session of it '
+                     'runs the same helpers (script.helpers in an answer names them), and it is gone after a server '
+                     'restart. replace=false adds to the list, clear=true (or paths=[]) empties it. COM-free.',
+         inputSchema={"type": "object", "additionalProperties": False, "required": [], "properties": {
+             "paths": {"type": "array", "maxItems": 16, "items": {"type": "string"},
+                       "description": "Absolute .py paths, run in this order; required unless clear=true"},
+             "replace": {"type": "boolean", "default": True, "description": "false adds to the registered files"},
+             "clear": {"type": "boolean", "default": False,
+                       "description": "Empty the list (some MCP clients drop an empty paths list)"}}}),
+    Tool(name="reset_namespace",
+         description='Drop the names that execute_python(namespace="session") keeps between calls (they are also '
+                     'dropped when another document becomes active). COM-free.',
+         inputSchema={"type": "object", "additionalProperties": False, "required": [], "properties": {}}),
+    Tool(name="feature_health",
+         description='Health of the feature tree of the active (or named) part in one call: every feature with an '
+                     'error or a warning (the What\'s Wrong list: code and code_name) and the solid bodies; a deleted '
+                     'parent shows in its dependents at once, before any rebuild. About 0.1 s on 860 features. '
+                     'healthy: no errors, missing references or warnings this server has not reported before '
+                     '(new_warnings; the first report counts all), while warning_count counts all. bodies=true adds '
+                     'the kernel check of every solid body (kernel_faults). On request: end_refs reads the end-condition references of extrudes "up to '
+                     'body/surface/vertex" (slow: a rollback each, limited by end_refs_limit), sketch_relations '
+                     'counts dangling sketch relations (12 s on 860 features), rebuild=true runs ForceRebuild3 '
+                     'first. No feature changes; after rebuild or end_refs SolidWorks marks the part as changed '
+                     '(document_dirty in the answer).',
+         inputSchema={"type": "object", "additionalProperties": False, "required": [], "properties": {
+             "document_path": {"type": "string", "description": "Absolute path of the part; it is activated or "
+                                                                "opened. Default: the active document"},
+             "scope": {"type": "object", "additionalProperties": False,
+                       "description": 'One of {"after": "<feature>"} (the features below it) or {"names": '
+                                      '["<feature>", ...]}; omitted: the whole tree',
+                       "properties": {"after": {"type": "string", "minLength": 1},
+                                      "names": {"type": "array", "minItems": 1, "maxItems": 500,
+                                                "items": {"type": "string", "minLength": 1}}}},
+             "rebuild": {"type": "boolean", "default": False,
+                         "description": "ForceRebuild3 before reading (What's Wrong dialogs stay closed)"},
+             "bodies": {"type": "boolean", "default": False,
+                        "description": "IBody2.Check3 of every solid body: kernel_faults [{body, count, codes}]"},
+             "end_refs": {"type": "boolean", "default": False,
+                          "description": "Check the references of extrudes up to a body, surface or vertex: each "
+                                         "rolls back and rebuilds (10 s per extrude on an 860-feature part)"},
+             "end_refs_limit": {"type": "integer", "minimum": 1, "maximum": 1000, "default": 8,
+                                "description": "At most this many extrudes are read, the last of the scope "
+                                               "first; the rest are listed in end_refs_not_checked"},
+             "sketch_relations": {"type": "boolean", "default": False,
+                                  "description": "Count dangling relations of every sketch"}}}),
+    Tool(name="delete_features",
+         description='Delete exactly the named features of a part (and the sketches only they use), nothing else. '
+                     'Every feature that depends on them is listed first (would_break) and refuses the call '
+                     '(DELETE_CASCADE_REFUSED, nothing changed) unless allow_cascade=true, which keeps those '
+                     'dependents in the tree with errors; to delete them as well, name them. dry_run=true only '
+                     'reports. A checkpoint is taken first; if SolidWorks deletes anything else the part is '
+                     'restored from it (DELETE_UNEXPECTED_LOSS). The answer has the health of the tree and an undo '
+                     'call; the part is not saved.',
+         inputSchema={"type": "object", "additionalProperties": False, "required": ["names"], "properties": {
+             "names": {"type": "array", "minItems": 1, "maxItems": 200, "uniqueItems": True,
+                       "items": {"type": "string", "minLength": 1}, "description": "Feature names to delete"},
+             "dry_run": {"type": "boolean", "default": False, "description": "Report the plan, change nothing"},
+             "allow_cascade": {"type": "boolean", "default": False,
+                               "description": "Delete even though dependents stay broken"},
+             "delete_absorbed": {"type": "boolean", "default": True,
+                                 "description": "Also delete the sketches the features absorbed, unless another "
+                                                "feature uses them"},
+             "checkpoint": {"type": "boolean", "default": True,
+                            "description": "Copy the part to a checkpoint first (restore_checkpoint undoes)"},
+             "colour_rules": {"type": "string", "enum": ["changed", "all", "defer"], "default": "changed",
+                              "description": "Kept colour rules afterwards: the bodies the deletion changed, every "
+                                             "face, or none until save_document"},
+             "document_path": {"type": "string", "description": "Absolute path of the part; it is activated or "
+                                                                "opened. Default: the active document"}}}),
+    Tool(name="suppress_features",
+         description='Suppress or unsuppress features of a part in one call. Suppressing a feature suppresses what '
+                     'depends on it (also_changed); unsuppressing brings back the named features only, unless '
+                     'dependents=true. Bodies that come back get their names again (SolidWorks gives them default '
+                     'names). A checkpoint is taken first; the answer has the bodies changed, the health of the tree '
+                     'with new problems named and an undo call; the part is not saved.',
+         inputSchema={"type": "object", "additionalProperties": False, "required": ["names"], "properties": {
+             "names": {"type": "array", "minItems": 1, "maxItems": 200, "uniqueItems": True,
+                       "items": {"type": "string", "minLength": 1}, "description": "Feature names"},
+             "state": {"type": "string", "enum": ["suppressed", "unsuppressed"], "default": "suppressed"},
+             "dependents": {"type": "boolean", "default": False,
+                            "description": "Unsuppress: what was suppressed with them comes back too"},
+             "checkpoint": {"type": "boolean", "default": True,
+                            "description": "Copy the part to a checkpoint first (restore_checkpoint undoes)"},
+             "document_path": {"type": "string", "description": "Absolute path of the part; it is activated or "
+                                                                "opened. Default: the active document"}}}),
+    Tool(name="set_sketch_plane",
+         description='Put a sketch onto another plane (Front, Top, Right or a plane name): the fix for a sketch whose '
+                     'plane is gone. By default the geometry must stay: when a body changes (volume beyond 1e-5 of '
+                     'it, faces or box) the sketch goes back onto its plane, or the part back to the checkpoint, '
+                     'and the answer is GEOMETRY_CHANGED with the differences; keep_geometry=false moves it on '
+                     'purpose. The answer has the bodies, the health of the tree and an undo call; not saved.',
+         inputSchema={"type": "object", "additionalProperties": False, "required": ["sketch", "plane"],
+                      "properties": {
+             "sketch": {"type": "string", "minLength": 1, "description": "Name of the sketch"},
+             "plane": {"type": "string", "minLength": 1, "description": "Front, Top, Right or a plane name"},
+             "keep_geometry": {"type": "boolean", "default": True,
+                               "description": "Undo the change when a body changes"},
+             "checkpoint": {"type": "boolean", "default": True,
+                            "description": "Copy the part to a checkpoint first (restore_checkpoint undoes)"},
+             "document_path": {"type": "string", "description": "Absolute path of the part; it is activated or "
+                                                                "opened. Default: the active document"}}}),
+    Tool(name="group_features",
+         description='Put features of a part into a feature tree folder (made when missing). Features that follow '
+                     'one another are grouped where they are; others are moved in, keeping their order (SolidWorks '
+                     'refuses a move before a feature they depend on: not_moved). A sketch absorbed by a feature goes '
+                     'with it. The geometry must stay: a move that changes a body is undone from the checkpoint '
+                     '(GEOMETRY_CHANGED). The answer lists the members; not saved.',
+         inputSchema={"type": "object", "additionalProperties": False, "required": ["names", "folder"],
+                      "properties": {
+             "names": {"type": "array", "minItems": 1, "maxItems": 200, "uniqueItems": True,
+                       "items": {"type": "string", "minLength": 1}, "description": "Feature names"},
+             "folder": {"type": "string", "minLength": 1, "description": "Name of the folder"},
+             "checkpoint": {"type": "boolean", "default": True,
+                            "description": "Copy the part to a checkpoint first (restore_checkpoint undoes)"},
+             "document_path": {"type": "string", "description": "Absolute path of the part; it is activated or "
+                                                                "opened. Default: the active document"}}}),
+    Tool(name="reorder_feature",
+         description='Move one feature in the tree of a part: before or after another feature, into a folder (at its '
+                     'start), to the top or the end. SolidWorks refuses a move before a feature it depends on '
+                     '(REFUSED, nothing moves); a sketch absorbed by a feature moves with it. The answer has the '
+                     'bodies the move changed (keep_geometry=true undoes such a move), the health of the tree and an '
+                     'undo call; not saved.',
+         inputSchema={"type": "object", "additionalProperties": False, "required": ["name"], "properties": {
+             "name": {"type": "string", "minLength": 1, "description": "The feature to move"},
+             "target": {"type": "string", "description": "The feature or folder of before, after and folder"},
+             "where": {"type": "string", "enum": ["before", "after", "folder", "top", "end"], "default": "after"},
+             "keep_geometry": {"type": "boolean", "default": False,
+                               "description": "Undo the move when a body changes"},
+             "checkpoint": {"type": "boolean", "default": True,
+                            "description": "Copy the part to a checkpoint first (restore_checkpoint undoes)"},
+             "document_path": {"type": "string", "description": "Absolute path of the part; it is activated or "
+                                                                "opened. Default: the active document"}}}),
+    Tool(name="rollback_to",
+         description='Move the rollback bar of a part before a feature, or back to the end ("end"). Features made '
+                     'while the bar is up go in at the bar. The answer has the bodies as they are at the bar, the '
+                     'health of the tree and the call that moves the bar back to the end.',
+         inputSchema={"type": "object", "additionalProperties": False, "required": [], "properties": {
+             "feature": {"type": "string", "minLength": 1, "default": "end",
+                         "description": "The bar goes before this feature; end: to the end of the tree"},
+             "checkpoint": {"type": "boolean", "default": True,
+                            "description": "Copy the part to a checkpoint first (restore_checkpoint undoes)"},
+             "document_path": {"type": "string", "description": "Absolute path of the part; it is activated or "
+                                                                "opened. Default: the active document"}}}),
+    Tool(name="apply_colour_rules",
+         description='Colour the faces of a part again by the rules it keeps (set_face_colors keep=true), after the '
+                     'appearance of its shape program: faces a cut, split line or rebuild made new get their colour '
+                     'back. execute_python that changes the tree, delete_features and shape edits do this by '
+                     'themselves. Does not save.',
+         inputSchema={"type": "object", "additionalProperties": False, "required": [], "properties": {
+             "document_path": {"type": "string", "description": "Absolute path of the part; it is activated or "
+                                                                "opened. Default: the active document"}}}),
+    Tool(name="list_colour_rules",
+         description='The colour rules a part keeps (set_face_colors keep=true), in the order they are applied.',
+         inputSchema={"type": "object", "additionalProperties": False, "required": [], "properties": {
+             "document_path": {"type": "string", "description": "Absolute path of the part. Default: the active "
+                                                                "document"}}}),
+    Tool(name="clear_colour_rules",
+         description='Remove colour rules a part keeps: those with the given labels, or all of them. The faces keep '
+                     'their colours; the part is not saved.',
+         inputSchema={"type": "object", "additionalProperties": False, "required": [], "properties": {
+             "labels": {"type": "array", "minItems": 1, "maxItems": 256, "items": {"type": "string"},
+                        "description": "Labels of the rules to remove; omitted: all"},
+             "document_path": {"type": "string", "description": "Absolute path of the part. Default: the active "
+                                                                "document"}}}),
     Tool(name="restart_solidworks",
-         description='Verified SolidWorks restart. Use it to release memory after a SOLIDWORKS_MEMORY_HIGH warning (get_executor_status: memory), and for a quarantined session whose MCP owner process exited (owner_alive=false); then follow with reconcile_session(operation_id). Lists open documents and refuses when any is unsaved unless discard_unsaved=true; then exits SolidWorks, waits for the process to end, starts it and reconnects. Documents are not reopened: shape tools open document_path themselves. Returns previous and new PIDs. Takes minutes: collect with wait_operation.',
+         description='Verified SolidWorks restart. Use it after SOLIDWORKS_MEMORY_HIGH (get_executor_status: memory), and for a quarantined session whose MCP owner exited (owner_alive=false), then reconcile_session(operation_id). Lists open documents and refuses when any is unsaved, unless save_unsaved=true (saves the ones with a file first; a failed save stops the restart) or discard_unsaved=true; then exits SolidWorks, waits for the process to end, starts it and reconnects. The documents with a file open again in order, silently, the active one active again, listed with their revisions (reopen=false: none). Takes minutes: collect with wait_operation. While a call hangs (stuck_suspected; CAD_SESSION_BUSY): force=true ends SolidWorks by PID outside the queue once it has gone min_stuck_sec (300) without progress and its window does not answer, a dialog holds it or it used no CPU (NOT_STUCK with the numbers otherwise), frees the queue and opens the saved documents again; unsaved changes are lost.',
          inputSchema=_object("Restart request", {
              "discard_unsaved": {"type": "boolean", "default": False,
-                                 "description": "Close unsaved documents without saving and end an unresponsive process"}})),
+                                 "description": "Close unsaved documents without saving and end an unresponsive process"},
+             "save_unsaved": {"type": "boolean", "default": False,
+                              "description": "Save every unsaved document that has a file, in place and silently, "
+                                             "before the restart; one never saved still needs discard_unsaved"},
+             "reopen": {"type": "boolean", "default": True,
+                        "description": "Open the documents that have a file again afterwards (a discarded one as last saved)"},
+             "force": {"type": "boolean", "default": False,
+                       "description": "End a SolidWorks that hangs, outside the queue (the signs are checked)"},
+             "unconditional": {"type": "boolean", "default": False,
+                               "description": "With force=true and discard_unsaved=true: end it without the check"},
+             "min_stuck_sec": {"type": "number", "minimum": 30, "maximum": 7200, "default": 300,
+                               "description": "With force=true: how long the running call must have gone without "
+                                              "progress"},
+             "lease_token": {"type": "string",
+                             "description": "The token of session_lease when this session holds the lease"}})),
     Tool(name="image_to_sketch",
          description='Convert raster line art or silhouettes into validated native sketch geometry. Use for an actual tracing task; choose trace/output modes and calibration explicitly. Deep backends require optional model weights; MODEL_WEIGHTS_MISSING or MODEL_WEIGHTS_INVALID explains how to install or repair them. Ordinary CAD remains available without weights. Analysis is isolated; CAD commit is transactional. Ordinary 3D references do not require tracing.',
          inputSchema=_object("Image vectorization", {
@@ -316,7 +602,7 @@ NEW_TOOLS = SHAPE_TOOLS + [
              "idempotency_key": {"type": "string"}},
              ["sketch", "revolve", "body_name"])),
     Tool(name="create_swept_member",
-         description='Create a checked sweep from a new/existing path and circular, elliptical or custom profile. Validates path and profile contact; uses a native circle sketch on SW2026. For ordinary round members use model.tube or model.variable_tube.',
+         description='Create a checked sweep from a new/existing path and circular, elliptical or custom profile. Validates path and profile contact; uses a native circle sketch on SW2026. For ordinary round members use model.tube or model.variable_tube. In execute_python, sweep_checked(kind, path, diameter= | profile=) sweeps or cuts along a path sketch with the same native sweep and checks the result against the path (model_api_lookup python_build).',
          inputSchema=_object("Swept member", {
              "path_sketch": {"type": "string"},
              "path": _object("Optional create_parametric_sketch path args"),
@@ -346,7 +632,7 @@ NEW_TOOLS = SHAPE_TOOLS + [
              "unit": {"type": "string"}, "auto_verify": {"type": "boolean"}},
              ["profile", "body_name"])),
     Tool(name="create_multibody_insert",
-         description='Create an insert and scoped host pocket from explicit profiles with clearance verification and rollback. Useful for planar profile fits in a hand-built part. In a shape program start from a template (model_api_lookup: template:inlay, template:pin_socket, template:curved_inlay); model.surface_patch handles supported curved skins.',
+         description='Create an insert and scoped host pocket from explicit profiles with clearance verification and rollback. Useful for planar profile fits in a hand-built part. An insert cut out of the host itself (its top the host surface, the floor at a depth, a sheet or a plane) is the execute_python helper insert_and_pocket (model_api_lookup python_build). In a shape program start from a template (model_api_lookup: template:inlay, template:pin_socket, template:curved_inlay); model.surface_patch handles supported curved skins.',
          inputSchema=_object("Multibody insert", {
              "insert_sketch": _object("Insert profile"),
              "insert_extrude": _object("Insert boss"),
@@ -504,9 +790,23 @@ MUTATING_TOOLS = {
                        "compare_sketch_to_reference", "compare_sketch_to_image",
                        "compare_body_silhouette_to_image"})
 MUTATING_TOOLS -= {"get_model_context", "model_api_lookup", "measure_reference", "compare_reference",
-                   "inspect_model", "compare_mesh", "section_reference", "probe_reference",
+                   "inspect_model", "compare_mesh", "section_reference", "probe_reference", "probe_model",
                    # Camera only: no receipt, no document snapshot, never saved.
-                   "present_model"}
+                   "present_model",
+                   # A checkpoint is a copy beside the part; the part itself is not changed.
+                   "create_checkpoint", "list_checkpoints",
+                   # Reads the tree; rebuild=true recomputes it without changing a definition.
+                   "feature_health",
+                   # Reads the external references of a part.
+                   "list_external_references",
+                   # Memory of the server process; no document is touched.
+                   "server_memory",
+                   # A lease record beside the executor journal; no document is touched.
+                   "session_lease",
+                   # Server-side state of execute_python only; no document is touched.
+                   "register_helpers", "reset_namespace",
+                   # Reads the colour rules a part keeps.
+                   "list_colour_rules"}
 
 FIRST_GEOMETRY_TOOLS = {
     "create_sketch", "create_sketch_on_face", "sketch_contour",
@@ -523,15 +823,17 @@ def augment_tool_schemas(tools):
         if tool.name not in MUTATING_TOOLS:
             continue
         properties = tool.inputSchema.setdefault("properties", {})
-        properties.setdefault("allow_unsaved_document", {
-            "type": "boolean", "default": False,
-            "description": "Explicitly allow first geometry in an unsaved document"})
-        properties.setdefault("save_path", {
-            "type": "string",
-            "description": "Save unsaved document before first geometry"})
-        properties.setdefault("budget", {
-            "type": "object", "additionalProperties": True,
-            "description": "Stop-loss limits"})
+        if tool.name != "execute_python":
+            # execute_python reads none of these three; its describe no longer shows them.
+            properties.setdefault("allow_unsaved_document", {
+                "type": "boolean", "default": False,
+                "description": "Explicitly allow first geometry in an unsaved document"})
+            properties.setdefault("save_path", {
+                "type": "string",
+                "description": "Save unsaved document before first geometry"})
+            properties.setdefault("budget", {
+                "type": "object", "additionalProperties": True,
+                "description": "Stop-loss limits"})
         properties.setdefault("ui_guard", {
             "type": "object", "additionalProperties": True,
             "description": "Watchdog and known-dialog policy"})
@@ -551,12 +853,22 @@ def dispatch_new_tool(automation, name: str, arguments: Dict[str, Any]):
         options = (('verbose', 'detail', 'components') if name == 'get_model_context' else
                    ('verbose', 'bodies') if name == 'inspect_model' else ('verbose',))
         presentation = {key: arguments.pop(key) for key in options if key in arguments}
-        if presentation.get('detail', 'summary') not in {'summary', 'full'}:
-            return automation._error("INVALID_ARGUMENTS", "detail must be summary or full")
+        if presentation.get('detail', 'summary') not in {'summary', 'full', 'revision'}:
+            return automation._error("INVALID_ARGUMENT", "detail must be summary, full or revision")
+        if name == 'get_model_context' and presentation.get('detail') == 'revision':
+            # The revision without the exact extents of every body. The Claude desktop bridge
+            # fills in every declared default (include_source=false, check_edit_compatibility=false): those are no
+            # request (6.45.0rc8 through MCP refused them).
+            extra = sorted(key for key in set(arguments) - {'document_path'}
+                           if arguments[key] not in (None, False, '', [], {}))
+            if extra:
+                return automation._error("INVALID_ARGUMENT", "detail=revision takes document_path only",
+                                         details={"unknown": extra})
+            return automation.model_revision(document_path=arguments.get('document_path'))
         unknown = sorted(set(arguments or {}) - set(signature.parameters))
         if unknown:
             return automation._error(
-                "INVALID_ARGUMENTS", "Unknown shape tool arguments",
+                "INVALID_ARGUMENT", "Unknown shape tool arguments",
                 details={"unknown": unknown})
     accepted = {key: value for key, value in (arguments or {}).items()
                 if key in signature.parameters}

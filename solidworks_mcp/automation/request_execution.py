@@ -76,7 +76,20 @@ def native_state(automation, target):
         raise RequestConflict('NO_ACTIVE_DOCUMENT', error.get('message','No active document'))
     if canonical_path(automation._get_doc_path(doc)) != canonical_path(target):
         raise RequestConflict('DOCUMENT_MISMATCH', 'The active document is not the requested target')
-    if int(com_get(doc, 'GetType')) != 1:
+    kind = int(com_get(doc, 'GetType'))
+    if kind == 2:
+        # An assembly program is a durable mutation as well.
+        from .assembly_reading import active_configuration, assembly_revision
+        path = Path(target)
+        with read_scope(automation):
+            revision = assembly_revision(automation, doc)
+            dirty = bool(com_get(doc, 'GetSaveFlag'))
+            configuration = active_configuration(doc)
+        if dirty:
+            raise RequestConflict('DOCUMENT_DIRTY', 'Save the assembly before an idempotent mutation')
+        return revision, {'document': canonical_path(target), 'configuration': configuration, 'model_id': None,
+                          'saved_file_sha256': hashlib.sha256(path.read_bytes()).hexdigest()}
+    if kind != 1:
         raise RequestConflict('PART_REQUIRED', 'Durable mutation receipts currently support saved native parts')
     path = Path(target)
     if not path.is_file():

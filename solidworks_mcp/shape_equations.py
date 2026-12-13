@@ -6,6 +6,8 @@ from decimal import Decimal
 from functools import lru_cache
 import sympy as sp
 from .shape_program import Expr, ProgramError, scalar, resolve, AXES, CROSS_AXES, from_axis_frame
+from .shape_freeform import (FREEFORM_KINDS, PORT_SUFFIXES, freeform_consumes, freeform_hosts, freeform_key,
+                             freeform_reads, plan_freeform)
 
 
 def native_parameter_name(name):
@@ -323,6 +325,8 @@ def plan_recipes(program, dimensions):
         raise ProgramError('NATIVE_PARAMETER_DOMAIN', 'Native parameters must be positive and at most 1e6; coordinates may be signed')
     nodes = decode(program['source_graph']['nodes'])
     specs = []
+    planned = {}     # Native plans of planes, outlines, curves and extrudes, by component.
+    resolved = {}    # (kind, resolved geometry, seeds) of every component so far.
     for node in nodes:
         name,kind,g = node['id'],node['kind'],node['geometry']
         sketches = []
@@ -347,7 +351,17 @@ def plan_recipes(program, dimensions):
         loft_auto = False      # spans='auto': split the smooth loft where the native one fails.
         loft_stations = None   # Resolved (height, ra, rb[, ca, cb]) of a sectioned_solid, for loft diagnosis.
         loft_vertex0 = None    # Polygon loft: section sketch -> model point (m) of its first vertex.
-        if kind == 'anchored_extrude':
+        freeform = None        # Resolved native plan of a plane, outline, curve or extrude (no equations).
+        resolved[name] = (kind, resolve(g, values), list(g.get('seeds') or []))
+        if kind in FREEFORM_KINDS:
+            # Built from the resolved numbers: a change of them rebuilds the component (topology key).
+            freeform = planned[name] = plan_freeform(kind, name, resolved[name][1], planned)
+            hosts = freeform_reads(kind, freeform)
+            if hosts:
+                # A projected curve or a face/body end is fixed where the host was: when anything upstream of
+                # the host changes, even a native definition update, the component is built again.
+                freeform['host_state'] = upstream_digest(resolved, hosts)
+        elif kind == 'anchored_extrude':
             direction = resolve(g['direction'], values)
             origin = resolve(g['origin'], values)
             sign = 1 if resolve(g['depth'], values) > 0 else -1
@@ -768,6 +782,8 @@ def plan_recipes(program, dimensions):
             raise ProgramError('UNSUPPORTED_SHAPE',kind)
         specs.append({'id':name,'kind':kind,'sketches':sketches,'placement':placement,
                       'seeds':g.get('seeds'),'plane':g.get('plane'),
+                      **({'freeform':freeform,'consumes':freeform_consumes(kind,freeform),
+                          'live_hosts':freeform_hosts(kind,freeform)} if freeform is not None else {}),
                       **({'scale_z':scale_z} if scale_z is not None else {}),
                       **({'guided_ellipsoid':guided_ellipsoid} if guided_ellipsoid is not None else {}),
                       **({'anchor':anchor} if anchor is not None else {}),
@@ -796,6 +812,10 @@ def plan_recipes(program, dimensions):
             native_names.extend(sweep['feature'] for sweep in node['panel']['sweeps'])
         if node['kind']=='anchored_extrude':
             native_names.extend(node['id']+s for s in ['_Axis','_Anchor','_Frame'])
+        if node['kind']=='plane':
+            native_names.append(node['id']+'_Points')
+        if node['kind']=='port':
+            native_names.extend(node['id']+suffix for suffix in PORT_SUFFIXES)
         if node['placement'] or (node['kind']=='ellipsoid' and not node.get('guided_ellipsoid')):
             native_names.append(node['id']+'_Volume')
         if node.get('guided_ellipsoid'):
@@ -817,6 +837,22 @@ def plan_recipes(program, dimensions):
     return specs
 
 
+def upstream_digest(resolved, hosts):
+    """Digest of the resolved geometry of hosts and every component they are built from."""
+    import hashlib
+    import json
+    from .shape_freeform import rounded
+    seen, pending = set(), list(hosts)
+    while pending:
+        key = pending.pop()
+        if key in seen or key not in resolved:
+            continue
+        seen.add(key)
+        pending.extend(resolved[key][2])
+    items = [[key, resolved[key][0], rounded(resolved[key][1])] for key in resolved if key in seen]
+    return hashlib.sha256(json.dumps(items, sort_keys=True, default=str).encode()).hexdigest()[:20]
+
+
 def topology(specs):
     return [{'id':s['id'],'kind':s['kind'],'sketches':[
         (k['name'],k['mode'],k['axis'],len(k['curves'])) for k in s['sketches']],
@@ -829,5 +865,6 @@ def topology(specs):
                  [(axis,v['direction']) for axis,v in k.get('axes',{}).items()])
                  for k in s['transform']]} if s['kind']=='place' else {}),
         **({'surface_direction':(s['surface']['reverse'],s['surface']['inward'],s['surface']['offset']>0)} if s['kind']=='surface_patch' else {}),
+        **({'freeform':freeform_key(s['kind'],s['freeform'])} if s.get('freeform') is not None else {}),
         **({'operation':s['operation'],'expected_bodies':s['expected_bodies']} if s['kind']=='combine' else {})}
         for s in specs]

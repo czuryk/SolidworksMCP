@@ -147,11 +147,14 @@ class MoreFeatureOperations:
                      merge: bool = True, thin: bool = False,
                      thin_thickness: float = 1.0,
                      feature_name: str = None, auto_verify: bool = True,
-                     unit: str = None) -> Dict:
+                     unit: str = None, cut: bool = False) -> Dict:
         """
         Revolve a profile sketch (FeatureRevolve2). The sketch must contain a
         centerline (sketch_contour type 'centerline') OR provide axis_name
-        (a named axis / sketch segment) which is selected with the profile.
+        (a reference axis) which is selected with the profile. cut=True
+        removes material: on SW2026 the revolved cut is made only with
+        Merge=True (Merge=False gives no feature), so merge is ignored for
+        it (probes r1-r4).
 
         Args:
             sketch_name: Profile sketch (last sketch if omitted)
@@ -208,7 +211,7 @@ class MoreFeatureOperations:
                     True,               # SingleDir
                     True,               # IsSolid
                     thin,               # IsThin
-                    False,              # IsCut
+                    bool(cut),          # IsCut
                     reverse,            # ReverseDir
                     False,              # BothDirectionUpToSameEntity
                     0, 0,               # Dir1Type, Dir2Type (0=blind angle)
@@ -217,16 +220,16 @@ class MoreFeatureOperations:
                     0.0, 0.0,           # OffsetDistance1/2
                     0,                  # ThinType
                     thin_m, 0.0,        # ThinThickness1/2
-                    merge,              # Merge
+                    True if cut else merge,  # Merge (a cut needs True)
                     True, True)         # UseFeatScope, UseAutoSelect
             except Exception as e:
                 api_error = str(e)
                 logger.debug(f"FeatureRevolve2 failed: {e}")
 
             return self._verify_and_finish(
-                doc, feat, "Revolve", bodies_before,
+                doc, feat, "Revolved cut" if cut else "Revolve", bodies_before,
                 extra={"sketch_name": sketch_name, "angle": angle,
-                       "api_error": api_error},
+                       "cut": bool(cut), "api_error": api_error},
                 feature_name=feature_name, auto_verify=auto_verify,
                 total_faces_before=total_before)
         except Exception as e:

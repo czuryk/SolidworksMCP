@@ -177,7 +177,10 @@ model.sectioned_solid('Lean', [(0, 3, 2), (5, 2, 2, 1.5, 0.5), (8, 1, 1, 2.5, 1)
         bodies = draft_extents(program)['bodies']
         self.assertEqual(bodies['Vent'], [-4.0, 3.0, 0.0, 4.0, 7.0, 10.0])
         self.assertEqual(bodies['Cut'], [-10.0, -10.0, -10.0, 5.0, 10.0, 10.0])
-        self.assertEqual(bodies['Lean'], [27.0, -2.0, 0.0, 33.5, 2.5, 8.0])
+        # A smooth loft through three sections bulges past the ruled extents [27, -2, 0, 33.5, 2.5, 8] (6.42: the
+        # draft follows the native interpolation, test_shape_draft.SmoothLoftTests).
+        for value, expected in zip(bodies['Lean'], [27.0, -2.01, 0.0, 33.52, 2.52, 8.0]):
+            self.assertAlmostEqual(value, expected, delta=.011)
 
     def test_polygon_loft_is_planned_with_its_first_vertices(self):
         from solidworks_mcp.shape_equations import plan_recipes

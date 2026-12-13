@@ -22,7 +22,14 @@ from . import mesh_features as features
 from .mesh_compare import (Surface, _normals, load_reference, sample_surface, validate_boxes)
 from .shape_program import ProgramError
 
-MODES = ('render', 'sections', 'height_map', 'feature_lines', 'fit', 'components', 'symmetry')
+MODES = ('render', 'sections', 'height_map', 'feature_lines', 'fit', 'components', 'symmetry', 'outermost_part_map')
+MAX_EXTRA_MESHES = 16          # meshes beside reference_mesh (D2)
+FRAME_MODES = ('height_map', 'outermost_part_map')
+MAX_BOUNDARIES = 12            # label pairs listed in the answer; all of them in the json file
+MAX_LISTED_POLYLINES = 6       # polylines per pair in the answer
+MAX_LISTED_POINTS = 60         # points per polyline in the answer (simplified further when needed)
+LABEL_COLOURS = ((66, 133, 244), (234, 67, 53), (251, 188, 5), (52, 168, 83), (171, 71, 188), (0, 172, 193),
+                 (255, 112, 67), (158, 157, 36), (92, 107, 192), (240, 98, 146), (121, 85, 72), (96, 125, 139))
 VIEW_DIRECTIONS = {
     # Look direction from the eye into the model, and screen up.
     'front': ((0, 0, -1), (0, 1, 0)), 'back': ((0, 0, 1), (0, 1, 0)),
@@ -435,7 +442,7 @@ def _fit_plane_grid(us, vs, heights, trim=.8, rounds=3):
     return coefficients
 
 
-def probe_height_map(reference, direction, zone, step, points, threshold, directory, image):
+def probe_height_map(reference, direction, zone, step, points, threshold, directory, image, base='plane'):
     if zone is None:
         raise ProgramError('INVALID_ARGUMENT', 'height_map needs zone: [[min x,y,z],[max x,y,z]] of the region')
     axis, a, b, sign = _plane_axes(direction)
@@ -455,18 +462,34 @@ def probe_height_map(reference, direction, zone, step, points, threshold, direct
         raise ProgramError('ZONE_EMPTY', 'Nothing of the reference is seen from that direction inside the zone')
     gy, gx = np.gradient(np.where(valid, heights, np.nanmean(heights)), step)
     slope = np.hypot(gx, gy)
-    plane = _fit_plane_grid(us, vs, heights)
-    residual = heights - (plane[0] + plane[1] * us + plane[2] * vs)
     threshold = float(threshold or .2 * features.detail_scale(max(high3[a] - low3[a], high3[b] - low3[b])))
     result = {'direction': direction, 'grid': {'axes': names[:2], 'step_mm': round(step, 4), 'cells': [width, rows],
                                                'origin': _round([low3[a], low3[b]], 4)},
               'height_axis': names[2],
               'heights': {'min': _round(np.nanmin(heights)), 'max': _round(np.nanmax(heights)),
                           'mean': _round(np.nanmean(heights)), 'coverage': round(float(valid.mean()), 4)},
-              'slope': {'mean': _round(np.nanmean(slope[valid])), 'p95': _round(np.nanpercentile(slope[valid], 95))},
-              'base_plane': {'formula':
-                             f'{names[2]} = {plane[0]:.4f} + {plane[1]:.5f}*{names[0]} + {plane[2]:.5f}*{names[1]}',
-                             'tilt_deg': round(math.degrees(math.atan(math.hypot(plane[1], plane[2]))), 3)}}
+              'slope': {'mean': _round(np.nanmean(slope[valid])), 'p95': _round(np.nanpercentile(slope[valid], 95))}}
+    if base == 'plane':
+        plane = _fit_plane_grid(us, vs, heights)
+        residual = heights - (plane[0] + plane[1] * us + plane[2] * vs)
+        result['base_plane'] = {
+            'formula': f'{names[2]} = {plane[0]:.4f} + {plane[1]:.5f}*{names[0]} + {plane[2]:.5f}*{names[1]}',
+            'tilt_deg': round(math.degrees(math.atan(math.hypot(plane[1], plane[2]))), 3)}
+    else:
+        # A face curved within the zone: the trimming of the plane above (the nearest 80 %, three rounds).
+        from .model_probe import base_radii, base_surface, quadratic_formula
+        coefficients, fitted = base_surface(us, vs, heights, 'quadratic', rounds=3, keep_share=.8)
+        residual = heights - fitted
+        c = [float(value) for value in coefficients]
+        centre = ((low3[a] + high3[a]) / 2., (low3[b] + high3[b]) / 2.)
+        fa, fb = c[1] + 2 * c[3] * centre[0] + c[4] * centre[1], c[2] + c[4] * centre[0] + 2 * c[5] * centre[1]
+        result['base_surface'] = {
+            'kind': 'quadratic', 'formula': quadratic_formula(c, names[2], names[:2]),
+            'at': _round(list(centre), 4), 'tilt_deg': round(math.degrees(math.atan(math.hypot(fa, fb))), 3),
+            # Heights are coordinates along the axis: toward the eye when direction is +axis, away when -axis.
+            'radii': base_radii(c, centre, max(high3[a] - low3[a], high3[b] - low3[b]) / 2., threshold, sign),
+            'radius_rule': f'at at ({names[0]}, {names[1]}): positive where the base bulges toward the eye (a crest), '
+                           'negative where it hollows away; null where it sags less than the threshold over the zone'}
     # Recesses and bumps: connected cells beyond threshold from the robust base plane.
     found = []
     from scipy import ndimage
@@ -485,10 +508,14 @@ def probe_height_map(reference, direction, zone, step, points, threshold, direct
                           'size_mm': [round(float(cu.max() - cu.min() + step), 3), round(float(cv.max() - cv.min() + step), 3)],
                           'centre': [round(float(cu.mean()), 3), round(float(cv.mean()), 3)],
                           'depth_mm' if kind == 'RECESS' else 'height_mm': round(float(np.abs(values).max()), 3),
-                          'mean_mm': round(float(np.abs(values).mean()), 3)})
+                          'mean_mm': round(float(np.abs(values).mean()), 3),
+                          **({'at_zone_edge': True} if (cells[0].any() or cells[-1].any() or cells[:, 0].any() or
+                                                        cells[:, -1].any()) else {})})
     found.sort(key=lambda item: -item['area_mm2'])
     result['features'] = found[:12]
-    result['feature_rule'] = f'cells more than {threshold:g} mm from the robust base plane, joined to neighbours'
+    result['feature_rule'] = (f'cells more than {threshold:g} mm from the robust base '
+                              f'{"plane" if base == "plane" else "quadratic"}, joined to neighbours; at_zone_edge: the '
+                              'region reaches the edge of the zone')
     if points:
         samples = []
         for point in points[:64]:
@@ -858,42 +885,262 @@ def probe_symmetry(reference, zone, axes):
 
 
 # ---------------------------------------------------------------------------------------------
+# several meshes, the outermost part map and a height map in a frame (D2)
+# ---------------------------------------------------------------------------------------------
+
+def load_meshes(reference_mesh, transform, meshes):
+    """[(label, triangles, info)] of reference_mesh and the extra meshes [{path, label, transform}]. A label
+    defaults to the file name without suffix, a transform to the top-level one; labels are unique."""
+    items = [{'path': reference_mesh, 'transform': transform, 'label': None}]
+    if meshes is not None:
+        if not isinstance(meshes, list) or not 1 <= len(meshes) <= MAX_EXTRA_MESHES:
+            raise ProgramError('INVALID_ARGUMENT', f'meshes is a list of 1-{MAX_EXTRA_MESHES} {{path, label, transform}}')
+        for index, item in enumerate(meshes):
+            if not isinstance(item, dict) or 'path' not in item or set(item) - {'path', 'label', 'transform'}:
+                raise ProgramError('INVALID_ARGUMENT', f'meshes[{index}] is {{path, label, transform}}')
+            if item.get('label') is not None and (not isinstance(item['label'], str) or not item['label'].strip()):
+                raise ProgramError('INVALID_ARGUMENT', f'meshes[{index}].label is a non-empty name')
+            items.append({'path': item['path'], 'label': item.get('label'),
+                          'transform': item['transform'] if 'transform' in item else transform})
+    explicit = [item['label'] for item in items if item['label']]
+    if len(set(explicit)) != len(explicit):
+        raise ProgramError('INVALID_ARGUMENT', 'meshes need different labels')
+    loaded, used = [], set(explicit)
+    for item in items:
+        triangles, info = load_reference(item['path'], item['transform'])
+        label = item['label']
+        if not label:
+            label, base, number = Path(str(item['path'])).stem, Path(str(item['path'])).stem, 2
+            while label in used:
+                label, number = f'{base}_{number}', number + 1
+            used.add(label)
+        loaded.append((label, triangles, info))
+    return loaded
+
+
+def frame_and_grid(frame, box, step_mm, direction, zone):
+    """(frame, grid) of a map: the frame and box given, or a view along the axis direction onto the zone (the plane
+    on the +direction face of the zone, rays toward -direction: the surface highest along direction is met)."""
+    from .model_probe import parse_frame, parse_grid
+    if frame is not None:
+        if box is None:
+            raise ProgramError('INVALID_ARGUMENT', 'frame needs box [a0, a1, b0, b1]: mm along its u and v')
+        # '+Z' is the declared default of direction, which some clients fill in: it was not chosen.
+        if direction not in (None, '+Z') or zone is not None:
+            raise ProgramError('INVALID_ARGUMENT', 'frame and box set the region: leave out direction and zone')
+        return parse_frame(frame), parse_grid(box, step_mm)
+    if box is not None:
+        raise ProgramError('INVALID_ARGUMENT', 'box [a0, a1, b0, b1] goes with frame; without one give zone')
+    if zone is None:
+        raise ProgramError('INVALID_ARGUMENT', 'give frame {origin, u, v, w} and box, or zone [[min], [max]] and '
+                                               'direction')
+    axis, a, b, sign = _plane_axes(direction or '+Z')
+    low, high = zone
+    origin = np.zeros(3)
+    origin[axis] = high[axis] if sign > 0 else low[axis]
+    parsed = parse_frame({'origin': origin.tolist(), 'u': np.eye(3)[a].tolist(), 'v': np.eye(3)[b].tolist(),
+                          'w': (-sign * np.eye(3)[axis]).tolist()})
+    extent = max(float(high[a] - low[a]), float(high[b] - low[b]))
+    grid = parse_grid([float(low[a]), float(high[a]), float(low[b]), float(high[b])],
+                      step_mm if step_mm is not None else max(extent / 300., 1e-3))
+    return parsed, grid
+
+
+def label_boundaries(label, depth, frame, grid, names):
+    """Lines between neighbouring grid cells of different labels, per label pair: oriented with the first label on
+    the left, in frame (a, b) and on the outermost surface. The cell edges form a staircase, as long as 8 r around a
+    circle of radius r whatever the step; simplified within one step it measures the boundary within a few percent
+    (a disc r 5: 31.9 mm at step 0.25, 32.5 at 0.5, against 31.4), and the length is taken from that line."""
+    from .mesh_features import chain_segments, polyline_length
+    a, b, step = np.asarray(grid['a'], float), np.asarray(grid['b'], float), float(grid['step'])
+    pieces = {}
+    left, right = label[:, :-1], label[:, 1:]
+    for j, i in zip(*np.nonzero((left != right) & (left >= 0) & (right >= 0))):
+        p, q = int(left[j, i]), int(right[j, i])
+        x, low, high = a[i] + step / 2, b[j] - step / 2, b[j] + step / 2
+        # Going +b the left side is -a, where p lies.
+        pieces.setdefault((min(p, q), max(p, q)), []).append([[x, low], [x, high]] if p < q else [[x, high], [x, low]])
+    below, above = label[:-1, :], label[1:, :]
+    for j, i in zip(*np.nonzero((below != above) & (below >= 0) & (above >= 0))):
+        p, q = int(below[j, i]), int(above[j, i])
+        y, low, high = b[j] + step / 2, a[i] - step / 2, a[i] + step / 2
+        # Going +a the left side is +b, where q lies.
+        pieces.setdefault((min(p, q), max(p, q)), []).append([[low, y], [high, y]] if q < p else [[high, y], [low, y]])
+    rows, columns = depth.shape
+
+    def lift(points):
+        """Model points on the outermost surface: the nearest of the four depths around each point."""
+        result = []
+        for pa, pb in points:
+            i0 = int(np.clip(np.floor((pa - a[0]) / step), 0, columns - 1))
+            j0 = int(np.clip(np.floor((pb - b[0]) / step), 0, rows - 1))
+            block = depth[j0:min(j0 + 2, rows), i0:min(i0 + 2, columns)]
+            finite = block[np.isfinite(block)]
+            if not len(finite):
+                result.append(None)
+                continue
+            result.append(_round(frame['origin'] + pa * frame['u'] + pb * frame['v'] + float(finite.min()) *
+                                 frame['w'], 4))
+        return result
+
+    from .model_probe import _simplify2d
+    boundaries = []
+    for (p, q), segments in pieces.items():
+        lines, total = [], 0.
+        for points, closed in chain_segments(np.asarray(segments, float), tolerance=step * 1e-3):
+            ring = np.vstack([points, points[:1]]) if closed else points
+            simple = _simplify2d(ring, step)
+            length = polyline_length(simple, False)
+            total += length
+            lines.append({'closed': bool(closed), 'length_mm': round(length, 3), 'points_ab': _round(simple, 4),
+                          'points_mm': lift(simple)})
+        lines.sort(key=lambda line: -line['length_mm'])
+        boundaries.append({'between': [names[p], names[q]], 'length_mm': round(total, 3), 'polylines': lines})
+    boundaries.sort(key=lambda item: -item['length_mm'])
+    return boundaries
+
+
+def _listed(boundaries):
+    """The boundaries for the answer: the longest pairs and lines, each line at most MAX_LISTED_POINTS points."""
+    from .model_probe import _simplify2d
+    listed = []
+    for item in boundaries[:MAX_BOUNDARIES]:
+        lines = []
+        for line in item['polylines'][:MAX_LISTED_POLYLINES]:
+            line = dict(line)
+            if len(line['points_ab']) > MAX_LISTED_POINTS:
+                keep = np.linspace(0, len(line['points_ab']) - 1, MAX_LISTED_POINTS).round().astype(int)
+                line['points_ab'] = [line['points_ab'][k] for k in keep]
+                line['points_mm'] = [line['points_mm'][k] for k in keep]
+                line['thinned'] = True
+            lines.append(line)
+        listed.append({**item, 'polylines': lines, 'polyline_count': len(item['polylines'])})
+    return listed
+
+
+def probe_outermost(parts, frame, grid, directory, image):
+    """Which mesh is outermost at every node of the frame grid (met first along w), the area of each and the lines
+    between them: where the reference changes from body to black plastic or lamp, the colour boundaries."""
+    from .model_probe import bodies_depths, frame_record, grid_record, write_json, write_npz
+    names = [name for name, _, _ in parts]
+    depth, label, normal = bodies_depths([(name, triangles) for name, triangles, _ in parts], frame, grid)
+    hit = int((label >= 0).sum())
+    if not hit:
+        raise ProgramError('ZONE_EMPTY', 'None of the meshes lies ahead of the frame plane inside the box')
+    cell = float(grid['step']) ** 2
+    counts = [(int((label == index).sum()), name) for index, name in enumerate(names)]
+    boundaries = label_boundaries(label, depth, frame, grid, names)
+    folder = _directory(directory)
+    folder.mkdir(parents=True, exist_ok=True)
+    result = {'frame': frame_record(frame), 'grid': grid_record(grid),
+              'coverage': round(hit / label.size, 4),
+              'labels': [{'label': name, 'area_mm2': round(count * cell, 3), 'share': round(count / hit, 4)}
+                         for count, name in sorted(counts, key=lambda item: -item[0])],
+              'boundaries': _listed(boundaries), 'boundary_pairs': len(boundaries),
+              'rule': 'every grid node takes the label of the mesh met first along w; boundaries follow the cell '
+                      'edges between labels, the first label of a pair on the left of the line',
+              'npz_path': write_npz(folder, 'outermost', frame, grid, label=label, labels=np.array(names),
+                                    depth=depth, normal=normal),
+              'details_path': write_json(folder, 'outermost_boundaries', {'labels': names, 'boundaries': boundaries})}
+    if image:
+        result['images'] = [_label_image(label, names, boundaries, grid, folder)]
+    return result
+
+
+def _label_image(label, names, boundaries, grid, folder):
+    from .model_probe import _upscaled
+    rgb = np.full(label.shape + (3,), 255.)
+    for index in range(len(names)):
+        rgb[label == index] = LABEL_COLOURS[index % len(LABEL_COLOURS)]
+    edge = np.zeros(label.shape, bool)
+    edge[:, :-1] |= (label[:, :-1] != label[:, 1:]) & (label[:, :-1] >= 0) & (label[:, 1:] >= 0)
+    edge[:-1, :] |= (label[:-1, :] != label[1:, :]) & (label[:-1, :] >= 0) & (label[1:, :] >= 0)
+    rgb[edge] = (20, 20, 20)
+    path = folder / f'outermost_{uuid.uuid4().hex[:6]}.png'
+    _upscaled(rgb).save(path)
+    legend = ', '.join(f'{name}: rgb{LABEL_COLOURS[i % len(LABEL_COLOURS)]}' for i, name in enumerate(names))
+    return {'view': 'outermost_part_map', 'path': str(path), 'kind': 'label_map',
+            'legend': f'a right, b up; {legend}; black: boundaries; white: none'}
+
+
+def probe_height_frame(reference, frame, grid, points, threshold_mm, directory, image, base='plane'):
+    """height_map of the reference in a frame of your own, as probe_model measures the built part: depths along w,
+    the base (plane or quadratic), RECESS/BUMP, values at points (a, b), npz."""
+    from .model_probe import frame_record, grid_record, height_image, height_summary, mesh_depths, public, write_npz
+    depth, normal = mesh_depths(reference, frame, grid)
+    summary = height_summary(depth, grid, frame, threshold_mm, points, base=base)
+    if not summary['nodes_hit']:
+        raise ProgramError('ZONE_EMPTY', 'Nothing of the reference lies ahead of the frame plane inside the box')
+    folder = _directory(directory)
+    folder.mkdir(parents=True, exist_ok=True)
+    result = {'frame': frame_record(frame), 'grid': grid_record(grid), **public(summary),
+              'npz_path': write_npz(folder, 'height_map', frame, grid, depth=depth, normal=normal)}
+    if image:
+        result['images'] = [height_image(depth, summary['_residual'], summary['_threshold'], folder, 'height_map')]
+    return result
+
+
+# ---------------------------------------------------------------------------------------------
 # entry point
 # ---------------------------------------------------------------------------------------------
 
 def probe_reference(reference_mesh, mode, *, transform=None, zone=None, views=None, cameras=None, size=900,
                     sections=None, direction=None, step_mm=None, points=None, threshold_mm=None,
                     crease_angle_deg=25., max_lines=20, fit=None, inlier_mm=None, limit=30, axes=None,
-                    directory=None, image=None, model_triangles=None):
+                    directory=None, image=None, model_triangles=None, meshes=None, frame=None, box=None, base='plane'):
     if mode not in MODES:
         raise ProgramError('INVALID_ARGUMENT', 'mode is one of ' + ', '.join(MODES))
+    if (frame is not None or box is not None) and mode not in FRAME_MODES:
+        raise ProgramError('INVALID_ARGUMENT', 'frame and box apply to mode=height_map and outermost_part_map')
+    if base not in ('plane', 'quadratic'):
+        raise ProgramError('INVALID_ARGUMENT', 'base is plane (the default) or quadratic (a face curved within the zone)')
+    if base != 'plane' and mode != 'height_map':
+        raise ProgramError('INVALID_ARGUMENT', 'base applies to mode=height_map')
     # Numbers first: only render answers with images unless asked.
-    image = (mode == 'render') if image is None else bool(image)
+    image = (mode in ('render', 'outermost_part_map')) if image is None else bool(image)
     started = time.perf_counter()
-    reference, info = load_reference(reference_mesh, transform)
-    box = _zone(zone)
-    if mode == 'render':
+    parts = load_meshes(reference_mesh, transform, meshes)
+    reference = parts[0][1] if len(parts) == 1 else np.concatenate([triangles for _, triangles, _ in parts])
+    info = dict(parts[0][2])
+    if len(parts) > 1:
+        info['triangles'] = int(len(reference))
+        info['meshes'] = [{'label': name, 'path': item['path'], 'triangles': item['triangles']}
+                          for name, _, item in parts]
+    box_zone = _zone(zone)
+    if mode == 'outermost_part_map':
+        if len(parts) < 2:
+            raise ProgramError('INVALID_ARGUMENT', 'outermost_part_map needs meshes: [{path, label}] beside '
+                                                   'reference_mesh')
+        parsed, grid = frame_and_grid(frame, box, step_mm, direction, box_zone)
+        data = probe_outermost(parts, parsed, grid, directory, image)
+    elif mode == 'height_map' and frame is not None:
+        parsed, grid = frame_and_grid(frame, box, step_mm, direction, box_zone)
+        data = probe_height_frame(reference, parsed, grid, points, threshold_mm, directory, image, base)
+    elif mode == 'render':
         if not isinstance(size, int) or not 256 <= size <= 1600:
             raise ProgramError('INVALID_ARGUMENT', 'size is an integer in [256, 1600]')
-        data = probe_render(reference, model_triangles, views, cameras, box, size, directory)
+        data = probe_render(reference, model_triangles, views, cameras, box_zone, size, directory)
     elif mode == 'sections':
-        data = probe_sections(reference, sections, box, directory, image)
+        data = probe_sections(reference, sections, box_zone, directory, image)
     elif mode == 'height_map':
-        data = probe_height_map(reference, direction or '+Z', box, step_mm, points, threshold_mm, directory, image)
+        data = probe_height_map(reference, direction or '+Z', box_zone, step_mm, points, threshold_mm, directory,
+                                image, base)
     elif mode == 'feature_lines':
-        data = probe_feature_lines(reference, box, float(crease_angle_deg), step_mm, int(max_lines), directory, image)
+        data = probe_feature_lines(reference, box_zone, float(crease_angle_deg), step_mm, int(max_lines), directory,
+                                   image)
     elif mode == 'fit':
         kinds = fit or ['plane', 'sphere', 'cylinder']
         if not isinstance(kinds, list) or any(k not in {'plane', 'sphere', 'cylinder', 'cone', 'torus'} for k in kinds):
             raise ProgramError('INVALID_ARGUMENT', 'fit is a list of plane, sphere, cylinder, cone, torus')
-        data = probe_fit(reference, box, kinds, None if inlier_mm is None else float(inlier_mm))
+        data = probe_fit(reference, box_zone, kinds, None if inlier_mm is None else float(inlier_mm))
     elif mode == 'components':
-        data = probe_components(reference, box, int(limit))
+        data = probe_components(reference, box_zone, int(limit))
     else:
         chosen = axes or ['X', 'Y', 'Z']
         if not isinstance(chosen, list) or any(a not in {'X', 'Y', 'Z'} for a in chosen):
             raise ProgramError('INVALID_ARGUMENT', 'axes is a list of X, Y, Z')
-        data = probe_symmetry(reference, box, chosen)
-    return {'mode': mode, 'reference': {key: info[key] for key in ('path', 'triangles', 'watertight')},
-            **({'zone': [_round(box[0]), _round(box[1])]} if box is not None else {}), **data,
+        data = probe_symmetry(reference, box_zone, chosen)
+    return {'mode': mode, 'reference': {key: info[key] for key in ('path', 'triangles', 'watertight', 'meshes')
+                                        if key in info},
+            **({'zone': [_round(box_zone[0]), _round(box_zone[1])]} if box_zone is not None else {}), **data,
             'elapsed_ms': round((time.perf_counter() - started) * 1000), 'cad_entities_created': 0}

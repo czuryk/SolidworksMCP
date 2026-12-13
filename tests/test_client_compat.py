@@ -21,6 +21,7 @@ import trimesh
 
 from solidworks_mcp import server
 from solidworks_mcp.schema_portability import PORTABLE_KEYS, portable_schema, schema_profile
+from solidworks_mcp.shape_program import ProgramError
 
 UNIONS = {'oneOf', 'anyOf', 'allOf', '$ref', 'not', 'if', 'then', 'else', 'definitions', '$defs'}
 
@@ -129,6 +130,113 @@ class PortableProfile(unittest.TestCase):
                 'reference_mesh': path, 'mode': 'render', 'size': 100}))
             self.assertTrue(refused.isError)
             self.assertIn('INVALID_ARGUMENT', refused.content[0].text)
+
+
+def bridge_arguments(schema, arguments):
+    """The arguments as the Claude desktop app bridge sends them (measured 30.11.2026 through MCP): undeclared
+    top-level keys dropped, every declared default filled in, nested ones too; nested objects keep their keys."""
+    def fill(spec, value):
+        if isinstance(value, dict) and spec.get('properties'):
+            value = dict(value)
+            for key, inner in spec['properties'].items():
+                if key not in value and 'default' in inner:
+                    value[key] = inner['default']
+                if key in value:
+                    value[key] = fill(inner, value[key])
+        elif isinstance(value, list) and isinstance(spec.get('items'), dict):
+            value = [fill(spec['items'], item) for item in value]
+        return value
+    declared = schema.get('properties') or {}
+    return fill(schema, {key: value for key, value in arguments.items() if key in declared})
+
+
+class DefaultFillingClients(unittest.TestCase):
+    """6.42.0rc2 through the Claude desktop app: probe_model refused every mode but diff_reference ('tolerance_mm do not
+    apply'), and section_reference refused a plane {origin, normal}: the bridge had filled in tolerance_mm 0.1 and
+    plane.offset_mm 0. A declared default the caller did not choose must not change the answer."""
+
+    def call(self, name, arguments):
+        schema = server._full_tool(name).inputSchema
+        answer = asyncio.run(server._mcp_call_tool(name, bridge_arguments(schema, arguments)))
+        self.assertFalse(answer.isError, answer.content[0].text[:400])
+        return answer.structuredContent['data']
+
+    def test_the_bridge_model_matches_the_measurement(self):
+        schema = server._full_tool('probe_model').inputSchema
+        sent = bridge_arguments(schema, {'mode': 'sections', 'zone': [[0, 0, 0], [1, 1, 1]],
+                                         'plane': {'origin': [0, 2, 0], 'normal': [0, 1, 0]}})
+        self.assertNotIn('zone', sent)
+        self.assertEqual(sent['tolerance_mm'], 0.1)
+        self.assertEqual(sent['plane'], {'origin': [0, 2, 0], 'normal': [0, 1, 0], 'offset_mm': 0})
+
+    def test_every_draft_mode_of_probe_model(self):
+        from tests.test_probe_model import BOX, DOWN, POCKET
+        code = POCKET.format(depth=3)
+        with tempfile.TemporaryDirectory() as directory:
+            mesh = trimesh.creation.box(extents=[40, 20, 30])
+            mesh.apply_translation([0, 10, 0])
+            stl = str(Path(directory) / 'box.stl')
+            mesh.export(stl)
+            height = self.call('probe_model', {'mode': 'height_map', 'source': 'draft', 'code': code, 'frame': DOWN,
+                                               'box': BOX, 'step_mm': 1, 'directory': directory, 'image': False})
+            self.assertEqual(height['depth_mm']['max'], 13.0)
+            for plane in ({'axis': 'Z'}, {'origin': [0, 0, 0], 'normal': [0, 0, 1]}):
+                section = self.call('probe_model', {'mode': 'sections', 'source': 'draft', 'code': code,
+                                                    'plane': plane, 'directory': directory})
+                self.assertAlmostEqual(section['bodies'][0]['polylines'][0]['area_mm2'], 40 * 20 - 16 * 3, delta=1e-3)
+            difference = self.call('probe_model', {'mode': 'diff_reference', 'source': 'draft', 'code': code,
+                                                   'frame': DOWN, 'box': BOX, 'step_mm': 1, 'reference_mesh': stl,
+                                                   'directory': directory, 'image': False})
+            self.assertEqual(difference['tolerance_mm'], 0.1)
+            self.assertEqual([region['kind'] for region in difference['regions']], ['MODEL_BELOW'])
+
+    def test_a_chosen_argument_of_another_mode_is_still_refused(self):
+        from tests.test_probe_model import DOWN, POCKET
+        schema = server._full_tool('probe_model').inputSchema
+        code = POCKET.format(depth=3)
+        height = {'mode': 'height_map', 'source': 'draft', 'code': code, 'frame': DOWN, 'box': [0, 1, 0, 1]}
+        rays = {'mode': 'rays', 'source': 'draft', 'code': code,
+                'rays': [{'origin': [0, 30, 0], 'direction': [0, -1, 0]}]}
+        for arguments in ({**height, 'tolerance_mm': 0.05}, {**height, 'hits': 'all'}, {**rays, 'image': False}):
+            answer = asyncio.run(server._mcp_call_tool('probe_model', bridge_arguments(schema, arguments)))
+            self.assertTrue(answer.isError, arguments)
+            self.assertIn('do not apply to mode', answer.content[0].text)
+
+    def test_plane_with_the_default_offset(self):
+        from solidworks_mcp.mesh_compare import section_compare
+        from solidworks_mcp.model_probe import parse_plane
+        origin, normal, _, _ = parse_plane({'origin': [1, 2, 3], 'normal': [0, 0, 2], 'offset_mm': 0})
+        np.testing.assert_allclose(origin, [1, 2, 3])
+        np.testing.assert_allclose(normal, [0, 0, 1])
+        box = trimesh.creation.box(extents=[10, 10, 10]).triangles
+        result = section_compare(box, box, {'origin': [0, 0, 0], 'normal': [0, 0, 1], 'offset_mm': 0})
+        self.assertEqual(result['model_to_reference']['max_mm'], 0)
+        self.assertEqual(result['bounds_uv_mm'], [[-5, -5], [5, 5]])
+        for plane in ({'origin': [0, 0, 0], 'normal': [0, 0, 1], 'offset_mm': 5},
+                      {'origin': [0, 0, 0], 'normal': [0, 0, 1], 'offset_mm': True}):
+            with self.assertRaises(ProgramError):
+                parse_plane(plane)
+            with self.assertRaises(ProgramError):
+                section_compare(box, box, plane)
+
+    def test_declared_defaults_of_the_main_tools_mean_what_their_handlers_do(self):
+        # A filled-in default is harmless only when the handler treats it like an absent argument.
+        import inspect
+        from solidworks_mcp.automation.model_probe import DEFAULTS
+        from solidworks_mcp.automation.shape_service import ShapeProgramOperations
+        from solidworks_mcp.shape_tools import SHAPE_TOOLS
+        # Handlers whose None stands for the declared default (checked by hand, 6.42.0rc3).
+        equivalent = {('compare_mesh', 'max_clusters'), ('probe_reference', 'direction'), ('probe_model', 'tolerance_mm')}
+        for tool in SHAPE_TOOLS:
+            handler = getattr(ShapeProgramOperations, tool.name)
+            parameters = inspect.signature(handler).parameters
+            for name, spec in tool.inputSchema['properties'].items():
+                if 'default' not in spec or name not in parameters or (tool.name, name) in equivalent:
+                    continue
+                with self.subTest(tool=tool.name, argument=name):
+                    self.assertEqual(parameters[name].default, spec['default'])
+        schema = server._full_tool('probe_model').inputSchema['properties']
+        self.assertEqual(DEFAULTS, {key: schema[key]['default'] for key in DEFAULTS})
 
 
 class Answers(unittest.TestCase):

@@ -1,5 +1,6 @@
 """Component boundaries are independent of geometry, edit style and expanded bodies."""
 
+import os
 import tempfile
 import unittest
 from contextlib import ExitStack
@@ -13,6 +14,11 @@ from solidworks_mcp.shape_limits import component_budget
 from solidworks_mcp.shape_draft import draft_components
 from solidworks_mcp.shape_responses import compact_analysis
 from solidworks_mcp.shape_checks import program_warnings
+
+# Tests never restart SolidWorks: an edit or create here runs the memory guard of shape builds
+# (shape_service.prepare_build_memory) on a real SolidWorksAutomation, the guard reads the real SolidWorks process,
+# and with SolidWorks above 10 GB the full suite restarted it (13.12.2026; test_memory_documents.SuiteRestartTests).
+os.environ['SOLIDWORKS_MCP_AUTO_RESTART_ABOVE_GB'] = 'off'
 
 
 def rods(count):

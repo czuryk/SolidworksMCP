@@ -28,6 +28,11 @@ ERROR_DEFAULTS = {
     "MODAL_DIALOG_BLOCKING": ("ui_guard", True),
     "FREEZE_BAR_STATE_INVALID": ("preflight", True),
     "COM_MEMBER_MISMATCH": ("com_call", True),
+    # A legacy tool that failed without a known pattern, a COM call that failed, and an
+    # exception the server did not handle (it was COM_MEMBER_MISMATCH for all three).
+    "TOOL_FAILED": ("tool", True),
+    "COM_CALL_FAILED": ("com_call", True),
+    "INTERNAL_ERROR": ("server", False),
     "SKETCH_UNDERDEFINED": ("solve", True),
     "SKETCH_OVERDEFINED": ("solve", True),
     "SKETCH_OPEN_CONTOUR": ("validate_topology", True),
@@ -50,6 +55,11 @@ ERROR_DEFAULTS = {
     "INVALID_PLAN": ("validate_plan", True),
     "INVARIANT_FAILED": ("validate_invariants", True),
     "CAPABILITY_UNAVAILABLE": ("capability", False),
+    # The argument checks of import_file and of a body name, before any SolidWorks call (6.46.0rc30).
+    "FILE_NOT_FOUND": ("preflight", True),
+    "FORMAT_NOT_SUPPORTED": ("preflight", True),
+    "MESH_IMPORT_NOT_SUPPORTED": ("preflight", True),
+    "UNKNOWN_BODY": ("preflight", True),
 }
 
 # Errors of the document state: the call is right, the document is not ready for it. They are
@@ -170,7 +180,7 @@ def enrich_legacy_error(result: Dict[str, Any]) -> Dict[str, Any]:
         ("FREEZE BAR", "FREEZE_BAR_STATE_INVALID"),
     ]
     code = next((candidate for needle, candidate in mappings
-                 if needle in upper), "COM_MEMBER_MISMATCH")
+                 if needle in upper), "COM_CALL_FAILED" if data.get("com_hresult") else "TOOL_FAILED")
     data["error"] = structured_error(
         code, message, com_hresult=data.get("com_hresult"),
         details={"legacy_error_code": result.get("error_code"),
@@ -291,11 +301,33 @@ class RuntimeState:
             return
         previous = self.progress.get('cpu_seconds')
         if previous is None:
-            # The first sample is a baseline, not evidence of work.
+            # The first sample is a baseline, not evidence of work. The CPU time stands still from it until it
+            # advances (R1, live 13.12.2026: an idle SolidWorks never advanced, so its hang was never told).
             self.progress['cpu_seconds'] = round(value, 2)
+            self.progress['cpu_baseline_at'] = now
         elif value - previous >= .5:
             self.progress['cpu_seconds'] = round(value, 2)
             self.progress['last_cpu_advance_at'] = now
+
+    def heartbeat(self):
+        """Sample the CPU time of SolidWorks now and hand it to the running operation.
+
+        Without it the CPU time was read only when a stage or an output line arrived, so a long native call that
+        prints nothing read as NO_PROGRESS_OBSERVED in every RUNNING answer although SolidWorks was busy.
+        """
+        with self._lock:
+            if not self.progress:
+                return
+            self._sample_cpu(time.time())
+            event = {key: self.progress[key] for key in ('phase', 'cpu_seconds', 'cpu_baseline_at', 'last_cpu_advance_at')
+                     if key in self.progress}
+            sink = getattr(self, "progress_sink", None)
+        if sink is not None and event.get('phase'):
+            event['stage'] = event.pop('phase')
+            try:
+                sink(event)
+            except Exception:
+                pass
 
     def record_progress(self, stage: str, **details):
         """Publish bounded stage telemetry for one long-running operation."""
@@ -471,13 +503,39 @@ def default_state_dir() -> Path:
     return path
 
 
+# On Windows os.replace fails while another handle holds the target (or the new file) open without delete sharing:
+# WinError 5 (access denied) or 32 (sharing violation). Every MCP server process reads the session journal when it
+# takes the lease, and such a read lasts milliseconds: the replace is repeated with a growing pause (0.63 s in all).
+REPLACE_RETRY_DELAYS_SEC = (.01, .02, .04, .08, .16, .32)
+REPLACE_RETRY_WINERRORS = {5, 32}
+
+
+def _replace_retrying(source, target):
+    for delay in (*REPLACE_RETRY_DELAYS_SEC, None):
+        try:
+            os.replace(source, target)
+            return
+        except PermissionError as exc:
+            if delay is None or getattr(exc, "winerror", None) not in REPLACE_RETRY_WINERRORS:
+                raise
+        time.sleep(delay)
+
+
 def atomic_json_write(path, payload):
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary = path.with_name(path.name + ".tmp-" + uuid.uuid4().hex)
-    with open(temporary, "w", encoding="utf-8") as handle:
-        json.dump(payload, handle, indent=2, ensure_ascii=False, default=str)
-        handle.flush()
-        os.fsync(handle.fileno())
-    os.replace(temporary, path)
+    try:
+        with open(temporary, "w", encoding="utf-8") as handle:
+            json.dump(payload, handle, indent=2, ensure_ascii=False, default=str)
+            handle.flush()
+            os.fsync(handle.fileno())
+        _replace_retrying(temporary, path)
+    except BaseException:
+        # A failed write leaves the target as it was and no temporary file behind.
+        try:
+            temporary.unlink()
+        except OSError:
+            pass
+        raise
     return str(path)

@@ -30,7 +30,8 @@ import traceback
 from typing import Dict, List, Optional
 
 from ..constants import (SwErrors, SwEndConditions, SwStartConditions,
-                         SwFeatureMarks, SwSelectTypeCode)
+                         SwFeatureMarks, SwSelectTypeCode,
+                         SwDeleteSelectionOptions)
 from .com_utils import (com_get, feature_face_count, select_by_id2,
                         select_by_ray, create_select_data, typed,
                         detect_modal_dialog, transform_point)
@@ -78,7 +79,10 @@ class AdvancedFeatureOperations:
     # ========================================================================
 
     def _walk_features(self, doc, include_sub: bool = True):
-        """Yield features of the tree (property access, SW2025/2026-safe)."""
+        """Yield features of the tree (property access, SW2025/2026-safe).
+
+        Every read is two cross-process calls and each yielded object one more: for names and types of a whole
+        tree feature_index.tree_entries is 2-3 times faster (it falls back to this walk)."""
         feat = com_get(doc, "FirstFeature", default=None)
         while feat is not None:
             yield feat
@@ -109,9 +113,9 @@ class AdvancedFeatureOperations:
         return None
 
     def _feature_names(self, doc) -> List[str]:
-        """All feature names (top level + subfeatures)."""
-        return [com_get(f, "Name", default="?")
-                for f in self._walk_features(doc)]
+        """All feature names (top level + subfeatures), once each."""
+        from .feature_index import tree_entries
+        return list(dict.fromkeys(entry.name for entry in tree_entries(self, doc)))
 
     def _body_names(self, doc) -> List[str]:
         """Names of all solid bodies (hidden included)."""
@@ -293,12 +297,13 @@ class AdvancedFeatureOperations:
 
     def _delete_feature_object(self, doc, feat, name: str,
                                delete_absorbed: bool = False) -> bool:
-        """Delete a feature object. Returns True on success.
+        """Delete exactly this feature (and its absorbed sketches). Returns True on success.
 
-        When delete_absorbed is set, absorbed sub-features (typically the
-        profile sketch) are collected by name first and deleted explicitly
-        afterwards - DeleteSelection2's swDelete_Absorbed flag leaves the
-        sketch orphaned on SW2026 rather than removing it.
+        swDelete_Advanced deletes only the selection. Until 6.36 this sent 3, which is
+        swDelete_Children | swDelete_Absorbed (the comment had the two the other way round):
+        every feature that depended on this one went too. Even 0 takes the features that use
+        its body along (measured on SW2026 SP2.1), so 0 is not used either. Absorbed sketches
+        that no other feature uses are deleted afterwards by name.
         """
         absorbed_names = []
         if delete_absorbed:
@@ -311,8 +316,9 @@ class AdvancedFeatureOperations:
 
         if not self._select_feature(doc, feat, name):
             return False
-        # swDelete_Absorbed=1 | swDelete_Children=2
-        option = 3 if delete_absorbed else 0
+        option = int(SwDeleteSelectionOptions.swDelete_Advanced)
+        if delete_absorbed:
+            option |= int(SwDeleteSelectionOptions.swDelete_Absorbed)
         deleted = False
         try:
             deleted = bool(doc.Extension.DeleteSelection2(option))
@@ -326,16 +332,21 @@ class AdvancedFeatureOperations:
                 logger.debug(f"EditDelete failed: {e}")
                 return False
 
-        # Explicitly remove any absorbed sketches left orphaned
+        # Absorbed sketches left behind go too, unless another feature still uses them.
         for nm in absorbed_names:
             orphan = self._find_feature(doc, nm)
-            if orphan is not None:
-                try:
-                    doc.ClearSelection2(True)
-                    if orphan.Select2(False, 0):
-                        doc.Extension.DeleteSelection2(0)
-                except Exception as e:
-                    logger.debug(f"Absorbed delete '{nm}' failed: {e}")
+            if orphan is None:
+                continue
+            try:
+                native = typed(orphan, "IFeature")
+                if native is not None and list(native.GetChildren() or []):
+                    continue
+                doc.ClearSelection2(True)
+                if orphan.Select2(False, 0):
+                    doc.Extension.DeleteSelection2(
+                        int(SwDeleteSelectionOptions.swDelete_Advanced))
+            except Exception as e:
+                logger.debug(f"Absorbed delete '{nm}' failed: {e}")
 
         return deleted
 
@@ -439,7 +450,7 @@ class AdvancedFeatureOperations:
             suppressed = bool(com_get(feat, "IsSuppressed", default=False))
 
             # Sketches and reference geometry legitimately have no faces
-            no_face_types = ("ProfileFeature", "RefPlane", "RefAxis",
+            no_face_types = ("ProfileFeature", "RefPlane", "RefAxis", "RefPoint", "CoordSys",
                              "OriginProfileFeature", "CommentsFolder",
                              "FeatureFolder", "MaterialFolder",
                              "HistoryFolder", "SensorFolder",
@@ -1212,6 +1223,14 @@ class AdvancedFeatureOperations:
         expected_merge_bodies (roll back on violation). Combine
         auto_flags=true + expected_bbox to search for the flag combination
         that puts the cut in the right zone, not just a live one.
+
+        Until 6.35 the end-condition codes were shifted (up_to_surface went
+        to SolidWorks as offset-from-surface, offset_from_surface as
+        up-to-body). Live with the swconst values (tests/live_end_conditions.py,
+        SW2026 SP2.1): a cut from the Top plane to the top face with
+        up_to_surface needs no flag; offset_from_surface 3 mm short of the
+        face is direction_flip=True, offset_reverse=False (offset_reverse=True
+        puts the offset beyond the face).
         """
         try:
             params = {

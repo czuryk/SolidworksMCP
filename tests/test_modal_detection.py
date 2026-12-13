@@ -15,10 +15,11 @@ class FakeWindows:
     """Just enough of win32gui/win32process for a deterministic window list."""
 
     def __init__(self, windows, main_enabled=True):
-        # hwnd -> (class, title, owner, children)
+        # hwnd -> (class, title, owner, children[, rectangle])
         self.windows = {MAIN: ('AfxFrame', 'SOLIDWORKS Premium 2026 - [Part1]', 0, [])}
         self.windows.update(windows)
         self.main_enabled = main_enabled
+        self.rects = {hwnd: item[4] for hwnd, item in self.windows.items() if len(item) > 4}
 
     def gui(self):
         module = types.SimpleNamespace()
@@ -28,7 +29,7 @@ class FakeWindows:
         module.GetClassName = lambda hwnd: self.windows.get(hwnd, ('Button',))[0]
         module.GetWindowText = lambda hwnd: self.windows[hwnd][1] if hwnd in self.windows else 'OK'
         module.IsWindowEnabled = lambda hwnd: self.main_enabled if hwnd == MAIN else True
-        module.GetWindowRect = lambda hwnd: (0, 0, 79, 20) if hwnd != MAIN else (0, 0, 1920, 1080)
+        module.GetWindowRect = lambda hwnd: self.rects.get(hwnd, (0, 0, 79, 20)) if hwnd != MAIN else (0, 0, 1920, 1080)
         module.GetWindowLong = lambda hwnd, index: 0x80000000
         module.GetWindow = lambda hwnd, relation: self.windows.get(hwnd, ('', '', 0))[2]
         module.GetParent = lambda hwnd: 0
@@ -47,12 +48,16 @@ def scan(windows, main_enabled=True, fast=False):
          patch.object(com_utils, '_exe_name_for_pid', return_value='sldworks.exe'), \
          patch.object(com_utils, '_window_owner_chain',
                       side_effect=lambda hwnd, gui: [fake.windows[hwnd][2]] if fake.windows[hwnd][2] else []), \
+         patch.object(com_utils, 'virtual_screen', return_value=SCREEN), \
          patch.dict(com_utils._SW_MAIN_WINDOW_CACHE, {'hwnd': MAIN if fast else 0, 'pid': PID if fast else 0}):
         return detect_modal_dialog(include_controls=not fast)
 
 
+SCREEN = (0, 0, 1920, 1080)
 TOOLTIP = {2000: ('tooltips_class32', '', MAIN, [])}
 SAVE_AS = {3000: ('#32770', 'Save As', MAIN, [3001, 3002])}
+# Measured on SW2026 SP2.1: an untitled notification template parked outside every monitor for a few seconds.
+NOTICE = {4000: ('#32770', '', MAIN, [4001, 4002], (-19615, -20343, -19314, -20250))}
 
 
 class ModalDetectionTests(unittest.TestCase):
@@ -64,6 +69,22 @@ class ModalDetectionTests(unittest.TestCase):
         self.assertTrue(window_blocks_ui(True, 'Afx:Popup', 'Rebuild errors', [{'class': 'Button'}]))
         self.assertTrue(window_blocks_ui(True, '#32770', '', []))
         self.assertTrue(window_blocks_ui(False, 'tooltips_class32', '', []))
+        parked = [-19615, -20343, -19314, -20250]
+        self.assertFalse(window_blocks_ui(True, '#32770', '', [], parked, SCREEN))
+        self.assertTrue(window_blocks_ui(False, '#32770', '', [], parked, SCREEN), 'a disabled main frame still counts')
+        self.assertTrue(window_blocks_ui(True, '#32770', '', [], [-100, 10, 10, 50], SCREEN), 'partly visible')
+        self.assertFalse(com_utils.offscreen([10, 10, 50, 50], SCREEN))
+        self.assertTrue(com_utils.offscreen([1920, 0, 2200, 90], SCREEN))
+        self.assertFalse(com_utils.offscreen(None, SCREEN))
+
+    def test_a_window_parked_outside_every_monitor_is_not_modal(self):
+        info = scan({**TOOLTIP, **NOTICE})
+        self.assertFalse(info['modal'], info)
+        notice = [item for item in info['window_details'] if item['hwnd'] == 4000][0]
+        self.assertEqual((notice['blocking'], notice['offscreen']), (False, True))
+        self.assertFalse(scan(NOTICE, fast=True)['modal'])
+        self.assertTrue(scan({**NOTICE, **SAVE_AS})['modal'])
+        self.assertTrue(scan(NOTICE, main_enabled=False)['modal'])
 
     def test_tooltip_over_enabled_main_window_is_not_modal(self):
         info = scan(TOOLTIP)

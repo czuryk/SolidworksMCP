@@ -145,8 +145,13 @@ class NativeComparisonTests(unittest.TestCase):
     def test_printability_request_forms(self):
         self.assertIsNone(printability_options(None))
         self.assertIsNone(printability_options(False))
-        defaults = {'min_wall_mm': 1.2, 'up': 'Y', 'contact_tolerance_mm': 0., 'accept': []}
+        # V5 (6.46.0rc23): the steepest overhang printed without support, 45 degrees from the vertical by default.
+        defaults = {'min_wall_mm': 1.2, 'up': 'Y', 'contact_tolerance_mm': 0., 'accept': [], 'overhang_deg': 45.}
         self.assertEqual(printability_options(True), defaults)
+        self.assertEqual(printability_options({'overhang_deg': 50})['overhang_deg'], 50.)
+        for bad in ({'overhang_deg': 90}, {'overhang_deg': 0}, {'overhang_deg': True}):
+            with self.assertRaises(ProgramError):
+                printability_options(bad)
         self.assertEqual(printability_options({'min_wall_mm': .8}), {**defaults, 'min_wall_mm': .8})
         accept = [{'body': 'MainBody', 'min_mm': .3}]
         self.assertEqual(printability_options({'contact_tolerance_mm': .25, 'accept': accept}),

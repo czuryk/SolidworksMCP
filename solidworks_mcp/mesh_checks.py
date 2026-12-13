@@ -26,6 +26,9 @@ EDGE_MARGIN_MM = .1             # Samples this close to a face edge measure a we
 EDGE_SPACING_MM = .05           # Spacing of the face-boundary points the margin is measured to.
 MAX_EDGE_POINTS = 2000000
 NEAR_RESTING_MM = 2.            # Bodies this close above the plate are reported as near_resting_bodies.
+OVERHANG_DEG = 45.              # Steepest overhang printed without support, from the vertical (FDM rule of thumb).
+MAX_OVERHANG_SPOTS = 5
+MAX_OVERHANG_RAYS = 200        # spots whose support is traced with a ray straight down
 
 
 def mesh_triangles(mesh):
@@ -355,6 +358,172 @@ def wall_thickness(mesh, min_wall_mm=DEFAULT_MIN_WALL_MM, max_samples=MAX_WALL_S
     return result
 
 
+def _components(triangles):
+    """Connected groups (lists of indices) of triangles that share a corner (within 1e-5 mm)."""
+    from scipy.sparse import coo_matrix
+    from scipy.sparse.csgraph import connected_components
+    count = len(triangles)
+    if count == 0:
+        return []
+    keys = np.round(triangles.reshape(-1, 3) / 1e-5).astype(np.int64)
+    _, vertex = np.unique(keys, axis=0, return_inverse=True)
+    vertex = vertex.reshape(-1)
+    owner = np.repeat(np.arange(count), 3)
+    vertices = int(vertex.max()) + 1
+    # Bipartite graph triangle - corner; triangles that share a corner end in one component.
+    rows = np.concatenate([owner, count + vertex])
+    cols = np.concatenate([count + vertex, owner])
+    graph = coo_matrix((np.ones(len(rows)), (rows, cols)), shape=(count + vertices, count + vertices))
+    _, labels = connected_components(graph, directed=False)
+    groups = {}
+    for index in range(count):
+        groups.setdefault(int(labels[index]), []).append(index)
+    return list(groups.values())
+
+
+RESTING_SPLIT = 3              # a facet is tested for resting on another body at the centroids of its 3 x 3 split
+RESTING_LIFT_MM = 1e-3         # the test rays start this far above the facet, so a coincident face below is hit
+
+
+def _split_weights(k):
+    """Barycentric weights (k*k, 3) of the centroids of the k*k equal sub-triangles of a triangle."""
+    rows = []
+    for i in range(k):
+        for j in range(k - i):
+            rows.append(((3 * i + 1) / (3 * k), (3 * j + 1) / (3 * k)))
+            if i + j <= k - 2:
+                rows.append(((3 * i + 2) / (3 * k), (3 * j + 2) / (3 * k)))
+    uv = np.asarray(rows, float)
+    return np.column_stack([1 - uv[:, 0] - uv[:, 1], uv[:, 0], uv[:, 1]])
+
+
+def resting_share(triangles, axis, others, tolerance_mm):
+    """(share 0..1 of each facet that rests on the other bodies, a point of each facet that does not rest): the
+    centroids of a 3 x 3 split of the facet find an up-facing face of another body at most tolerance_mm straight
+    below (the review of 6.46.0rc23: a body standing on another body, or an insert on the floor of its pocket, was
+    said to need support). others: (m, 3, 3) triangles of the other bodies."""
+    weights = _split_weights(RESTING_SPLIT)
+    samples = np.einsum('sk,tkd->tsd', weights, triangles)
+    share = np.zeros(len(triangles))
+    free = triangles.mean(axis=1)
+    if others is None or len(others) == 0 or len(triangles) == 0:
+        return share, free
+    up = np.zeros(3)
+    up[axis] = 1.
+    facing_up = _normals(others)[:, axis] > 1e-12
+    low = float(triangles[:, :, axis].min()) - tolerance_mm - RESTING_LIFT_MM
+    high = float(triangles[:, :, axis].max()) + RESTING_LIFT_MM
+    candidates = others[facing_up & (others[:, :, axis].max(axis=1) >= low) &
+                        (others[:, :, axis].min(axis=1) <= high)]
+    if not len(candidates):
+        return share, free
+    plane = [k for k in range(3) if k != axis]
+    lo, hi = candidates[:, :, plane].min(axis=1), candidates[:, :, plane].max(axis=1)
+    origins = samples.reshape(-1, 3) + up * RESTING_LIFT_MM
+    directions = np.broadcast_to(-up, origins.shape).copy()
+    distance = np.full(len(origins), np.inf)
+    order = np.argsort(origins[:, plane[0]], kind='stable')
+    for start in range(0, len(order), RAY_CHUNK):
+        chunk = order[start:start + RAY_CHUNK]
+        flat = origins[chunk][:, plane]
+        near = np.all(hi >= flat.min(axis=0) - 1e-6, axis=1) & np.all(lo <= flat.max(axis=0) + 1e-6, axis=1)
+        if near.any():
+            distance[chunk], _ = _ray_hits(origins[chunk], directions[chunk], candidates[near])
+    resting = (distance <= RESTING_LIFT_MM + tolerance_mm).reshape(len(triangles), -1)
+    share = resting.mean(axis=1)
+    for index in np.flatnonzero(resting.any(axis=1) & ~resting.all(axis=1)):
+        free[index] = samples[index][int(np.argmin(resting[index]))]
+    return share, free
+
+
+def overhangs(mesh, up='Y', ground=None, overhang_deg=OVERHANG_DEG, plate_tolerance_mm=CONTACT_TOLERANCE_MM,
+              max_spots=MAX_OVERHANG_SPOTS, others=None):
+    """Down-facing surface of one body that needs support when it is printed with up pointing up.
+
+    A facet needs support when its outward normal faces down by more than the steepest printable overhang: the
+    surface leans more than overhang_deg from the vertical (sin of that angle below the downward share of the
+    normal). Facets on the plate (every corner within plate_tolerance_mm of ground) rest on it. Connected facets make
+    one spot: its area, the place of its largest facet, its height above the plate, how far it leans from the
+    vertical, and where its support stands: a ray straight down from the spot hits the body itself ('part': support
+    trapped under the part, an undercut) or nothing ('plate').
+
+    others (printability passes them, 6.46.0rc37): {'triangles': (m, 3, 3), 'owner': (m,) indices into 'names'} of the
+    other bodies of the model. The part of a facet that rests on one of them (an up-facing face within
+    plate_tolerance_mm straight below) needs no support (resting_on_bodies_mm2), and a support ray that meets another
+    body puts the support on the part too (support_body names it).
+    """
+    if up not in AXES:
+        raise ProgramError('INVALID_ARGUMENT', 'up is X, Y or Z')
+    if isinstance(overhang_deg, bool) or not isinstance(overhang_deg, (int, float)) or not 0 < overhang_deg < 90:
+        raise ProgramError('INVALID_ARGUMENT', 'overhang_deg is the steepest overhang from the vertical, in (0, 90)')
+    axis = AXES.index(up)
+    triangles = as_triangles(mesh_triangles(mesh))
+    normals = _normals(triangles)
+    doubled = np.linalg.norm(normals, axis=1)
+    keep = doubled > 1e-12
+    triangles, normals, doubled = triangles[keep], normals[keep], doubled[keep]
+    unit = normals / doubled[:, None]
+    areas = doubled / 2
+    total = float(areas.sum())
+    ground = float(triangles[:, :, axis].min()) if ground is None else float(ground)
+    down = -unit[:, axis]
+    on_plate = np.all(triangles[:, :, axis] <= ground + plate_tolerance_mm, axis=1)
+    needs = (down > math.sin(math.radians(overhang_deg))) & ~on_plate
+    centers = triangles.mean(axis=1)
+    other_triangles = None if others is None else np.asarray(others['triangles'], float).reshape(-1, 3, 3)
+    resting = np.zeros(len(triangles))
+    if other_triangles is not None and len(other_triangles) and needs.any():
+        share, free = resting_share(triangles[needs], axis, other_triangles, plate_tolerance_mm)
+        resting[needs] = share
+        centers[needs] = free
+    hanging = areas * (1. - resting)
+    rested = float((areas * resting)[needs].sum())
+    needs = needs & (resting < 1. - 1e-9)
+    area = float(hanging[needs].sum())
+    result = {'needs_support': bool(needs.any()), 'overhang_area_mm2': round(area, 2),
+              'overhang_percent': round(100 * area / total, 2) if total > 0 else 0.}
+    if rested > 0:
+        result['resting_on_bodies_mm2'] = round(rested, 2)
+    if not needs.any():
+        return result
+    chosen = np.flatnonzero(needs)
+    groups = sorted((chosen[group] for group in _components(triangles[chosen])),
+                    key=lambda group: -float(hanging[group].sum()))
+    downward = np.zeros(3)
+    downward[axis] = -1.
+    # The support rays meet the body itself or (6.46.0rc37) another body of the model: both are the part.
+    targets = triangles if other_triangles is None or not len(other_triangles) else \
+        np.concatenate([triangles, other_triangles])
+    spots, trapped = [], 0.
+    for rank, group in enumerate(groups[:MAX_OVERHANG_RAYS]):
+        largest = group[int(np.argmax(hanging[group]))]
+        point = centers[largest]
+        distance, which = _ray_hits(point[None] + downward * 1e-4, downward[None], targets)
+        hit = bool(np.isfinite(distance[0]))
+        if hit:
+            trapped += float(hanging[group].sum())
+        if rank >= max_spots:
+            continue
+        heights = triangles[group][:, :, axis]
+        spot = {'at_mm': [round(float(v), 2) for v in point],
+                'area_mm2': round(float(hanging[group].sum()), 2),
+                'height_mm': [round(float(heights.min() - ground), 2), round(float(heights.max() - ground), 2)],
+                'from_vertical_deg': round(math.degrees(math.asin(min(1., float(down[group].max())))), 1),
+                'support_on': 'part' if hit else 'plate',
+                'support_height_mm': round(float(distance[0]) if hit else float(point[axis] - ground), 2)}
+        if hit and int(which[0]) >= len(triangles):
+            owner = int(np.asarray(others['owner'])[int(which[0]) - len(triangles)])
+            spot['support_body'] = others['names'][owner]
+        spots.append(spot)
+    result['spots'] = spots
+    if len(groups) > max_spots:
+        result['spot_count'] = len(groups)
+    if trapped > 0:
+        # Support that stands on the part itself: an undercut, hard to remove (rays from the first groups only).
+        result['undercut_area_mm2'] = round(trapped, 2)
+    return result
+
+
 def accept_rules(accept, body, components=None):
     """The accept rules of one body: {body}, {bbox} or {component} (resolved to its box) with min_mm."""
     rules = []
@@ -373,11 +542,12 @@ def accept_rules(accept, body, components=None):
 
 
 def printability(bodies, min_wall_mm=DEFAULT_MIN_WALL_MM, up='Y', contact_tolerance_mm=0., accept=None,
-                 components=None):
-    """Support of the assembled model and wall thickness of every body.
+                 components=None, overhang_deg=OVERHANG_DEG):
+    """Support of the assembled model, wall thickness and overhangs of every body.
 
     accept: [{body | component | bbox, min_mm}] thin places meant to be thin; components maps
-    a component name to {'bbox', 'bodies'} for component rules.
+    a component name to {'bbox', 'bodies'} for component rules. overhang_deg: the steepest overhang from the
+    vertical printed without support.
     """
     if isinstance(min_wall_mm, bool) or not isinstance(min_wall_mm, (int, float)) or not 0 < min_wall_mm <= 50:
         raise ProgramError('INVALID_ARGUMENT', 'min_wall_mm must be a number in (0, 50]')
@@ -394,9 +564,43 @@ def printability(bodies, min_wall_mm=DEFAULT_MIN_WALL_MM, up='Y', contact_tolera
         except ProgramError as exc:
             walls.append({'body': name, 'passed': None, 'error': exc.code})
     verdicts = [wall['passed'] for wall in walls]
+    # V5: the plate is the lowest point of the assembled model, as for the support.
+    axis = AXES.index(up) if up in AXES else 1
+    ground = min(float(as_triangles(mesh_triangles(mesh))[:, :, axis].min()) for mesh in bodies.values()) \
+        if bodies else None
+    hanging = []
+    # 6.46.0rc37 (the review of 6.46.0rc23): the overhangs of a body see the other bodies of the model (a body on
+    # another one rests on it), and contact_tolerance_mm reaches them as it reaches the support.
+    names = list(bodies)
+    arrays = []
+    for name in names:
+        try:
+            arrays.append(as_triangles(mesh_triangles(bodies[name])))
+        except ProgramError:
+            arrays.append(np.zeros((0, 3, 3)))
+    owner = np.concatenate([np.full(len(item), index, dtype=np.int32) for index, item in enumerate(arrays)]) \
+        if arrays else np.zeros(0, dtype=np.int32)
+    every = np.concatenate(arrays) if arrays else np.zeros((0, 3, 3))
+    try:
+        tolerance = max(CONTACT_TOLERANCE_MM, float(contact_tolerance_mm or 0.))
+    except (TypeError, ValueError):
+        tolerance = CONTACT_TOLERANCE_MM          # support() below refuses the argument
+    for index, (name, mesh) in enumerate(bodies.items()):
+        others = None
+        if len(names) > 1:
+            mask = owner != index
+            others = {'triangles': every[mask], 'owner': owner[mask], 'names': names}
+        try:
+            hanging.append({'body': name, **overhangs(mesh, up, ground, overhang_deg, plate_tolerance_mm=tolerance,
+                                                      others=others)})
+        except ProgramError as exc:
+            if exc.code == 'INVALID_ARGUMENT':
+                raise
+            hanging.append({'body': name, 'needs_support': None, 'error': exc.code})
     return {'support': support(bodies, up, contact_tolerance_mm=contact_tolerance_mm),
             'min_wall_mm': min_wall_mm, 'walls': walls,
             'walls_passed': False if False in verdicts else (None if None in verdicts else True),
+            'overhang_deg': float(overhang_deg), 'overhangs': hanging,
             **({'accept': accept} if accept else {}),
             'method': ('tessellated native bodies, uniform density; support: centre of mass over the convex hull '
                        'of the faces on the plate (with contact_tolerance_mm also of every vertex that close to '
@@ -405,7 +609,11 @@ def printability(bodies, min_wall_mm=DEFAULT_MIN_WALL_MM, up='Y', contact_tolera
                        'sample is at least edge_margin_mm from a face edge; thin_spots lists the thin places, '
                        'accepted_spots those an accept rule allows, sharp_edge_area_mm2 the wedges at edges '
                        '(informational); a place fails as a patch two walls wide or as a smaller one under half '
-                       'the wall, passed=null marks lesser thin places')}
+                       'the wall, passed=null marks lesser thin places; overhangs: facets leaning more than '
+                       'overhang_deg from the vertical and facing down, off the plate (within the contact tolerance) '
+                       'and not resting on another body of the model, in connected spots; a ray straight down from a '
+                       'spot that meets the body itself or another body puts its support on the part '
+                       '(undercut_area_mm2, support_body), otherwise on the plate')}
 
 
 def validate_accept(accept):

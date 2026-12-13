@@ -3,7 +3,7 @@ and the same panels built by hand as ring/sector intersections for comparison.
 
 Runs the server dispatcher in this process (its own STA executor) and writes only into a NEW folder.
 
-    python tests/live_surface_panel.py --output C:/Tests/panel_native
+    python tests/live_surface_panel.py --output D:/TMP/ReverseStl/Robot/mcp_bench/panel_native
 
 The report is <output>/panel.json.
 """

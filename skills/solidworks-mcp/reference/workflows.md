@@ -116,7 +116,8 @@ Before `export_model`:
 ## Finish
 
 Save and inspect the useful result, satisfy the user's actual tolerances, then
-export. `export_model` of a large model takes about a minute and answers
-`RUNNING`: collect it with `wait_operation` (two calls in all). A mesh export cannot prove parameter behavior, uniform local mating fit,
+export. `export_model` of a large model takes 15-30 s since 6.34 (more on the first
+reading of the part): with Kiro or Claude Code it returns in one call, through the
+desktop bridge it answers `RUNNING`: collect it with `wait_operation`. A mesh export cannot prove parameter behavior, uniform local mating fit,
 wall thickness or rigging. See [model-delivery.md](model-delivery.md). Extra
 documents, repeated hashes and screenshots do not make unfinished geometry done.

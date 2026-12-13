@@ -3,14 +3,11 @@
 from __future__ import annotations
 
 import hashlib
-import json
 import logging
 import math
 import os
 import shutil
 import struct
-import subprocess
-import sys
 import tempfile
 import time
 import uuid
@@ -589,116 +586,47 @@ class HighLevelOperations:
         if circular:
             return self._error(
                 "CAPABILITY_UNAVAILABLE",
-                "Native circular-profile sweep is disabled on SW2026 because "
-                "both legacy and ISweepFeatureData creation can block the COM "
-                "server; create_swept_member materializes a sketch circle "
-                "instead")
+                "create_sweep_feature sweeps a profile sketch: "
+                "create_swept_member materializes a sketch circle, and "
+                "sweep_checked(kind, path, diameter=) of execute_python "
+                "sweeps a round profile without one (checked on SW2026 SP2.1)")
         profile_feature = None
         profile_feature = self._find_sketch_feature(doc, profile_sketch)
         if profile_feature is None:
             return self._error(
                 "SKETCH_OPEN_CONTOUR",
                 f"Profile sketch '{profile_sketch}' not found")
-        diameter_m = 0.0
         before = self.list_bodies(include_hidden=True, unit=unit)
         if not before.get("success"):
             return before
         before_names = [item["name"] for item in before["data"]["bodies"]]
-        doc.ClearSelection2(True)
+        # One native sweep with sweep_checked (the path sketch selected as a feature object
+        # with mark 4, the profile with mark 1, CreateDefinition and CreateFeature).
+        from .sweep_checked import SweepSelectionError, build_sweep
+        selection_contract = {"path_mark": 4, "profile_mark": 1, "path_selection": None,
+                              "path_segments_selected": None, "profile_strategy": "materialized_sketch"}
         try:
             logger.info(
                 "Sweep stage=select profile=%s path=%s profile_type=%s",
                 profile_sketch, path_sketch, profile_type)
-            profile_geometry = com_get(profile_feature, 'GetSpecificFeature2')
-            is_spatial = bool(com_get(profile_geometry, 'Is3D', default=False))
-            if is_spatial:
-                contours = list(com_get(profile_geometry, 'GetSketchContours') or [])
-                selected_profile = bool(len(contours) == 1 and
-                    com_get(contours[0], 'IsClosed') and
-                    contours[0].Select2(False, create_select_data(doc, 1)))
-            else:
-                selected_profile = bool(profile_feature.Select2(False, 1))
-            if not selected_profile and not is_spatial:
-                selected_profile = select_by_id2(
-                    doc, profile_sketch, "SKETCH", mark=1)
-            try:
-                path_geometry = com_get(path_feature, 'GetSpecificFeature2')
-                if bool(com_get(path_geometry, 'Is3D', default=False)):
-                    paths = list(com_get(path_geometry, 'GetSketchContours') or [])
-                    selected_path = bool(len(paths) == 1 and
-                        paths[0].Select2(True, create_select_data(doc, 4)))
-                else:
-                    selected_path = bool(path_feature.Select2(True, 4))
-            except Exception:
-                selected_path = False
-            if not selected_path:
-                selected_path = select_by_id2(
-                    doc, path_sketch, "SKETCH", append=True, mark=4)
-            selected = bool(selected_profile and selected_path)
-            selection_contract = {
-                "path_mark": 4, "profile_mark": 1,
-                "path_selection": "sketch_feature",
-                "path_segments_selected": None,
-                "profile_strategy": "materialized_sketch"}
-            logger.info(
-                "Sweep stage=selected profile_ok=%s path_ok=%s",
-                selected_profile, selected_path)
-            if not selected:
-                return self._error(
-                    "SELECTION_FAILED", "Sweep profile/path selection failed",
-                    details={"path_sketch": path_sketch,
-                             "profile_sketch": profile_sketch,
-                             "selection_contract": selection_contract})
-            fm = typed(doc.FeatureManager, "IFeatureManager")
-            if fm is None:
-                return self._error(
-                    "CAPABILITY_UNAVAILABLE",
-                    "Typed IFeatureManager is unavailable")
-            try:
-                logger.info("Sweep stage=create_definition begin")
-                sweep_data = fm.CreateDefinition(
-                    int(resolve_solidworks_constant("swFmSweep")))
-                if sweep_data is None:
-                    return self._error(
-                        "CAPABILITY_UNAVAILABLE",
-                        "CreateDefinition(swFmSweep) returned no feature data")
-                logger.info("Sweep stage=create_definition complete")
-                sweep_data.TangentPropagation = False
-                sweep_data.AlignWithEndFaces = False
-                sweep_data.TwistControlType = 0
-                sweep_data.MaintainTangency = False
-                sweep_data.AdvancedSmoothing = bool(advanced_smoothing)
-                sweep_data.StartTangencyType = 0
-                sweep_data.EndTangencyType = 0
-                sweep_data.ThinFeature = False
-                sweep_data.SetWallThickness(True, 0.0)
-                sweep_data.SetWallThickness(False, 0.0)
-                sweep_data.ThinWallType = 0
-                sweep_data.PathAlignmentType = 0
-                sweep_data.Merge = bool(merge)
-                sweep_data.FeatureScope = True
-                sweep_data.AutoSelect = True
-                sweep_data.SetTwistAngle(0.0)
-                sweep_data.MergeSmoothFaces = True
-                sweep_data.CircularProfile = bool(circular)
-                sweep_data.CircularProfileDiameter = diameter_m
-                sweep_data.Direction = 0
-                logger.info("Sweep stage=configure_definition complete")
-                logger.info("Sweep stage=create_feature begin")
-                feat = fm.CreateFeature(sweep_data)
-                logger.info("Sweep stage=create_feature complete result=%s",
-                            bool(feat is not None))
-            except Exception as exc:
-                return self._error(
-                    "COM_MEMBER_MISMATCH",
-                    f"ISweepFeatureData/CreateFeature failed: {exc}",
-                    com_hresult=getattr(exc, "hresult", None),
-                    details={"selection_contract": selection_contract})
-        finally:
-            try:
-                doc.ClearSelection2(True)
-            except Exception:
-                pass
+            feat, selection_contract = build_sweep(
+                doc, "boss", path_feature, profile=profile_feature, merge=merge,
+                advanced_smoothing=advanced_smoothing)
+            logger.info("Sweep stage=create_feature complete result=%s",
+                        bool(feat is not None))
+        except SweepSelectionError as exc:
+            return self._error(
+                "SELECTION_FAILED", "Sweep profile/path selection failed",
+                details={"path_sketch": path_sketch,
+                         "profile_sketch": profile_sketch,
+                         "not_selected": str(exc),
+                         "selection_contract": selection_contract})
+        except Exception as exc:
+            return self._error(
+                "COM_MEMBER_MISMATCH",
+                f"ISweepFeatureData/CreateFeature failed: {exc}",
+                com_hresult=getattr(exc, "hresult", None),
+                details={"selection_contract": selection_contract})
         if feat is None or (auto_verify and feature_face_count(feat) <= 0):
             if feat is not None:
                 self._delete_feature_object(
@@ -1006,48 +934,10 @@ class HighLevelOperations:
         if len(points) < 4 or math.dist(points[0], points[-1]) > tolerance:
             raise ValueError("Insert profile must be a closed line polygon")
 
-        # GEOS remains the robust choice for concave polygon offsets, but its
-        # DLL can deadlock when first loaded after SOLIDWORKS COM. Run this
-        # bounded pure-geometry step in an isolated process with no COM state.
-        worker = r"""
-import json
-import sys
-from shapely.geometry import Polygon
-
-payload = json.loads(sys.stdin.read())
-polygon = Polygon(payload["points"])
-if not polygon.is_valid or polygon.area <= 0:
-    raise ValueError("Insert profile is not a valid polygon")
-offset = polygon.buffer(float(payload["clearance"]), join_style=2)
-if offset.geom_type != "Polygon" or offset.is_empty:
-    raise ValueError("Clearance offset produced multiple regions")
-print(json.dumps({"coordinates": list(offset.exterior.coords),
-                  "area": float(offset.area)}))
-"""
-        creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-        try:
-            completed = subprocess.run(
-                [sys.executable, "-I", "-c", worker],
-                input=json.dumps({"points": points,
-                                  "clearance": float(clearance)}),
-                capture_output=True, text=True, timeout=20,
-                check=False, creationflags=creation_flags)
-        except subprocess.TimeoutExpired as exc:
-            raise ValueError(
-                "Clearance offset worker exceeded 20 seconds") from exc
-        if completed.returncode != 0:
-            error = (completed.stderr or completed.stdout or
-                     "unknown isolated geometry error").strip()
-            raise ValueError(
-                f"Clearance offset worker failed: {error[-500:]}")
-        try:
-            payload = json.loads(completed.stdout)
-            coords = payload["coordinates"]
-        except Exception as exc:
-            raise ValueError(
-                "Clearance offset worker returned invalid JSON") from exc
-        if len(coords) < 4:
-            raise ValueError("Clearance offset returned a degenerate polygon")
+        # GEOS runs in an isolated process (its DLL can deadlock when first
+        # loaded after SOLIDWORKS COM); insert_and_pocket shares the worker.
+        from .outline_offset import offset_rings
+        coords = offset_rings(points, [float(clearance)])[0]["coordinates"]
         return [{"id": f"pocket_{i + 1:03d}", "type": "line",
                  "start": list(coords[i]), "end": list(coords[i + 1])}
                 for i in range(len(coords) - 1)]
@@ -1472,8 +1362,14 @@ print(json.dumps({"coordinates": list(offset.exterior.coords),
                 f"Export commit failed and all prior targets were restored: {exc}") from exc
 
     def _resolve_stl_settings(self, options, unit):
-        """Resolve deterministic body-mesh settings without global SW prefs."""
+        """Resolve explicit body-mesh settings (tolerances, unit, format).
+
+        SolidWorks writes the meshes itself (native_stl.py): the system STL options are set
+        for the export, journaled and restored. backend may only name it ('native').
+        """
+        from .native_stl import NATIVE_BACKEND, resolve_backend
         options = dict(options or {})
+        resolve_backend(options.get("backend"))
         unit_key = str(unit or self._units.default_unit.value).lower()
         unit_aliases = {
             "mm": ("mm", 1000.0),
@@ -1518,7 +1414,7 @@ print(json.dumps({"coordinates": list(offset.exterior.coords),
             raise ValueError(
                 "stl.max_triangles must be between 1 and 20000000")
         return {
-            "backend": "solidworks_itessellation",
+            "backend": NATIVE_BACKEND,
             "unit": normalized_unit,
             "meters_to_unit": meters_to_unit,
             "quality": quality,
@@ -1527,172 +1423,16 @@ print(json.dumps({"coordinates": list(offset.exterior.coords),
             "deviation_mm": deviation_mm,
             "angle_tolerance_deg": angle_deg,
             "max_triangles": max_triangles,
-            "improved_quality": True,
-            "preferences_mutated": False,
+            # Tools > Options > Export > STL are set for the export, journaled and restored.
+            "preferences_mutated": True,
             "modal_preview_disabled": True,
-        }
-
-    @staticmethod
-    def _ordered_facet_vertices(tessellation, fin_ids, fin_reader=None):
-        fin_ids = list(fin_ids or [])
-        if len(fin_ids) == 3 and fin_reader is not None:
-            # Two fins of a triangle already name its three vertices: one COM read less per facet
-            # (a third of the fin reads). Anything unusual falls back to all three fins.
-            first = list(fin_reader(int(fin_ids[0])) or [])
-            second = list(fin_reader(int(fin_ids[1])) or [])
-            if len(first) == 2 and len(second) == 2:
-                a, b = int(first[0]), int(first[1])
-                rest = {int(second[0]), int(second[1])} - {a, b}
-                if a != b and len(rest) == 1 and len({int(second[0]), int(second[1])} & {a, b}) == 1:
-                    return [a, b, rest.pop()]
-        edges = []
-        for fin_id in fin_ids:
-            vertices = list((fin_reader(int(fin_id)) if fin_reader else com_get(
-                tessellation, "GetFinVertices", int(fin_id), default=None)) or [])
-            if len(vertices) != 2:
-                raise RuntimeError(
-                    f"Tessellation fin {fin_id} does not have two vertices")
-            edges.append((int(vertices[0]), int(vertices[1])))
-        if len(edges) != 3:
-            raise RuntimeError(
-                f"Tessellation facet must contain three fins, got {len(edges)}")
-        first, second = edges[0]
-        third_candidates = sorted({value for edge in edges for value in edge}
-                                  - {first, second})
-        if len(third_candidates) != 1:
-            raise RuntimeError("Tessellation facet is not a three-vertex loop")
-        return [first, second, third_candidates[0]]
-
-    def _tessellate_body(self, body, settings):
-        """Return oriented triangles from the official IBody2 tessellator."""
-        with command_scope(self._sw_app):
-            return self._read_body_tessellation(body, settings)
-
-    def _read_body_tessellation(self, body, settings):
-        """Read a controlled-quality mesh under the current STA command scope."""
-        from .tessellation_reader import TessellationReader
-        started = time.perf_counter()
-        self._runtime.record_progress('tessellation_prepare', total=None, reset=True)
-        body_typed = typed(body, "IBody2")
-        setup_reader = TessellationReader(body_typed, self._runtime)
-        tessellation = setup_reader.call('GetTessellation', pythoncom.Empty)
-        if tessellation is None:
-            raise RuntimeError("IBody2.GetTessellation returned no object")
-        tessellation = typed(tessellation, "ITessellation")
-        if tessellation is None:
-            raise RuntimeError("Typed ITessellation is unavailable")
-        deviation_m = float(settings["deviation_mm"]) * 0.001
-        angle_rad = math.radians(float(settings["angle_tolerance_deg"]))
-        tessellation.ImprovedQuality = True
-        tessellation.NeedVertexNormal = True
-        tessellation.SurfacePlaneTolerance = deviation_m
-        tessellation.SurfacePlaneAngleTolerance = angle_rad
-        tessellation.CurveChordTolerance = deviation_m
-        tessellation.CurveChordAngleTolerance = angle_rad
-        reader = TessellationReader(tessellation, self._runtime)
-        if not bool(reader.call('Tessellate')):
-            raise RuntimeError("ITessellation.Tessellate returned false")
-        facet_count = int(reader.call('GetFacetCount') or 0)
-        if facet_count <= 0:
-            raise RuntimeError("SolidWorks tessellation contains no facets")
-        if facet_count > int(settings["max_triangles"]):
-            raise RuntimeError(
-                f"Tessellation has {facet_count} facets, exceeding "
-                f"max_triangles={settings['max_triangles']}")
-
-        logger.info('Native tessellation facets=%s; reading unique vertex data', facet_count)
-        vertices_cache, normals_cache, fins_cache = {}, {}, {}
-        native_reads = 0
-        def cached(cache, member, index):
-            nonlocal native_reads
-            if index not in cache:
-                cache[index] = reader.call(member, index, array=True)
-                native_reads += 1
-            else:
-                reader.hit(member)
-            return cache[index]
-
-        scale = float(settings["meters_to_unit"])
-        read_started = time.perf_counter()
-        triangles = []
-        published_at = 0.
-        for facet_id in range(facet_count):
-            if facet_id % 250 == 0 and time.perf_counter() - published_at >= 1.:
-                self._runtime.record_progress('tessellation_read', facet=facet_id,
-                                              total=facet_count, unique_data_reads=native_reads)
-                published_at = time.perf_counter()
-            fin_ids = reader.call('GetFacetFins', facet_id)
-            vertex_ids = self._ordered_facet_vertices(tessellation, fin_ids,
-                lambda index: cached(fins_cache, 'GetFinVertices', index))
-            points_m = [cached(vertices_cache, 'GetVertexPoint', vertex_id)
-                for vertex_id in vertex_ids]
-            if any(len(point) != 3 for point in points_m):
-                raise RuntimeError(
-                    f"Facet {facet_id} has an invalid vertex coordinate")
-            p0, p1, p2 = [tuple(float(value) * scale for value in point)
-                          for point in points_m]
-            edge_a = tuple(p1[axis] - p0[axis] for axis in range(3))
-            edge_b = tuple(p2[axis] - p0[axis] for axis in range(3))
-            cross = (
-                edge_a[1] * edge_b[2] - edge_a[2] * edge_b[1],
-                edge_a[2] * edge_b[0] - edge_a[0] * edge_b[2],
-                edge_a[0] * edge_b[1] - edge_a[1] * edge_b[0],
-            )
-            magnitude = math.sqrt(sum(value * value for value in cross))
-            if not math.isfinite(magnitude) or magnitude <= 1e-15:
-                raise RuntimeError(f"Facet {facet_id} is degenerate")
-            normal = tuple(value / magnitude for value in cross)
-            vertex_normals = []
-            for vertex_id in vertex_ids:
-                raw = cached(normals_cache, 'GetVertexNormal', vertex_id)
-                if len(raw) == 3:
-                    vertex_normals.append(tuple(float(value) for value in raw))
-            if vertex_normals:
-                average = tuple(sum(normal_value[axis]
-                                    for normal_value in vertex_normals)
-                                for axis in range(3))
-                if sum(normal[axis] * average[axis]
-                       for axis in range(3)) < 0.0:
-                    p1, p2 = p2, p1
-                    normal = tuple(-value for value in normal)
-            triangles.append((normal, p0, p1, p2))
-
-        self._runtime.record_progress('tessellation_read', completed=facet_count, total=facet_count,
-                                      unit='facets', unique_data_reads=native_reads)
-
-        translation = [0.0, 0.0, 0.0]
-        if not settings["preserve_origin"]:
-            mins = [min(vertex[axis]
-                        for triangle in triangles
-                        for vertex in triangle[1:])
-                    for axis in range(3)]
-            translation = [-value for value in mins]
-            triangles = [
-                (normal, *(tuple(vertex[axis] + translation[axis]
-                                 for axis in range(3))
-                           for vertex in (p0, p1, p2)))
-                for normal, p0, p1, p2 in triangles]
-        return triangles, {
-            "facet_count": facet_count,
-            "translation": translation,
-            "deviation_m": deviation_m,
-            "angle_tolerance_rad": angle_rad,
-            "unique_vertex_reads": len(vertices_cache),
-            "unique_normal_reads": len(normals_cache),
-            "unique_fin_reads": len(fins_cache),
-            "reader": reader.snapshot(),
-            "setup_reader": setup_reader.snapshot()['methods'],
-            "elapsed_sec": round(time.perf_counter() - started, 6),
-            "command_in_progress": True,
-            "prepare_sec": round(read_started - started, 6),
-            "read_sec": round(time.perf_counter() - read_started, 6),
         }
 
     @staticmethod
     def _write_stl(path, triangles, binary, body_name):
         if binary:
             header_text = (
-                f"solidworks-mcp ITessellation body={body_name}").encode(
+                f"solidworks-mcp body={body_name}").encode(
                     "ascii", errors="replace")[:80]
             with open(path, "wb") as handle:
                 handle.write(header_text.ljust(80, b"\0"))
@@ -1718,30 +1458,63 @@ print(json.dumps({"coordinates": list(offset.exterior.coords),
                 handle.write(f"endsolid {safe_name}\n")
 
     def _export_body_stl(self, doc, body, path, stl_settings=None):
-        """Export exactly one body through ITessellation, without selection."""
+        """Write the STL of exactly one body from SolidWorks' own tessellation.
+
+        Inside an open _stl_export_scope the session's 3MF of all bodies gives the mesh; a body
+        without it (or with selection='faces') is saved as STL from all its faces. Outside a
+        scope the body gets a session of its own.
+        """
         settings = dict(stl_settings or self._resolve_stl_settings({}, "mm"))
-        triangles, tessellation = self._tessellate_body(body, settings)
-        Path(path).parent.mkdir(parents=True, exist_ok=True)
-        body_name = str(com_get(body, "Name", default="body"))
-        self._runtime.record_progress('stl_write', total=None, body=body_name)
-        write_started = time.perf_counter()
-        self._write_stl(
-            path, triangles, bool(settings["binary"]), body_name)
-        tessellation['write_sec'] = round(time.perf_counter() - write_started, 6)
-        if not os.path.isfile(path):
-            raise RuntimeError("Native tessellation STL writer produced no file")
-        return {
-            "ok": True,
-            "errors": 0,
-            "warnings": 0,
-            "backend": settings["backend"],
-            "triangles": len(triangles),
-            "tessellation": tessellation,
-        }
+        session = getattr(self, "_native_stl_session", None)
+        if session is not None:
+            if session.doc is not doc:
+                raise RuntimeError("A native STL export of another document is in progress")
+            return session.export(body, path, settings)
+        with self._stl_export_scope(doc, settings) as session:
+            return session.export(body, path, settings)
+
+    @contextmanager
+    def _stl_export_scope(self, doc, stl_settings=None, bodies=None, facts=None):
+        """One native STL session for a batch of bodies of doc.
+
+        The system STL options are set once and restored at the end, the selection is put
+        aside and given back, and one command scope covers the batch; _export_body_stl
+        uses the open session. bodies {name: IBody2} are exported together as one 3MF on
+        entry (facts {name: {bbox, volume}} in mm help to recognise their meshes). A scope
+        opened inside another one of the same document reuses it.
+        """
+        from .native_stl import NativeStlSession
+        settings = dict(stl_settings or self._resolve_stl_settings({}, "mm"))
+        active = getattr(self, "_native_stl_session", None)
+        if active is not None:
+            if active.doc is not doc:
+                raise RuntimeError("A native STL export of another document is in progress")
+            yield active
+            return
+        with NativeStlSession(self, doc, settings, bodies=bodies, facts=facts) as session:
+            self._native_stl_session = session
+            try:
+                yield session
+            finally:
+                self._native_stl_session = None
+
+    def _body_stl_triangles(self, doc, body, settings):
+        """(N, 3, 3) triangles of one body in the settings' unit, as export_model writes them."""
+        settings = dict(settings)
+        session = getattr(self, "_native_stl_session", None)
+        if session is not None and session.doc is doc:
+            cached = session.cached(str(com_get(body, "Name", default="body")), settings)
+            if cached is not None:
+                return cached.copy()
+        with tempfile.TemporaryDirectory(prefix="solidworks-mcp-stl-") as directory:
+            path = os.path.join(directory, "body.stl")
+            self._export_body_stl(doc, body, path, settings)
+            return self._load_stl_triangles(path, int(settings["max_triangles"]))
 
     @contextmanager
     def _stl_export_preferences(self, options, unit):
-        """Compatibility wrapper; native tessellation mutates no preferences."""
+        """Compatibility wrapper: yields the resolved settings only. The STL session sets and
+        restores the system STL options itself (_stl_export_scope)."""
         yield self._resolve_stl_settings(options, unit)
 
     @staticmethod
@@ -1912,28 +1685,33 @@ print(json.dumps({"coordinates": list(offset.exterior.coords),
                      solid_body_count=step_inspection["solid_body_count"])
             active_export = {"kind": "stl_settings", "target": None}
             stl_settings = self._resolve_stl_settings(stl, unit)
-            for index, body_name in enumerate(requested):
-                active_export = planned_files[index + 2]
-                progress("stl_export_started", body=body_name,
-                         index=index, total=len(requested))
-                staged_stl = stage_path(
-                    targets[index + 2], f"body-{index:03d}.stl")
-                export_result = self._export_body_stl(
-                    doc, body_objects[body_name], staged_stl, stl_settings)
-                inspection = self._inspect_stl(staged_stl)
-                inspection["native_export"] = export_result
-                self._verify_stl_bbox(
-                    inspection, listed[body_name],
-                    stl_settings["preserve_origin"])
-                statuses.append({"kind": "stl", "body": body_name,
-                                 "staged": staged_stl,
-                                 "target": targets[index + 2],
-                                 "verified": True,
-                                 "inspection": inspection})
-                progress("stl_export_verified", body=body_name,
-                         index=index, total=len(requested),
-                         triangle_count=int(export_result.get(
-                             "triangles", 0)))
+            # One native STL session: one 3MF of all requested bodies, options set once and
+            # restored, selection given back.
+            with self._stl_export_scope(
+                    doc, stl_settings,
+                    bodies={name: body_objects[name] for name in requested}):
+                for index, body_name in enumerate(requested):
+                    active_export = planned_files[index + 2]
+                    progress("stl_export_started", body=body_name,
+                             index=index, total=len(requested))
+                    staged_stl = stage_path(
+                        targets[index + 2], f"body-{index:03d}.stl")
+                    export_result = self._export_body_stl(
+                        doc, body_objects[body_name], staged_stl, stl_settings)
+                    inspection = self._inspect_stl(staged_stl)
+                    inspection["native_export"] = export_result
+                    self._verify_stl_bbox(
+                        inspection, listed[body_name],
+                        stl_settings["preserve_origin"])
+                    statuses.append({"kind": "stl", "body": body_name,
+                                     "staged": staged_stl,
+                                     "target": targets[index + 2],
+                                     "verified": True,
+                                     "inspection": inspection})
+                    progress("stl_export_verified", body=body_name,
+                             index=index, total=len(requested),
+                             triangle_count=int(export_result.get(
+                                 "triangles", 0)))
             active_export = None
             for item in statuses:
                 item["size_bytes"] = os.path.getsize(item["staged"])

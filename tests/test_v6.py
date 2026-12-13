@@ -4170,133 +4170,26 @@ class V6Tests(unittest.TestCase):
             def __getattr__(self, name):
                 if "UserPreference" in name:
                     raise AssertionError(
-                        "Native body tessellation must not access global prefs")
+                        "Resolving STL settings must not access global prefs")
                 raise AttributeError(name)
 
         automation._sw_app = PreferenceApp()
+        # Resolving settings never touches global options; the STL session sets them only
+        # inside its export scope and restores them (tests/test_native_stl.py).
         with automation._stl_export_preferences({
                 "quality": "custom", "deviation_mm": 0.03,
                 "angle_tolerance_deg": 5, "binary": True,
                 "preserve_origin": True}, "mm") as applied:
             self.assertEqual(applied["backend"],
-                             "solidworks_itessellation")
+                             "solidworks_native_stl")
             self.assertEqual(applied["quality"], "custom")
             self.assertAlmostEqual(applied["deviation_mm"], 0.03)
             self.assertAlmostEqual(applied["angle_tolerance_deg"], 5.0)
-            self.assertFalse(applied["preferences_mutated"])
-
-    def test_native_body_tessellation_writes_verified_binary_and_ascii_stl(self):
-        automation = SolidWorksAutomation()
-        automation._sw_app = type("App", (), {"CommandInProgress": False})()
-        vertices = {
-            0: (-0.005, -0.005, -0.005),
-            1: (0.005, -0.005, -0.005),
-            2: (0.005, 0.005, -0.005),
-            3: (-0.005, 0.005, -0.005),
-            4: (-0.005, -0.005, 0.005),
-            5: (0.005, -0.005, 0.005),
-            6: (0.005, 0.005, 0.005),
-            7: (-0.005, 0.005, 0.005),
-        }
-        facets = [
-            (0, 2, 1), (0, 3, 2), (4, 5, 6), (4, 6, 7),
-            (0, 1, 5), (0, 5, 4), (1, 2, 6), (1, 6, 5),
-            (2, 3, 7), (2, 7, 6), (3, 0, 4), (3, 4, 7),
-        ]
-
-        class Tessellation:
-            def __init__(self):
-                self.fins = {}
-                self.point_reads = []
-                self.normal_reads = []
-                for facet_id, (a, b, c) in enumerate(facets):
-                    self.fins[facet_id * 3] = (a, b)
-                    self.fins[facet_id * 3 + 1] = (b, c)
-                    self.fins[facet_id * 3 + 2] = (c, a)
-
-            def Tessellate(self):
-                if not automation._sw_app.CommandInProgress:
-                    raise AssertionError("Tessellation must use a command scope")
-                return True
-
-            def GetFacetCount(self):
-                return len(facets)
-
-            def GetFacetFins(self, facet_id):
-                return [facet_id * 3 + offset for offset in range(3)]
-
-            def GetFinVertices(self, fin_id):
-                return self.fins[fin_id]
-
-            def GetVertexPoint(self, vertex_id):
-                self.point_reads.append(vertex_id)
-                return vertices[vertex_id]
-
-            def GetVertexNormal(self, vertex_id):
-                self.normal_reads.append(vertex_id)
-                return (0.0, 0.0, 1.0)
-
-        tessellation = Tessellation()
-
-        class Body:
-            Name = "Cube"
-
-            def GetTessellation(self, faces):
-                self.faces_argument = faces
-                return tessellation
-
-        body = Body()
-        with tempfile.TemporaryDirectory() as directory, patch(
-                "solidworks_mcp.automation.com_utils.typed",
-                side_effect=lambda value, interface: value), patch(
-                "solidworks_mcp.automation.high_level.typed",
-                side_effect=lambda value, interface: value):
-            binary_path = os.path.join(directory, "cube-binary.stl")
-            settings = automation._resolve_stl_settings({
-                "quality": "custom", "deviation_mm": 0.03,
-                "angle_tolerance_deg": 5, "binary": True}, "mm")
-            export = automation._export_body_stl(
-                object(), body, binary_path, settings)
-            binary = automation._inspect_stl(binary_path)
-            self.assertEqual(export["backend"],
-                             "solidworks_itessellation")
-            self.assertEqual(binary["triangles"], 12)
-            self.assertCountEqual(tessellation.point_reads, vertices)
-            self.assertCountEqual(tessellation.normal_reads, vertices)
-            self.assertEqual(export["tessellation"]["unique_vertex_reads"], 8)
-            self.assertEqual(export["tessellation"]["unique_normal_reads"], 8)
-            self.assertFalse(automation._sw_app.CommandInProgress)
-            for actual, expected in zip(binary["bbox"]["min"], [-5, -5, -5]):
-                self.assertAlmostEqual(actual, expected, places=5)
-            for actual, expected in zip(binary["bbox"]["max"], [5, 5, 5]):
-                self.assertAlmostEqual(actual, expected, places=5)
-            self.assertTrue(tessellation.ImprovedQuality)
-            self.assertTrue(tessellation.NeedVertexNormal)
-            self.assertAlmostEqual(
-                tessellation.SurfacePlaneTolerance, 0.00003)
-
-            ascii_path = os.path.join(directory, "cube-ascii.stl")
-            ascii_settings = {**settings, "binary": False,
-                              "preserve_origin": False}
-            automation._export_body_stl(
-                object(), body, ascii_path, ascii_settings)
-            ascii_mesh = automation._inspect_stl(ascii_path)
-            self.assertEqual(ascii_mesh["triangles"], 12)
-            self.assertEqual(len(tessellation.point_reads), 16)
-            self.assertEqual(len(tessellation.normal_reads), 16)
-            for actual in ascii_mesh["bbox"]["min"]:
-                self.assertAlmostEqual(actual, 0.0, places=5)
-
-            limited = {**settings, "max_triangles": 11}
-            with self.assertRaisesRegex(RuntimeError, "max_triangles=11"):
-                automation._export_body_stl(
-                    object(), body, os.path.join(directory, "limited.stl"),
-                    limited)
-            self.assertFalse(automation._sw_app.CommandInProgress)
-            automation._sw_app.CommandInProgress = True
-            with self.assertRaisesRegex(RuntimeError, "max_triangles=11"):
-                automation._tessellate_body(body, limited)
-            self.assertTrue(automation._sw_app.CommandInProgress)
+            self.assertTrue(applied["preferences_mutated"])
+        # The per-facet ITessellation reader was removed in 6.34: no other backend is accepted.
+        for removed in ("itessellation_old", "solidworks_itessellation", "display_mesh"):
+            with self.assertRaises(ValueError):
+                automation._resolve_stl_settings({"backend": removed}, "mm")
 
     def test_stl_bbox_verification_handles_explicit_translation_only(self):
         body = {"bbox": {"min": [-5.0, 2.0, 1.0],
@@ -4323,7 +4216,7 @@ class V6Tests(unittest.TestCase):
             "Name": "BodyA",
             "GetBodyBox": lambda self: [0.0, 0.0, 0.0, 0.01, 0.01, 0.01],
             "GetFaces": lambda self: [object()]})()
-        automation._walk_features_tx = lambda doc: [feature]
+        automation._walk_features_tx = lambda doc: [("FeatureA", "Boss", feature)]
         automation.doc.GetBodies2 = lambda body_type, visible: [body]
         automation._persist_reference = lambda *args, **kwargs: (
             (_ for _ in ()).throw(

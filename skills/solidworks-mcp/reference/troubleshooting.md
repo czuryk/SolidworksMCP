@@ -39,18 +39,63 @@ zero distance alone are inconclusive. Inspect body pairs before adding a real
 connection. Difference keeps its original target order. A failed edit must report
 document_restored/source_preserved before another mutation.
 
-### RPC_CONNECTION_LOST during tessellation
+### RPC_CONNECTION_LOST during an export
 
-The original HRESULT, COM method, index, progress and partial-file information
-are preserved. Check `get_executor_status` and COM-free expert get_session_metrics.
-Wait for active work to return; never restart SolidWorks inside an active COM call.
-Save recoverable work, then use the existing restart/reconcile flow if needed.
-The 6.30.0rc1 native benchmarks passed 3 fresh, 10 repeated and 10 after-edit compat
-exports without RPC loss. They do not establish the original RPC-loss cause;
-memory growth alone does not prove a leak or crash cause. The bound reader passed
-three fresh exports but showed no measured speed advantage; keep compat by default.
-Memory warnings can also reflect system-wide commit pressure. Read both the
-SolidWorks private usage and available system commit before attributing the cause.
+The original HRESULT, COM method, stage (`stl_batch`, `body_stl`, ...), progress and
+partial-file information are preserved. Check `get_executor_status` and COM-free
+expert get_session_metrics. Wait for active work to return; never restart SolidWorks
+inside an active COM call. Save recoverable work, then use the existing
+restart/reconcile flow if needed. Since 6.34 the meshes come from one SaveAs of the
+part instead of hundreds of thousands of per-facet reads, the place where the earlier
+RPC losses happened; their original cause was never established, and memory growth
+alone does not prove a leak or crash cause. Memory warnings can also reflect
+system-wide commit pressure. Read both the SolidWorks private usage and available
+system commit before attributing the cause.
+
+### STL files have more facets than before, or a body says `selection: faces`
+
+Since 6.34 SolidWorks writes the meshes with the 10° angle limit applied: up to three
+times the facets of 6.33 at the same deviation, which SolidWorks rounds up to its own
+grid (0.02 mm reads 0.020015 mm in the manifest). `tessellation.selection: faces`
+means the body was not found in the 3MF of the part (identical bodies in one place)
+or its mesh failed the strict checks and the faces of the body gave a valid one; the
+`reason` says which. Neither is an error.
+
+### `open_document` or a tool with `document_path` does not return
+
+Before 6.45 a part with external references opened the SolidWorks dialog "Open External
+Referenced documents" and waited for a person (11 minutes in a live test). Since 6.45 every
+opening of the server is silent (`open_document(external_references="skip")` by default;
+`load` loads the referenced documents in memory, `ask` shows the dialogs). If a call still
+does not return, its RUNNING answer names the dialog in `solidworks.dialogs`: a person
+answers it in SolidWorks. `expert_tools` → `list_external_references` lists the links;
+`break_external_references` breaks them once with a checkpoint and proof that no body
+changed (car body: the body then opened in 17.6 s without a dialog); the links stay listed
+with status broken. Never `insert_features=true`: it inserts the source's features and
+rebuilds the whole tree.
+
+### `combine` answers `NOT_JOINABLE`, `PRECHECK_UNAVAILABLE` or `GUARD_FAILED`
+`combine(..., check=True)` first joins temporary copies. Before 6.45 a body with kernel
+faults made that check fail as `NOT_JOINABLE` although the native Combine worked (car body: 17
+bodies "not joinable"; the target had two faults, code 20 "bad loops"). Since 6.45 such a
+body gives `PRECHECK_UNAVAILABLE` (cause `BODY_KERNEL_INVALID`) and `combine` runs the
+native Combine, then checks it: `guard` compares the kernel faults in and out and the other
+bodies; `GUARD_FAILED` means the result has more faults or another body changed (the
+feature exists: `delete_features` or the checkpoint removes it). → `body_faults(body)` names
+the faults; repair them with Delete Face and patch (`doc.Extension.InsertDeleteFace(1)` with
+the faulty faces selected, one fault at a time). `NOT_JOINABLE` now means the bodies do not
+join. `COMBINE_FAILED` carries `kernel_errors` and `coincident`: faces of the two bodies in
+one plane (inset the tool by 0.03 mm).
+
+### A cut or boss is not created in any direction
+SolidWorks makes no feature and says nothing. Causes seen on the car body: the profile reaches
+beyond the face or body it should end at (any point of the outline over a gap or outside
+the target fails); the target surface lies a few hundredths of a millimetre below where
+it should be (0.02-0.08 mm); the outline lies exactly on an existing edge or split line
+of the body (inset it by 0.03 mm); kernel faults in the target. → `extrude_checked`
+lists every attempt and its reason (`attempts`); cast rays from points of the outline
+along the direction (`ray_cast`) to see where the target is missed; end it at a
+measured depth (`blind`) when the target is only a few hundredths off.
 
 ### Historical operation result after reconnect
 
@@ -66,7 +111,9 @@ acceptance. An owner lost before completion still requires OUTCOME_UNKNOWN recov
 Causes, in order of likelihood:
 1. **Wrong flags** (Boss vs Cut semantics). → Set `auto_flags=true`, or flip
    `direction_flip` / `offset_reverse` / `flip_start_offset` (see the flag table
-   in `patterns.md`). The tool already deleted the dead feature.
+   in `patterns.md`). The tool already deleted the dead feature. A server before
+   6.35 sent `up_to_surface`, `offset_from_surface` and `through_next` as other
+   end conditions: flags found with it may not hold now.
 2. **Reference ray missed** for `up_to_surface`/`offset_from_surface`. → Check
    `ref_face_ray` origin/direction; make the target face's body visible
    (`show_body`); widen `radius`. Confirm with `probe_ray` that the ray hits.
@@ -164,14 +211,52 @@ The `callable()`-on-COM antipattern, or calling a **property** as a method
 `list_features`/`list_open_documents` breakage; the built-in tools are fixed —
 this only bites in your own `execute_python`.
 
+### A loop over the features of a large part takes seconds or minutes
+Every COM read in `execute_python` is a cross-process call: about 4 ms on a large part outside
+a command scope, 0.3 ms inside, and the release of every COM object a script held costs the
+same (819 features: 3.6 s outside, 0.12 s inside). Since 6.44.0rc6 the script runs inside the
+scope and its fresh namespace is released there; a call with `command_in_progress=false`
+pays the 4 ms again. → For names, types, positions and ids of the top-level features
+`feature_index()` is faster still. A `typed(...)` wrapper costs one more call per object.
+The server's own walks (`list_features`, `delete_features`, `feature_health`, the delivery
+check) are fast since 6.44.0rc5.
+
+### Is SolidWorks frozen while a script runs?
+No. Inside the command scope (the default since 6.44.0rc6) SolidWorks answers window messages
+sooner than outside it (WM_NULL: median 0.2 ms against 3.5), draws a new feature within about
+0.1 s and handles the user's mouse wheel during the script (`tests/live_script_window.py`). One
+long COM call (a rebuild, a new feature) holds the window for its duration, in or out of the
+scope. → A face colour a script writes appears with the next redraw: `doc.GraphicsRedraw2()`.
+
 ### `get_document_info` / `list_open_documents` behave oddly
-Should be fixed in the current server. If not, you're on an old build — rebuild
-from `D:\Service\Solidworks-MCP`.
+Should be fixed in the current server. If not, you're on an old build — update
+the server checkout and reconnect the MCP server.
 
 ### Deleted a feature but its sketch is orphaned
 `delete_feature` without absorbing. → `delete_feature(name, delete_absorbed=true)`
-(explicitly removes the absorbed sketch; the SW `swDelete_Absorbed` flag alone
-leaves it orphaned on SW2026).
+or `delete_features(names)` (absorbed sketches go by default unless another feature
+uses them).
+
+### `healthy: true` but the tree has warnings
+Since 6.45 `healthy` is false while a warning is new to this server (`new_warnings`): a
+warning it reported before (`warning_count`, `warnings`) leaves it true. The first report of
+a part in a server process counts every problem as new (`first_report`). An `execute_python`
+answer carries `feature_health` when the feature count changed or the part rebuilt, and a
+failed script too while SolidWorks answers (`post_state: read`); after `post_state:
+unavailable`, a redefinition and before saving call `expert_tools` → `feature_health`.
+
+### `DELETE_CASCADE_REFUSED`
+Other features depend on what you named (`details.would_break`, each with
+`depends_on`). Nothing was changed. → Either name them too (the first recommended
+action does), or pass `allow_cascade=true` to delete only the named features and keep
+the dependents in the tree with errors (their bodies disappear; `broken` and
+`bodies_removed` in the answer). `dry_run=true` shows the plan without a call that
+could fail. Every deletion takes a checkpoint first: `undo` in the answer restores it.
+
+### `DELETE_UNEXPECTED_LOSS` / `DELETE_FAILED`
+SolidWorks removed a feature that was not planned, or kept a named one. The part was
+restored from the checkpoint of the call (`document_restored`). Check the names
+(`list_features`), then delete in smaller groups.
 
 ---
 
@@ -213,8 +298,12 @@ Coordinate tolerance (~0.01 mm) at rounded values. → Prefer ray selection
 
 ### A tool call hangs or silently does nothing
 A **modal dialog** may be blocking SolidWorks. → Call `get_environment_status`
-and inspect `modal_dialog`. A pre-existing or unknown dialog must be inspected
-and cleared by a human. Do not send generic Enter/Escape. For dimension creation,
+and inspect `modal_dialog`. What's Wrong is closed by the server itself (6.36,
+`closed_dialogs` in the next answer) or by `recover_environment` (6.37 also without a
+policy). A pre-existing or unknown dialog must be inspected
+and cleared by a human; a RUNNING answer names it in `solidworks.dialogs` (6.45). Opening
+is silent since 6.45, so "Rebuild / Don't rebuild" and "Open External Referenced
+documents" no longer stop `open_document`. Do not send generic Enter/Escape. For dimension creation,
 use the causally scoped process watchdog described in
 [`transactions-and-safety.md`](transactions-and-safety.md#ui-watchdog-and-recovery).
 
@@ -230,13 +319,32 @@ scoped watchdog only as recovery evidence, not as the normal dimensioning path.
 → Nothing to do: a tool call waits as long as its MCP client allows
 (`get_executor_status`: `client.transport`) and then answers `status: RUNNING`
 with an `operation_id`. Call `wait_operation(operation_id)` until it returns the
-original result. Do not retry and do not reconcile. Through the Claude desktop app
-bridge (`local-agent-mode-*`) a call waits at most 45 s: do not raise `wait_sec` or
+original result. Do not retry and do not reconcile. Kiro (`kiro`) and Claude Code
+(`claude-code`) wait up to 600 s per call (1200 s when asked), so most builds and
+exports return in one call. Through the Claude desktop app bridge
+(`local-agent-mode-*`) a call waits at most 45 s: do not raise `wait_sec` or
 `execution_timeout_sec` there, the bridge cuts a call at 60 s ("Request timed out")
-whatever the progress and restarts the MCP server. On this machine the server stays
-registered in the desktop app (the user's choice), so long builds and exports are
-always collected with `wait_operation`; a client named `claude-code` would wait up to
-10 minutes per call.
+whatever the progress and restarts the MCP server, so there long builds and exports
+are always collected with `wait_operation`.
+
+### `CAD_SESSION_BUSY` right after a script printed its last line
+The script is done but its operation is not: the server still reads the tree, its health
+and paints the kept colour rules (a minute or more with dozens of rules on a large part),
+while RUNNING answers show stage `execute_python` and may warn `NO_PROGRESS_OBSERVED`. →
+Keep calling `wait_operation` until it returns the result; the message of
+`CAD_SESSION_BUSY` names the operation in the way, how long it runs and since when it
+shows no progress.
+
+### A call runs for many minutes without progress (`stuck_suspected`)
+→ The RUNNING answer has `solidworks.responding` (does the main window answer) and
+`stuck_suspected: true` once neither progress nor CPU time (or the window) moved for 5
+minutes, or a dialog stayed unanswered that long (6.46.0rc50; car body: a broken-reference call
+held SolidWorks for 21 minutes). `expert_tools` →
+`restart_solidworks(force=true)` ends SolidWorks by PID outside the queue, answers the hung
+call `SOLIDWORKS_TERMINATED` (no quarantine), starts SolidWorks and opens the saved
+documents again with the newest checkpoint of each part; unsaved changes are lost. It
+answers `NOT_STUCK` with the numbers while the call still works: then keep calling
+`wait_operation`.
 
 ### "Request timed out", then `OUTCOME_UNKNOWN` / `MCP_OWNER_PROCESS_EXITED`
 → The client cut a long call and restarted the server while an operation ran; the
@@ -245,17 +353,24 @@ session is quarantined. Save or close user documents, then `expert_tools` →
 before the next edit; the orphaned operation is never replayed.
 
 ### `SOLIDWORKS_MEMORY_HIGH` warning, or a "critically low on committed memory" dialog
-→ SolidWorks keeps memory from every rebuild of a long session. Save, then run
-`expert_tools` → `restart_solidworks`. It does not reopen documents: the next
-tool call with `document_path` opens the part.
+→ SolidWorks keeps memory from every rebuild of a long session. Run
+`expert_tools` → `restart_solidworks(save_unsaved=true)`: it saves the open
+documents that have a file, restarts and opens them again (a document never saved
+needs `save_document` with a filepath first). Open documents hold memory as well
+(about 0.6 GB each for small parts on SW2026); since 6.45 the warning does not count them
+as growth and names them (`open_documents`): close the documents you do not need first.
+`expert_tools` → `server_memory` shows the memory of the MCP server process itself.
 `get_executor_status` shows `memory` without touching COM.
 
 ### `STALE_REVISION`
 → The program, its parameters, the features or the solids changed since the
 revision was read: another edit, a revert, a manual change. Turning the view,
 changing the display or reopening the part does not change it. Read
-`get_model_context` and repeat with its `revision`; `current_revision` in the
-error is the same value. With `document_dirty: true` the change is not saved:
+`get_model_context(document_path=...)` and repeat with its `revision`. The error of an
+edit or revert also carries it as `current_revision`; that of `observe_model`,
+`inspect_model`, `probe_model`, `compare_mesh`, `section_reference` and `export_model`
+does not, and its `recommended_actions` call `get_model_context` without the path: pass
+the path yourself when the part is not the active one. With `document_dirty: true` the change is not saved:
 ask the user whether to keep it (`expert_tools` → `save_document`, then
 `get_model_context`) or to drop it (close without saving).
 
@@ -264,6 +379,9 @@ ask the user whether to keep it (`expert_tools` → `save_document`, then
 (`auto_saved` in its answer). `DOCUMENT_DIRTY` remains for features changed by
 hand (`reason: FEATURE_INVENTORY_CHANGED`), a part without a program, and
 `export_model`: follow `recommended_actions` (save, then read the revision).
+A rebuild or a rollback alone sets the save flag too: `feature_health` with `rebuild` or
+`end_refs`, `AccessSelections` in a script. Since 6.37 the `feature_health` answer says so
+(`document_dirty`, `dirtied_by`); no feature changed, and `save_document` clears it.
 
 ### `NEAR_COINCIDENT_CUT` in analyze
 → A face of the named cutter stops `gap_mm` short of a parallel face of the body:
@@ -348,6 +466,13 @@ The restart refuses while unsaved documents are open and lists them.
 → Tooltips and shadows no longer count as dialogs. `expert_tools` →
 `get_environment_status` is never blocked and lists the real dialog in
 `modal_dialog.window_details`.
+
+### `MODAL_DIALOG_BLOCKING` with What's Wrong
+Since 6.36 this answer means What's Wrong was not alone (another dialog is open too) or
+`SOLIDWORKS_MCP_REBUILD_DIALOGS=1` is set: the server closes a lone What's Wrong before
+and after every call and turns "Show errors every rebuild" off while it works. → Follow
+the first recommended action (`recover_environment` with `dialog_policy`); the answer
+has `feature_health` with the errors the window listed.
 
 ### Vector trace follows a pale compression halo
 

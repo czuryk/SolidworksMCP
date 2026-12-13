@@ -74,15 +74,21 @@ class SwPlanes:
 # ============================================================================
 
 class SwEndConditions(IntEnum):
-    """Extrusion end conditions"""
+    """Extrusion end conditions (swEndConditions_e, values from swconst.tlb of SW2026).
+
+    Until 6.35 ThroughNext..OffsetFromSurface were shifted by one and ThroughAllBoth was 2:
+    an "up to surface" went to SolidWorks as "offset from surface" and an "offset from surface"
+    as "up to body". tests/test_constants.py compares every value with swconst.tlb.
+    """
     swEndCondBlind = 0
     swEndCondThroughAll = 1
-    swEndCondThroughAllBoth = 2
-    swEndCondThroughNext = 3
-    swEndCondUpToVertex = 4
-    swEndCondUpToSurface = 5
+    swEndCondThroughNext = 2
+    swEndCondUpToVertex = 3
+    swEndCondUpToSurface = 4
+    swEndCondOffsetFromSurface = 5
     swEndCondMidPlane = 6
-    swEndCondOffsetFromSurface = 7
+    swEndCondUpToBody = 7
+    swEndCondThroughAllBoth = 9
 
 
 # ============================================================================
@@ -99,7 +105,21 @@ class SwMateTypes(IntEnum):
     swMateDISTANCE = 5
     swMateANGLE = 6
     swMateLOCK = 16
-    swMateWIDTH = 18
+    swMateWIDTH = 11
+
+
+class SwDeleteSelectionOptions(IntEnum):
+    """IModelDocExtension.DeleteSelection2 options (swDeleteSelectionOptions_e of swconst.tlb).
+
+    Measured on SW2026 SP2.1 (6.36): with 0 a deleted body feature still takes every feature
+    that uses its body (mirrors, combines, fillets, extrudes up to it) along; only a sketch on
+    one of its faces (and the boss from it) is kept, broken. swDelete_Advanced deletes exactly
+    the selection and leaves the dependents in the tree with errors. Children is 1 and Absorbed
+    is 2: until 6.36 the code had them the other way round.
+    """
+    swDelete_Children = 1
+    swDelete_Absorbed = 2
+    swDelete_Advanced = 4
 
 
 # ============================================================================

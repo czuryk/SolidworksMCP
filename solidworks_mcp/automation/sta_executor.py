@@ -6,7 +6,10 @@ RUNNING and its result is collected later by operation_id. The owner retains
 the OS lease until the callback actually returns. The journal blocks the
 session only for a really unknown outcome: the owner process died, a native
 client was killed, a UI watchdog gave up, or a failed mutation could not
-confirm its rollback.
+confirm its rollback. An operation starts only once its RUNNING record is on
+disk: a journal that cannot record the start answers NOT_EXECUTED. A finished
+operation keeps its outcome when its final record cannot be written: the
+record waits in memory and is written between operations or before the next.
 """
 
 import asyncio
@@ -86,14 +89,22 @@ def rollback_unconfirmed(result):
     return error.get('document_restored') is False and started is True
 
 
-def snapshot(op):
+def snapshot(op, full=False):
+    """The state of an operation; full keeps all 30 output lines of a script (get_executor_status)."""
+    progress = progress_snapshot(op.progress)
+    if progress and progress.get('stdout_tail') and not full:
+        from .python_output import clip_tail
+        progress['stdout_tail'] = clip_tail(progress['stdout_tail'])
     return {'status': op.status, 'operation_id': op.id, 'tool': op.name,
             'elapsed_sec': round(time.time() - op.created_at, 1), 'stage': op.stage,
-            'progress': progress_snapshot(op.progress), 'next': 'wait_operation'}
+            'progress': progress, 'next': 'wait_operation'}
 
 
-def compact_progress(progress):
-    """The counters a caller reads in a RUNNING answer: phase, done of total, percent, ETA, stall."""
+def compact_progress(progress, tail=True):
+    """The counters a caller reads in a RUNNING answer: phase, done of total, percent, ETA, stall.
+
+    A running execute_python adds the last 5 output lines (at most 400 characters) and the line count.
+    """
     if not progress:
         return None
     result = {'phase': progress.get('phase'), 'completed': progress.get('completed'), 'total': progress.get('total'),
@@ -101,26 +112,72 @@ def compact_progress(progress):
               'warning': progress.get('warning')}
     if progress.get('component'):
         result['at'] = progress['component']
+    if tail and progress.get('stdout_tail'):
+        from .python_output import clip_tail
+        result['tail'] = clip_tail(progress['stdout_tail'])
+        result['lines'] = progress.get('stdout_lines')
     return {key: value for key, value in result.items() if value is not None}
 
 
-def running(op):
+STUCK_AFTER_SEC = 300.
+
+
+def running(op, solidworks=None):
     """Not an error: the caller stopped waiting, the operation did not stop.
 
-    About 300 bytes: every RUNNING answer lands in the caller's context, a long build can
-    produce several, and the full progress record is one get_executor_status away.
+    About 300 bytes (up to 400 more with the output tail of a script): every RUNNING answer lands
+    in the caller's context, a long build can produce several, and the full progress record is
+    one get_executor_status away. solidworks: COM-free facts of the
+    SolidWorks process read for this answer: a dialog in the way, whether the window answers.
     """
-    progress = compact_progress(progress_snapshot(op.progress))
+    snapshot_now = progress_snapshot(op.progress)
+    progress = compact_progress(snapshot_now)
+    elapsed = round(time.time() - op.created_at, 1)
     data = {'status': 'RUNNING', 'operation_id': op.id, 'tool': op.name,
-            'elapsed_sec': round(time.time() - op.created_at, 1), 'stage': op.stage}
+            'elapsed_sec': elapsed, 'stage': op.stage}
     if progress:
         if progress.get('phase') == op.stage:
             progress.pop('phase')
         if progress:
             data['progress'] = progress
+    if solidworks:
+        data['solidworks'] = solidworks
+        quiet = min((snapshot_now or {}).get('seconds_without_progress', 0.),
+                    (snapshot_now or {}).get('seconds_without_cpu', float('inf')))
+        no_progress = (snapshot_now or {}).get('seconds_without_progress', 0.)
+        cpu_quiet = (snapshot_now or {}).get('seconds_without_cpu')
+        if solidworks.get('dialogs'):
+            data['next_hint'] = ('A SolidWorks dialog holds the operation: a person answers it in SolidWorks '
+                                 '(get_environment_status names its buttons), then wait_operation again')
+            if elapsed > STUCK_AFTER_SEC and no_progress > STUCK_AFTER_SEC:
+                # R1 (live 13.12.2026): a dialog nobody answered for minutes is a hang the forced restart ends.
+                data['stuck_suspected'] = True
+                data['next_hint'] += (f'; unanswered for {round(no_progress)} s, expert_tools restart_solidworks with '
+                                      'force=true ends SolidWorks (unsaved changes are lost; saved documents open '
+                                      'again)')
+        elif (elapsed > STUCK_AFTER_SEC and quiet > STUCK_AFTER_SEC and
+              (solidworks.get('responding') is False or (cpu_quiet is not None and cpu_quiet > STUCK_AFTER_SEC))):
+            data['stuck_suspected'] = True
+            window = ', its window does not answer,' if solidworks.get('responding') is False else ''
+            data['next_hint'] = (f'SolidWorks has shown no progress{window} and used no CPU time for {round(quiet)} s: '
+                                 'expert_tools restart_solidworks with force=true ends it and starts it again '
+                                 '(unsaved changes are lost; saved documents open again)')
     data['next'] = 'wait_operation'
     return {'success': True, 'error_code': 0, 'error_name': 'swSuccess',
             'message': 'Still running: collect it with wait_operation(operation_id)', 'data': data}
+
+
+def describe_busy(op):
+    """' (tool, running N s, stage S, no progress for M s)' of the operation in the way; '' without one."""
+    if op is None:
+        return ''
+    parts = [str(op.name), 'running %d s' % round(time.time() - op.created_at)]
+    if op.stage and op.stage not in {'running', 'queued'}:
+        parts.append('stage ' + str(op.stage))
+    quiet = (progress_snapshot(op.progress) or {}).get('seconds_without_progress')
+    if isinstance(quiet, (int, float)) and quiet >= 60:
+        parts.append('no progress for %d s' % round(quiet))
+    return ' (' + ', '.join(parts) + ')'
 
 
 def busy(message, op=None):
@@ -149,6 +206,14 @@ class Operation:
     detached: bool = False
     # Recovery tooling: may run in a quarantined session and never replaces its journal.
     maintenance: bool = False
+    # How the views of the result travel (return_images of the call); wait_operation renders them the same way.
+    image_mode: str = ''
+    # R1: its SolidWorks was ended outside the queue (restart_solidworks force=true).
+    terminated: bool = False
+    # R1: force_reset answered it and freed the queue while its thread was still inside the call.
+    reset: bool = False
+    # The writer lease its thread holds while it runs (force_reset releases it for the next thread).
+    lease: object = None
 
 
 class StaExecutor:
@@ -169,6 +234,14 @@ class StaExecutor:
         self._thread = None
         self._startup_error = None
         self._closed = False
+        # Called before a RUNNING answer is built (the server samples the CPU of SolidWorks).
+        self.before_running = None
+        # R3: COM-free facts of the SolidWorks process for a RUNNING answer (dialogs, a window that answers).
+        self.running_facts = None
+        # The final record of a finished operation that could not be written (the journal still says RUNNING for
+        # it), and when the STA thread tries again between operations.
+        self._unwritten = None
+        self._unwritten_retry_at = 0.
 
     @staticmethod
     def _initialize_com():
@@ -191,6 +264,41 @@ class StaExecutor:
     def _write(self, record):
         atomic_json_write(self.state_path, record)
 
+    def _journal_failed(self, op, exc):
+        """Answer a request that never started: the journal could not be written before its callback (lock held)."""
+        op.status = 'NOT_EXECUTED'
+        op.stop_event.set()
+        op.result = failure('NOT_EXECUTED', 'Request was not executed: the session journal could not be written, so '
+                            'nothing reached SolidWorks. Repeat the call', operation_id=op.id, status=op.status,
+                            request_executed=False, reason='JOURNAL_WRITE_FAILED', journal_error=str(exc))
+        if not op.response.done():
+            op.response.set_result(op.result)
+
+    def _write_unwritten(self):
+        """Write the final record a failed write left in memory (session lease and lock held); raises if it fails.
+
+        A journal that moved on meanwhile (another process reconciled the RUNNING record) is left as it is.
+        """
+        record = self._unwritten
+        if record is None:
+            return
+        current = self._read()
+        if current.get('status') == 'RUNNING' and current.get('operation_id') == record.get('operation_id'):
+            self._write(record)
+        self._unwritten = None
+
+    def _retry_unwritten(self):
+        """Between operations, at most once a second: write the final record a failed write left in memory."""
+        if self._unwritten is None or time.monotonic() < self._unwritten_retry_at:
+            return
+        self._unwritten_retry_at = time.monotonic() + 1.
+        try:
+            with SessionLease(self.lease_path, recovery=True):
+                with self._lock:
+                    self._write_unwritten()
+        except Exception:
+            pass  # Another process holds the lease, or the write failed again: the next idle second tries again.
+
     def submit(self, name, arguments, callback, deadline=1800, *, recovery_id='', detached=False,
                maintenance=False):
         """Queue one operation. deadline is a runtime hint for watchdogs, not a cancellation."""
@@ -203,8 +311,8 @@ class StaExecutor:
             if self._active and self._active.status == 'OUTCOME_UNKNOWN':
                 raise SessionQuarantined('An abandoned operation has not returned')
             if self._active and self._active.detached:
-                raise busy('Another operation is still running; collect it with wait_operation '
-                           'before the next CAD call', self._active)
+                raise busy('Another operation is still running' + describe_busy(self._active) +
+                           '; collect it with wait_operation before the next CAD call', self._active)
             if sum(j.status == 'QUEUED' for j in self._jobs.values()) >= self.max_pending:
                 raise SessionBusy('CAD queue is full')
             op = Operation(name, copy.deepcopy(arguments), callback, deadline,
@@ -217,10 +325,94 @@ class StaExecutor:
                     del self._jobs[key]
             self._jobs[op.id] = op
             if self._thread is None:
-                self._thread = threading.Thread(target=self._run, name='SolidWorks-STA', daemon=True)
+                self._thread = threading.Thread(target=self._run, args=(self._queue,), name='SolidWorks-STA',
+                                                daemon=True)
                 self._thread.start()
             self._queue.put(op)
             return op
+
+    def active_facts(self):
+        """R1: how long the running operation has gone without progress; None when nothing runs."""
+        with self._lock:
+            op = self._active
+            if op is None:
+                return None
+            progress = progress_snapshot(op.progress) or {}
+            elapsed = round(time.time() - op.created_at, 1)
+            return {'operation_id': op.id, 'tool': op.name, 'status': op.status, 'stage': op.stage,
+                    'elapsed_sec': elapsed,
+                    'seconds_without_progress': progress.get('seconds_without_progress', elapsed),
+                    'seconds_without_cpu': progress.get('seconds_without_cpu'),
+                    'solidworks_processes': copy.deepcopy((op.record or {}).get('solidworks_processes')),
+                    'document_hint': (op.record or {}).get('document_hint')}
+
+    def force_reset(self, reason='SOLIDWORKS_TERMINATED', join_sec=15.):
+        """R1: the SolidWorks of the running operation was ended outside the queue; free the queue for the next call.
+
+        The operation is marked terminated. A COM call into an ended server usually returns within seconds; the
+        operation then finishes on its own thread as TERMINATED. When it does not return within join_sec, it is
+        answered here (TERMINATED: its SolidWorks is gone, so nothing it started can still change a document), the
+        lease its thread holds is released, the requests queued behind it are withdrawn and the next call starts a
+        new STA thread; the old thread ends when its call returns, and its late result is dropped.
+        """
+        with self._lock:
+            op = self._active
+            if op is None:
+                return {'operation_id': None, 'returned': None}
+            op.terminated = True
+            op.stop_event.set()
+        deadline = time.monotonic() + max(0., float(join_sec))
+        while time.monotonic() < deadline:
+            with self._lock:
+                if op.response.done() and self._active is not op:
+                    return {'operation_id': op.id, 'returned': True, 'status': op.status}
+            time.sleep(.05)
+        withdrawn = []
+        with self._lock:
+            if op.response.done() and self._active is not op:
+                return {'operation_id': op.id, 'returned': True, 'status': op.status}
+            op.reset = True
+            op.status = 'TERMINATED'
+            op.stage = 'terminated'
+            if op.record:
+                op.record.update(status='TERMINATED', reason=reason, terminated_at=time.time())
+                try:
+                    self._write(op.record)
+                except Exception as exc:
+                    op.record['journal_error'] = str(exc)
+            op.result = failure('SOLIDWORKS_TERMINATED', 'SolidWorks was ended while this operation ran; its '
+                                'unsaved changes are lost', operation_id=op.id, reason=reason, worker_returned=False)
+            if not op.response.done():
+                op.response.set_result(op.result)
+            lease, op.lease = op.lease, None
+            old_queue = self._queue
+            while True:
+                try:
+                    waiting = old_queue.get_nowait()
+                except queue.Empty:
+                    break
+                old_queue.task_done()
+                if waiting is None or waiting.status != 'QUEUED':
+                    continue
+                waiting.status = 'NOT_EXECUTED'
+                waiting.stop_event.set()
+                waiting.result = failure('NOT_EXECUTED', 'Request was not executed: SolidWorks was ended while '
+                                         'another operation ran; repeat it', operation_id=waiting.id,
+                                         request_executed=False)
+                if not waiting.response.done():
+                    waiting.response.set_result(waiting.result)
+                withdrawn.append(waiting.id)
+            # The old thread leaves its loop when its call returns.
+            old_queue.put(None)
+            self._queue = queue.Queue()
+            self._thread = None
+            self._active = None
+        if lease is not None:
+            try:
+                lease.close()
+            except Exception:
+                pass
+        return {'operation_id': op.id, 'returned': False, 'status': 'TERMINATED', 'withdrawn': withdrawn}
 
     async def wait(self, op, wait_sec=None, *, withdraw_queued=True):
         """Wait a bounded time for the result; a started operation is never affected."""
@@ -236,13 +428,24 @@ class StaExecutor:
         try:
             await asyncio.wait_for(finished.wait(), wait_sec)
         except asyncio.TimeoutError:
-            return self.release_waiter(op, withdraw_queued)
+            if self.before_running is not None:
+                try:
+                    self.before_running()
+                except Exception:
+                    pass
+            facts = None
+            if self.running_facts is not None:
+                try:
+                    facts = self.running_facts()
+                except Exception:
+                    facts = None
+            return self.release_waiter(op, withdraw_queued, facts)
         except asyncio.CancelledError:
             self.release_waiter(op, withdraw_queued)
             raise
         return op.response.result()
 
-    def release_waiter(self, op, withdraw_queued=True):
+    def release_waiter(self, op, withdraw_queued=True, facts=None):
         """The caller stops waiting: withdraw a request that never started, keep a started one."""
         with self._lock:
             if op.response.done():
@@ -252,14 +455,14 @@ class StaExecutor:
                 op.stop_event.set()
                 blocker = self._active if self._active is not op else None
                 op.result = failure(
-                    'CAD_SESSION_BUSY', 'Request was not executed: another operation is still running. '
-                    'Collect it with wait_operation, then repeat this call',
+                    'CAD_SESSION_BUSY', 'Request was not executed: another operation is still running'
+                    + describe_busy(blocker) + '. Collect it with wait_operation, then repeat this call',
                     **({**snapshot(blocker), 'request_executed': False} if blocker
                        else {'request_executed': False}))
                 op.response.set_result(op.result)
                 return op.result
             op.detached = True
-            return running(op)
+            return running(op, facts)
 
     def find(self, operation_id):
         with self._lock:
@@ -333,6 +536,11 @@ class StaExecutor:
                 journal = self._read()
             except SessionQuarantined as exc:
                 journal = {'status': 'JOURNAL_UNREADABLE', 'error': str(exc)}
+            unwritten = self._unwritten
+            if (unwritten is not None and journal.get('status') == 'RUNNING' and
+                    journal.get('operation_id') == unwritten.get('operation_id')):
+                # That operation finished here; its RUNNING record on disk waits for the final one.
+                journal = {**unwritten, 'unwritten': True}
             state = journal.get('status')
             owner_alive = self._owner_alive(journal) if state == 'RUNNING' else None
             # RUNNING with a live owner is ordinary work; with a dead owner it is an orphan.
@@ -353,11 +561,13 @@ class StaExecutor:
                         'then': {'tool': 'reconcile_session',
                                  'arguments': {'operation_id': journal.get('operation_id')}}}
             if self._active is not None:
-                result['active'] = snapshot(self._active)
+                result['active'] = snapshot(self._active, full=True)
             if operation_id:
                 op = self._jobs.get(operation_id)
                 if op:
-                    result['operation'] = {**snapshot(op), 'result_available': op.result is not None,
+                    # All 30 output lines once: the running operation already shows them under active.
+                    result['operation'] = {**snapshot(op, full=op is not self._active),
+                                           'result_available': op.result is not None,
                                            'result_summary': summary(op.result) if op.result else None}
                     if op.result is not None:
                         del result['operation']['next']
@@ -404,33 +614,52 @@ class StaExecutor:
         return True
 
     def _execute(self, op):
-        with SessionLease(self.lease_path, recovery=bool(op.recovery_id) or op.maintenance):
+        # Until the final record a failed write left in memory is written, the journal says RUNNING for a finished
+        # operation of this process: the lease does not refuse for that, the check is made once it is written.
+        unwritten = self._unwritten is not None
+        with SessionLease(self.lease_path, recovery=bool(op.recovery_id) or op.maintenance or unwritten) as lease:
             with self._lock:
                 if op.status != 'QUEUED':
                     return
+                try:
+                    self._write_unwritten()
+                except SessionQuarantined:
+                    raise
+                except Exception as exc:
+                    self._journal_failed(op, exc)
+                    return
                 previous = self._read()
+                if unwritten and not (op.recovery_id or op.maintenance) and previous.get('status') in UNRESOLVED:
+                    raise SessionQuarantined('Previous CAD outcome is unresolved; use reconcile_session')
                 restarted = self._recovery_allowed(previous, op) if op.recovery_id else False
                 # The unresolved record must survive maintenance: reconcile_session verifies against it.
                 keep_journal = op.maintenance and previous.get('status') in UNRESOLVED
                 identity = self.identity_provider()
+                record = {'operation_id': op.id, 'tool': op.name, 'status': 'RUNNING',
+                          'owner_pid': OWN_PROCESS['pid'],
+                          'owner_started_at': OWN_PROCESS['created_at'],
+                          'started_at': time.time(),
+                          'solidworks_processes': identity,
+                          'arguments_sha256': hashlib.sha256(json.dumps(
+                              op.arguments, sort_keys=True, default=str).encode()).hexdigest(),
+                          'document_hint': op.arguments.get('document_path') or
+                                           op.arguments.get('output_path') or op.arguments.get('filepath')}
+                if op.recovery_id:
+                    record['reconciles'] = op.recovery_id
+                if not keep_journal:
+                    try:
+                        self._write(record)
+                    except Exception as exc:
+                        # The journal still holds the previous record and the callback never ran: nothing reached
+                        # SolidWorks, so the request is not executed and the session is not quarantined.
+                        self._journal_failed(op, exc)
+                        return
+                # The operation counts as started only once its RUNNING record is on disk.
+                op.lease = lease
                 op.status = 'RUNNING'
                 op.stage = 'running'
                 self._active = op
-                op.record = {'operation_id': op.id, 'tool': op.name, 'status': 'RUNNING',
-                             'owner_pid': OWN_PROCESS['pid'],
-                             'owner_started_at': OWN_PROCESS['created_at'],
-                             'started_at': time.time(),
-                             'solidworks_processes': identity,
-                             'arguments_sha256': hashlib.sha256(json.dumps(
-                                 op.arguments, sort_keys=True, default=str).encode()).hexdigest(),
-                             'document_hint': op.arguments.get('document_path') or
-                                              op.arguments.get('output_path') or op.arguments.get('filepath')}
-                if op.recovery_id:
-                    op.record['reconciles'] = op.recovery_id
-                if keep_journal:
-                    op.record = {}
-                else:
-                    self._write(op.record)
+                op.record = {} if keep_journal else record
             try:
                 result = op.callback(restarted) if op.recovery_id else op.callback()
                 if not isinstance(result, dict):
@@ -438,8 +667,18 @@ class StaExecutor:
             except BaseException as exc:
                 result = failure('EXECUTOR_CALLBACK_FAILED', str(exc))
             with self._lock:
+                op.lease = None
+                if op.reset:
+                    # force_reset answered this operation and another thread may already write the journal.
+                    return
                 unknown_native = bool((result.get('data') or {}).get('native_outcome_unknown'))
-                if unknown_native:
+                if op.terminated:
+                    # R1: its SolidWorks was ended; the outcome is known (nothing unsaved survived).
+                    op.status = 'TERMINATED'
+                    result = failure('SOLIDWORKS_TERMINATED', 'SolidWorks was ended while this operation ran; its '
+                                     'unsaved changes are lost', operation_id=op.id, worker_returned=True,
+                                     original_result=summary(result))
+                elif unknown_native:
                     op.status = 'OUTCOME_UNKNOWN'
                     op.record.update(native_outcome_unknown=True, quarantined_at=time.time())
                     result = failure('OUTCOME_UNKNOWN', 'Native client ended without proving the COM call stopped',
@@ -457,12 +696,23 @@ class StaExecutor:
                     # A returned callback is a known outcome, however long it took.
                     op.status = 'RECONCILED' if op.recovery_id else 'COMPLETED'
                 op.stage = 'finished'
+                journal_error = None
                 if not keep_journal:
                     op.record.update(status=op.status, returned_at=time.time(), result_summary=summary(result))
-                    self._write(op.record)
+                    try:
+                        self._write(op.record)
+                    except Exception as exc:
+                        # The callback returned: its outcome stands. The journal on disk still says RUNNING for it;
+                        # the final record is written between operations, or before the next one at the latest.
+                        journal_error = str(exc)
+                        self._unwritten = dict(op.record)
+                        self._unwritten_retry_at = time.monotonic() + 1.
                 op.result = result
                 executor = {'operation_id': op.id, 'status': op.status}
-                progress = compact_progress(progress_snapshot(op.progress))
+                if journal_error:
+                    executor['journal_error'] = journal_error
+                # The final answer carries the whole output: no tail here.
+                progress = compact_progress(progress_snapshot(op.progress), tail=False)
                 if progress:
                     executor['progress'] = progress
                 result.setdefault('data', {})['executor'] = executor
@@ -484,7 +734,9 @@ class StaExecutor:
                 if not op.response.done():
                     op.response.set_result(result)
 
-    def _run(self):
+    def _run(self, work=None):
+        # Each STA thread serves its own queue: force_reset gives the next thread a new one.
+        work = work if work is not None else self._queue
         initialized = False
         try:
             try:
@@ -494,8 +746,9 @@ class StaExecutor:
                 self._startup_error = str(exc)
             while True:
                 try:
-                    op = self._queue.get(timeout=.05)
+                    op = work.get(timeout=.05)
                 except queue.Empty:
+                    self._retry_unwritten()
                     if initialized:
                         self.pump()
                     continue
@@ -528,7 +781,7 @@ class StaExecutor:
                     with self._lock:
                         if self._active is op:
                             self._active = None
-                    self._queue.task_done()
+                    work.task_done()
                 if initialized:
                     self.pump()
         finally:

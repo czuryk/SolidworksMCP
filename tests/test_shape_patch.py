@@ -1,6 +1,7 @@
 """Editing the embedded program by exact replacements."""
 import hashlib
 import json
+import os
 import tempfile
 import unittest
 from contextlib import ExitStack
@@ -13,6 +14,11 @@ from solidworks_mcp.automation.shape_service import edited_program
 from solidworks_mcp.shape_program import ProgramError, apply_patch, changed_line_count, run_program
 from solidworks_mcp.shape_tools import SHAPE_TOOLS
 from solidworks_mcp.tool_registry import dispatch_new_tool
+
+# Tests never restart SolidWorks: an edit or create here runs the memory guard of shape builds
+# (shape_service.prepare_build_memory) on a real SolidWorksAutomation, the guard reads the real SolidWorks process,
+# and with SolidWorks above 10 GB the full suite restarted it (13.12.2026; test_memory_documents.SuiteRestartTests).
+os.environ['SOLIDWORKS_MCP_AUTO_RESTART_ABOVE_GB'] = 'off'
 
 MODULE = 'solidworks_mcp.automation.shape_service.'
 FIXTURE = (Path(__file__).parent / 'fixtures' / 'parametric_assembly.py').read_text(encoding='utf-8')

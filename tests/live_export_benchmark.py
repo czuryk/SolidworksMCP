@@ -3,7 +3,6 @@
 import argparse
 import hashlib
 import json
-import os
 import shutil
 import statistics
 import time
@@ -21,8 +20,7 @@ async def acceptance(run,args):
     path=run.output/'Benchmark_Eiffel.SLDPRT'
     shutil.copyfile(source,path)
     run.report.update(control_sha256=original_hash,control_revision=manifest['source']['revision'],
-                      mode=args.mode,reader=args.reader,export_settings={'deviation_mm':.02,'mesh_cleanup':'none'})
-    os.environ['SOLIDWORKS_MCP_TESSELLATION_READER']=args.reader
+                      mode=args.mode,export_settings={'deviation_mm':.02,'mesh_cleanup':'none'})
     context=await run.context(path)
     baseline=await run.inspect(path,context['revision'])
     if args.mode=='after-edits':
@@ -49,7 +47,10 @@ async def acceptance(run,args):
         durations.append(time.perf_counter()-started)
         actual=json.loads((target/'manifest.json').read_text(encoding='utf-8'))
         stl=next(item for item in actual['files'] if item['kind']=='stl')
-        assert stl['tessellation']['facet_count']==186152,stl['tessellation']
+        # SolidWorks triangulates on its own: 185,344 facets from the 3MF at 0.02 mm and 10 degrees on
+        # SW2026 SP2.1 (the removed ITessellation reader gave 186,152).
+        assert stl['tessellation']['backend']=='solidworks_native_stl',stl['tessellation']
+        assert stl['tessellation']['facet_count']>0,stl['tessellation']
         assert not stl['inspection']['repair_performed']
         assert actual['acceptance']['native_kernel']=='PASS' and actual['acceptance']['mesh_structure']=='PASS'
         assert actual['source']['sha256']==original_hash
@@ -73,7 +74,6 @@ if __name__=='__main__':
     parser.add_argument('--mode',choices=['fresh','repeated','after-edits'],default='repeated')
     parser.add_argument('--runs',type=int,default=10)
     parser.add_argument('--edit-cycles',type=int,default=5)
-    parser.add_argument('--reader',choices=['compat','bound'],default='compat')
     args=parser.parse_args()
     if args.runs<1 or args.edit_cycles<5:parser.error('Use at least one export and five edit cycles')
     run_script(acceptance,args)

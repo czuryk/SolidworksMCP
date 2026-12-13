@@ -18,7 +18,7 @@ import time
 from pathlib import Path
 
 from ..shape_program import ProgramError
-from .com_utils import com_get, typed
+from .com_utils import com_get
 from .runtime import atomic_json_write
 
 # 2: extents are robust_bbox (GetExtremePoint checked against the tessellation), not GetExtremePoint alone.
@@ -49,13 +49,11 @@ def body_fingerprint(automation, body, bbox):
 
 
 def feature_issues(automation, doc):
-    """Every feature of the tree that reports an error or a warning, in tree order."""
-    issues = []
-    for feature in automation._walk_features(doc):
-        code, warning = typed(feature, 'IFeature').GetErrorCode2()
-        if code:
-            issues.append({'feature': str(com_get(feature, 'Name')), 'code': code, 'warning': bool(warning)})
-    return issues
+    """Every feature of the tree that reports an error or a warning, in tree order, once each (an absorbed sketch
+    comes twice in the walk: at the top and under the feature that absorbed it)."""
+    from .feature_index import first_of_each, tree_entries
+    return [{'feature': entry.name, 'code': entry.error[0], 'warning': entry.error[1]}
+            for entry in first_of_each(tree_entries(automation, doc, errors=True)) if entry.error[0]]
 
 
 def delivery_check(automation, doc, document_path, record, revision, configuration, bodies, progress=None):

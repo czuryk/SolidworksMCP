@@ -76,7 +76,9 @@ class ToolLifecycleTests(unittest.TestCase):
         self.assertIn('memory', public['get_executor_status'].description)
         self.assertIn('reference 3D mesh', public['compare_mesh'].description)
         self.assertIn('COM-free', public['probe_reference'].description)
-        self.assertEqual(len(public), 16)   # probe_reference joined the main tools (6.32.0)
+        self.assertIn('diff_reference', public['probe_model'].description)
+        self.assertIn('closed one is opened', public['probe_model'].inputSchema['properties']['document_path']['description'])
+        self.assertEqual(len(public), 17)   # probe_reference joined the main tools (6.32.0), probe_model (6.42.0)
 
     def test_lookup_matches_python_argument_kinds_and_defaults(self):
         for name, text in API['constructors'].items():

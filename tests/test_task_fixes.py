@@ -306,7 +306,7 @@ class DeliveryCacheTests(unittest.TestCase):
             bodies = {'A': SimpleNamespace(name='A'), 'B': SimpleNamespace(name='B')}
             checked = []
             automation = SimpleNamespace(_body_mass_props=lambda body, unit: {'volume_exact': 1., 'surface_area': 6.},
-                                         _walk_features=lambda doc: [])
+                                         _walk_features=lambda doc, include_sub=True: [])
             box_ = {'min': [0., 0, 0], 'max': [1., 1, 1]}
             extent = {'method': 'GetExtremePoint+tessellation', 'uncertainty_mm': .005, 'disagreements': [],
                       'points': {'min': [[0, 0, 0]] * 3, 'max': [[1, 1, 1]] * 3}}

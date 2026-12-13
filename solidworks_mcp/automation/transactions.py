@@ -23,7 +23,7 @@ import win32com.client
 from ..constants import SwErrors, SwSaveAsOptions
 from .. import __version__ as MCP_VERSION
 from .com_utils import (com_get, detect_modal_dialog, get_typed_module,
-                        out_i4, null_dispatch)
+                        out_i4, null_dispatch, read_scope)
 from .runtime import atomic_json_write, default_state_dir
 
 
@@ -64,15 +64,12 @@ class TransactionOperations:
             raise ValueError("max_elapsed_sec must be non-negative")
         return time.monotonic() - started >= limit
 
-    def _walk_features_tx(self, doc):
-        result = []
-        feat = com_get(doc, "FirstFeature", default=None)
-        guard = 0
-        while feat is not None and guard < 10000:
-            guard += 1
-            result.append(feat)
-            feat = com_get(feat, "GetNextFeature", default=None)
-        return result
+    def _walk_features_tx(self, doc, keep=False):
+        """[(name, type, feature)] of the top-level features, at most 10000 (feature_index.tree_entries); feature is
+        the COM object only with keep (drop the list inside a read_scope), else None."""
+        from .feature_index import tree_entries
+        return [(entry.name, entry.type or "?", entry.feature)
+                for entry in tree_entries(self, doc, include_sub=False, keep=keep)[:10000]]
 
     def _persist_reference(self, doc, obj):
         try:
@@ -92,15 +89,15 @@ class TransactionOperations:
         opt-in for diagnostics only: GetPersistReference3 can block indefinitely
         on a dirty SW2026 document after an interrupted feature operation.
         """
-        features = []
-        for index, feat in enumerate(self._walk_features_tx(doc)):
-            features.append({
-                "index": index,
-                "name": str(com_get(feat, "Name", default="?")),
-                "type": str(com_get(feat, "GetTypeName2", default="?")),
-                "persistent_id": (self._persist_reference(doc, feat)
-                                  if include_persistent_ids else None),
-            })
+        if include_persistent_ids:
+            # The COM objects are kept for GetPersistReference3 and released inside the command scope.
+            with read_scope(self):
+                features = [{"index": index, "name": name, "type": kind,
+                             "persistent_id": self._persist_reference(doc, feat)}
+                            for index, (name, kind, feat) in enumerate(self._walk_features_tx(doc, keep=True))]
+        else:
+            features = [{"index": index, "name": name, "type": kind, "persistent_id": None}
+                        for index, (name, kind, _) in enumerate(self._walk_features_tx(doc))]
         bodies = []
         try:
             for body in doc.GetBodies2(0, False) or []:
@@ -670,7 +667,10 @@ class TransactionOperations:
                 "version": 3, "modes": ["analyze", "create", "edit"],
                 "constructors": ["sectioned_solid", "tube", "variable_tube", "dome", "revolve",
                                  "ellipsoid", "rounded_prism", "combine", "mirror", "surface_patch", "surface_panel",
-                                 "frame", "place", "anchored_extrude"],
+                                 "frame", "place", "anchored_extrude", "plane", "outline", "curve", "surface_curve",
+                                 "face", "extrude", "boundary_surface", "loft_surface", "planar_surface",
+                                 "offset_surface", "knit", "thicken", "cut_with_surface", "split_region",
+                                 "trim_sheet", "recess", "inlay", "raised_strip", "facet", "groove"],
                 "anchors": ["surface_point_declared_family", "path_point", "path_tangent", "face_anchor_native_ray_intersection"],
                 "surface_patch": "native_offset_thicken_clipped_by_explicit_mask; host preserved",
                 "boolean_operations": ["union", "difference", "intersection"],
@@ -745,15 +745,33 @@ class TransactionOperations:
         })
 
     def recover_environment(self, retry_operation: Dict[str, Any] = None,
-                            max_retries: int = 1) -> Dict:
+                            max_retries: int = 1,
+                            dialog_policy: Dict[str, str] = None) -> Dict:
         max_retries = max(0, min(int(max_retries), 1))
+        policy = dict(dialog_policy or {})
+        if any((key, value) != ("rebuild_error", "close") for key, value in policy.items()):
+            return self._error(
+                "INVALID_ARGUMENT",
+                'dialog_policy accepts only {"rebuild_error": "close"}: other dialogs are '
+                "answered in SolidWorks by a person")
         actions = []
+        closed_dialogs = []
         ui = detect_modal_dialog()
         if ui.get("modal"):
+            closed_dialogs, ui = self._close_rebuild_error_dialogs(ui, policy)
+            if any(item.get("resolved") for item in closed_dialogs):
+                actions.append("rebuild_error_dialog_closed")
+        if ui.get("modal"):
+            blocking = [d for d in ui.get("window_details", []) if d.get("blocking")]
+            only_rebuild = bool(blocking) and all(d.get("classification") == "rebuild_error" for d in blocking)
             return self._error(
                 "MODAL_DIALOG_BLOCKING",
-                "Recovery stopped because a dialog requires explicit policy",
-                details={"ui": ui, "actions": actions})
+                "Recovery stopped because a dialog is open"
+                + (": What's Wrong closes with dialog_policy={\"rebuild_error\": \"close\"}"
+                   if only_rebuild and not policy else
+                   "; it must be answered in SolidWorks by a person" if not only_rebuild else ""),
+                details={"ui": ui, "actions": actions,
+                         **({"closed_dialogs": closed_dialogs} if closed_dialogs else {})})
         doc, err = self.get_active_doc()
         if err:
             return err
@@ -770,14 +788,37 @@ class TransactionOperations:
             pass
         freeze = self.ensure_features_not_frozen(doc)
         actions.append("freeze_bar_checked")
+        health = None
+        closed_dialogs = [item for item in closed_dialogs if item.get("resolved")]
+        if closed_dialogs:
+            # What the closed dialog listed, read from the tree (A4).
+            try:
+                from .feature_health import feature_health, summary
+                health = summary(feature_health(self, doc))
+            except Exception as exc:
+                logger.info("Feature health after the What's Wrong dialog unavailable: %s", exc)
         retried = None
         if retry_operation and max_retries:
             retried = self._call_operation(retry_operation.get("op", ""),
                                            retry_operation.get("args", {}))
-        return self._result(True, "Environment recovery completed",
+        return self._result(True, "Environment recovery completed"
+                            + (" (What's Wrong closed)" if closed_dialogs else ""),
                             SwErrors.swSuccess,
                             {"state": "UI_RECOVERED", "actions": actions,
-                             "freeze_bar": freeze, "retry": retried})
+                             "freeze_bar": freeze, "retry": retried,
+                             **({"closed_dialogs": closed_dialogs} if closed_dialogs else {}),
+                             **({"feature_health": health} if health else {})})
+
+    def _close_rebuild_error_dialogs(self, ui, policy):
+        """Close What's Wrong when it is all that blocks; (closed dialogs, UI state afterwards).
+
+        Without a policy it is closed as the preflight of every call closes it (not with
+        SOLIDWORKS_MCP_REBUILD_DIALOGS=1 or a disabled main frame); dialog_policy
+        {"rebuild_error": "close"} closes it in those cases too. Any other blocking window
+        leaves everything as it is: only a person answers an unknown dialog.
+        """
+        from .rebuild_dialogs import close_whats_wrong
+        return close_whats_wrong(ui, automatic=policy.get("rebuild_error") != "close")
 
     def sync_model_graph(self, graph_id: str, nodes: List[Dict[str, Any]],
                          mode: str = "apply", invariants=None,

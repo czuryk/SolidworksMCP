@@ -10,19 +10,21 @@ commit or a complete rollback.
 ## Contents
 
 1. [Common mutation envelope](#common-mutation-envelope)
-2. [Unsaved-document guard](#unsaved-document-guard)
-3. [Budgets and stop-loss](#budgets-and-stop-loss)
-4. [Run a transaction](#run-a-transaction)
-5. [Execute a CAD plan](#execute-a-cad-plan)
-6. [Create a parametric sketch](#create-a-parametric-sketch)
-7. [Analyze degrees of freedom](#analyze-degrees-of-freedom)
-8. [Batch dimensions without Modify dialogs](#batch-dimensions-without-modify-dialogs)
-9. [UI watchdog and recovery](#ui-watchdog-and-recovery)
-10. [Limitations and known issues](#limitations-and-known-issues)
+2. [Checkpoints of a part](#checkpoints-of-a-part)
+3. [Unsaved-document guard](#unsaved-document-guard)
+4. [Budgets and stop-loss](#budgets-and-stop-loss)
+5. [Run a transaction](#run-a-transaction)
+6. [Execute a CAD plan](#execute-a-cad-plan)
+7. [Create a parametric sketch](#create-a-parametric-sketch)
+8. [Analyze degrees of freedom](#analyze-degrees-of-freedom)
+9. [Batch dimensions without Modify dialogs](#batch-dimensions-without-modify-dialogs)
+10. [UI watchdog and recovery](#ui-watchdog-and-recovery)
+11. [Limitations and known issues](#limitations-and-known-issues)
 
 ## Common mutation envelope
 
-Raw `execute_python` is not a transaction. Since 6.18.0 its failures retain
+Raw `execute_python` is not a transaction; `checkpoint=true` gives it a way back
+(next section). Since 6.18.0 its failures retain
 stdout/stderr/traceback and classify Python errors separately from COM HRESULTs.
 Read `data.error.details.script_state`: `PARTIAL_EFFECTS_POSSIBLE` means the
 script started; it is not proof of rollback. No post-failure CAD probe or
@@ -68,6 +70,30 @@ whose document is back at the exact saved state it started from (after
 `mode="revert"`). An identical edit that failed is answered from its receipt
 with "Not executed again"; a new key makes it a new attempt. get_request_status
 is COM-free; never bypass a RUNNING/unknown receipt by guessing a new key.
+
+## Checkpoints of a part
+
+Expert tools since 6.35, for expert and raw edits of a saved part; a shape program
+has `mode="revert"` and `run_transaction` its own `checkpoint`.
+
+| Call | What it does |
+|---|---|
+| `create_checkpoint(label, document_path)` | Copies the part (active, or `document_path` activated or opened): the saved bytes (`method: saved_native_bytes`), or a silent SaveAs copy when it has unsaved changes (`save_as_copy`, `unsaved_changes_included: true`). The document keeps its path and dirty flag. Answers `checkpoint_id`, `sha256`, `features`, `bodies` and the restore call |
+| `list_checkpoints(document_path)` | The checkpoints of the part, newest first: id, label, time, method, size, feature and body counts. The last 10 per part are kept (`keep_last`) |
+| `restore_checkpoint(checkpoint_id, discard_unsaved)` | Refuses a part with unsaved changes (`DOCUMENT_DIRTY`) unless `discard_unsaved=true`; copies the current file to a checkpoint "before restore of <id>" (`replaced_state_checkpoint_id`), closes the part, copies the checkpoint over it, opens it and returns its `revision`, `features` and `bodies`. A failed restore puts the replaced state back (`document_restored`) |
+| `execute_python(code, checkpoint=true)` | Makes a checkpoint first; without one the script does not run. The answer has `data.checkpoint`; a failed script names `restore_checkpoint(checkpoint_id, discard_unsaved=true)` first in `recommended_actions`, which drops its partial edits and keeps everything the part had before it |
+
+`delete_features` takes a checkpoint of its own before it deletes and answers with an
+`undo` call (6.36).
+
+The store is `%LOCALAPPDATA%\SolidworksMCP\checkpoints\<part>-<hash of its path>\`
+(`<id>.SLDPRT` with a `solidworks-mcp/checkpoint/v1` manifest); the sha256 is checked
+before a restore (`CHECKPOINT_CORRUPT`). Live on SW2026 SP2.1: 53 ms for a small saved
+part, 260 ms for a 21 MB part, 343 ms with unsaved changes; a restore 1.3 s. Other
+codes: `DOCUMENT_UNSAVED` (never saved), `PART_REQUIRED`, `CHECKPOINT_FAILED`,
+`CHECKPOINT_NOT_FOUND`, `RESTORE_FAILED` (for example an open assembly keeps the part
+loaded: close it first). A checkpoint covers the part file only, not the files it
+references or writes.
 
 ## Unsaved-document guard
 
@@ -275,6 +301,15 @@ creates all dimensions, rebuilds once, and restores the exact previous user
 preference in `finally`. Verify returned dimension values and driven/driving
 state. Preference restoration is an acceptance invariant, not cleanup trivia.
 
+**System options journal (6.34.0).** Export options the server changes for one
+operation (STL, 3MF, coloured STEP) are written with their original values to
+`%LOCALAPPDATA%\SolidworksMCP\preference-journal\` before the first change and
+restored afterwards, each only while it still holds the server's value (a change
+the user made meanwhile is kept). A journal of a server process that was killed is
+replayed before options change again and on connect (`preference_recovery` in the
+connect answer, with `command_in_progress_released` for a CommandInProgress count
+left behind). A script that changes system options restores them itself.
+
 ## UI watchdog and recovery
 
 In 6.13, raw Python jobs use the shared STA executor and can attach a
@@ -298,9 +333,27 @@ unknown, wrong-text or untracked dialog is never automatically accepted.
 Do not use process_isolated=false. Native dimension preference guards remain
 the preferred route; the monitor does not add another CAD writer.
 
-**Long operations (6.25.0, 6.32.0).** A call waits at most `SOLIDWORKS_MCP_SYNC_WAIT_SEC`
+**What's Wrong (6.36).** The rebuild error list is the one dialog the server
+closes by itself. Every CAD call turns "Show errors every rebuild"
+(`swShowErrorsEveryRebuild`) off for its duration through the system options
+journal (8 ms; also restored when a memory guard restarted SolidWorks during the
+call), so the server's own rebuilds do not open it.
+
+The window is a modeless `#32770` of SLDWORKS.exe and the main frame stays enabled. When it is
+open anyway and nothing else blocks, the preflight and postflight of the next call close it with
+Close. The answer then lists it in `closed_dialogs` with `feature_health` (the list in the window
+is an owner-drawn grid that cannot be read).
+`recover_environment` closes a lone What's Wrong as well, without a policy since 6.37;
+`dialog_policy={"rebuild_error": "close"}` also closes it while `SOLIDWORKS_MCP_REBUILD_DIALOGS=1`
+keeps it or the main frame is disabled. Any other `dialog_policy` is refused. With another dialog
+open nothing is clicked. `SOLIDWORKS_MCP_REBUILD_DIALOGS=1` keeps both the setting and the window
+for the automatic closing. Every CAD call that closed one lists it in `closed_dialogs` (6.37: the
+shape tools too).
+
+**Long operations (6.25.0, 6.32.0, 6.34.0).** A call waits at most `SOLIDWORKS_MCP_SYNC_WAIT_SEC`
 (default 45 s) through the desktop app bridge and up to `SOLIDWORKS_MCP_LONG_WAIT_SEC`
-(600 s) with Claude Code as the client; `execution_timeout_sec` only shortens that wait. A longer
+(600 s) with Claude Code or Kiro as the client, which may ask for up to `SOLIDWORKS_MCP_MAX_WAIT_SEC`
+(1200 s); for other clients `execution_timeout_sec` only shortens the wait. A longer
 operation returns `status: RUNNING` with `operation_id`; `wait_operation`
 collects the original result. Expiry or client cancellation of the wait no
 longer records `OUTCOME_UNKNOWN`, and a finished operation never needs
@@ -320,7 +373,8 @@ not replay or validate the original design intent. If the COM owner died
 (`owner_alive: false`) or a native capture client was killed, a verified
 SolidWorks process restart is required first: `expert_tools` →
 `restart_solidworks`. It lists open documents, refuses while any is unsaved
-unless `discard_unsaved=true`, and returns the previous and new process ids.
+unless `save_unsaved=true` (saves those that have a file first; a failed save
+stops it) or `discard_unsaved=true`, and returns the previous and new process ids.
 An MCP restart alone cannot establish that native work has stopped. Every
 mutation records its checkpoint path, source hash and starting revision in the
 session journal.

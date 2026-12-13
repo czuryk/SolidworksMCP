@@ -1,0 +1,94 @@
+"""Shared pieces of the live tests: the server dispatcher in this
+process (its own STA executor, the code on disk), RUNNING answers collected, scripts through execute_python, the
+active document read back, and the test parts closed before and after."""
+import argparse
+import asyncio
+import json
+import sys
+import time
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+from solidworks_mcp import server  # noqa: E402
+
+CLOSE = """import json
+from solidworks_mcp.automation.com_utils import com_get
+closed = []
+for doc in list(com_get(sw, 'GetDocuments', default=None) or []):
+    path = str(com_get(doc, 'GetPathName') or '')
+    if path.lower().startswith(%r):
+        closed.append(path)
+        sw.CloseDoc(str(com_get(doc, 'GetTitle')))
+print(json.dumps(closed))
+"""
+ACTIVE = """import json
+from solidworks_mcp.automation.com_utils import com_get
+active = sw.ActiveDoc
+print(json.dumps(str(com_get(active, 'GetPathName') or '') if active is not None else None))
+"""
+
+
+async def call(name, arguments, quiet=False):
+    """(structured result, wall seconds, text) of one tool call, RUNNING answers collected."""
+    started = time.perf_counter()
+    rendered = await server._dispatch_tool(name, arguments)
+    result = rendered.structuredContent if hasattr(rendered, 'structuredContent') else None
+    while result and result.get('success') and (result.get('data') or {}).get('status') == 'RUNNING':
+        rendered = await server._dispatch_tool('wait_operation', {'operation_id': result['data']['operation_id'],
+                                                                  'wait_sec': 45})
+        result = rendered.structuredContent
+    text = rendered.content[0].text if getattr(rendered, 'content', None) else ''
+    if not quiet:
+        print(name, (result or {}).get('success'), round(time.perf_counter() - started, 1), 's',
+              text[:200].replace('\n', ' '), flush=True)
+    return result or {}, round(time.perf_counter() - started, 2), text
+
+
+async def expert(name, arguments, quiet=False):
+    return await call('expert_tools', {'action': 'call', 'name': name, 'arguments': arguments}, quiet)
+
+
+async def python(code, quiet=True):
+    """The last stdout line of a script, read as JSON."""
+    result, _, text = await expert('execute_python', {'code': code}, quiet)
+    assert result.get('success'), text[:3000]
+    return json.loads((result.get('data') or {}).get('stdout', '').strip().splitlines()[-1])
+
+
+async def active_path():
+    return await python(ACTIVE)
+
+
+def same_path(a, b):
+    return a is not None and b is not None and str(Path(a).resolve()).lower() == str(Path(b).resolve()).lower()
+
+
+def run(main, doc):
+    """argparse --output (a new folder), then main(output, report, save) with the parts under it closed around."""
+    parser = argparse.ArgumentParser(description=doc, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument('--output', required=True, help='New folder; must not exist')
+    args = parser.parse_args()
+    output = Path(args.output).resolve()
+    if output.exists():
+        raise SystemExit('Output folder already exists: ' + str(output))
+    output.mkdir(parents=True)
+    report = {'started_at': time.time()}
+
+    def save():
+        (output / 'report.json').write_text(json.dumps(report, indent=2, default=str), encoding='utf-8')
+
+    async def guarded():
+        prefix = str(output).lower()
+        report['closed_before'] = await python(CLOSE % prefix)
+        try:
+            await main(output, report, save)
+        finally:
+            report['closed_after'] = await python(CLOSE % prefix)
+            report['finished_at'] = time.time()
+            save()
+        print(report.get('status'), flush=True)
+    try:
+        asyncio.run(guarded())
+    finally:
+        server.cad_executor.close()

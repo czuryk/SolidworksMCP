@@ -1,5 +1,5 @@
 {
-  "server_version": "6.33.0rc1",
+  "server_version": "6.46.0rc51",
   "default_profile": [
     "get_model_context",
     "model_api_lookup",
@@ -12,6 +12,7 @@
     "compare_mesh",
     "section_reference",
     "probe_reference",
+    "probe_model",
     "get_request_status",
     "wait_operation",
     "get_executor_status",
@@ -101,7 +102,7 @@
           },
           "document_path": {
             "type": "string",
-            "description": "Active saved part path; required with idempotency_key or plan_id"
+            "description": "Saved part the request is keyed to: required with idempotency_key or plan_id, which activate it first; without them it is not used and the tool works on the active document"
           },
           "expected_revision": {
             "type": "string",
@@ -242,7 +243,7 @@
           },
           "document_path": {
             "type": "string",
-            "description": "Active saved part path; required with idempotency_key or plan_id"
+            "description": "Saved part the request is keyed to: required with idempotency_key or plan_id, which activate it first; without them it is not used and the tool works on the active document"
           },
           "expected_revision": {
             "type": "string",
@@ -373,7 +374,7 @@
           },
           "document_path": {
             "type": "string",
-            "description": "Active saved part path; required with idempotency_key or plan_id"
+            "description": "Saved part the request is keyed to: required with idempotency_key or plan_id, which activate it first; without them it is not used and the tool works on the active document"
           },
           "expected_revision": {
             "type": "string",
@@ -410,6 +411,61 @@
         "additionalProperties": true
       }
     },
+    "apply_colour_rules": {
+      "name": "apply_colour_rules",
+      "description": "Colour the faces of a part again by the rules it keeps (set_face_colors keep=true), after the appearance of its shape program: faces a cut, split line or rebuild made new get their colour back. execute_python that changes the tree, delete_features and shape edits do this by themselves. Does not save.",
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [],
+        "properties": {
+          "document_path": {
+            "type": "string",
+            "description": "Absolute path of the part; it is activated or opened. Default: the active document"
+          },
+          "allow_unsaved_document": {
+            "type": "boolean",
+            "default": false,
+            "description": "Explicitly allow first geometry in an unsaved document"
+          },
+          "save_path": {
+            "type": "string",
+            "description": "Save unsaved document before first geometry"
+          },
+          "budget": {
+            "type": "object",
+            "additionalProperties": true,
+            "description": "Stop-loss limits"
+          },
+          "ui_guard": {
+            "type": "object",
+            "additionalProperties": true,
+            "description": "Watchdog and known-dialog policy"
+          },
+          "recovery": {
+            "type": "object",
+            "additionalProperties": true,
+            "description": "Finite recovery policy; auto retry is capped at one"
+          },
+          "execution_timeout_sec": {
+            "type": "number",
+            "exclusiveMinimum": 0,
+            "maximum": 1200.0,
+            "description": "How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result."
+          },
+          "idempotency_key": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 256,
+            "description": "Durable request identity; shape mutations derive it from document, starting revision and payload when omitted. An identical request is answered from its receipt (request_receipt.replayed) instead of running twice. It runs again when nothing would be duplicated: a create that left no file, or the same edit after mode=revert. An identical edit that FAILED is not run again: pass a new key to repeat it."
+          },
+          "expected_revision": {
+            "type": "string",
+            "description": "Starting revision from get_model_context; required with idempotency_key or plan_id"
+          }
+        }
+      }
+    },
     "body_volume": {
       "name": "body_volume",
       "description": "Read native volume, surface area and centre of mass for one body, or all bodies if name is omitted.",
@@ -431,6 +487,73 @@
           }
         },
         "required": []
+      }
+    },
+    "break_external_references": {
+      "name": "break_external_references",
+      "description": "Break the external references of the active (or named) part once (Insert Part and other links): its bodies stay as they are and it opens without the references dialog; it then no longer follows its source. A checkpoint first; the answer proves no body changed (faces, box, volume) or refuses with BREAK_CHANGED_GEOMETRY and the restore. insert_features=true also inserts the source features and rebuilds the whole tree (it hung a 1260-feature part): only with confirm_insert_features=true. Does not save.",
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [],
+        "properties": {
+          "document_path": {
+            "type": "string",
+            "description": "Absolute path of the part. Default: the active document"
+          },
+          "insert_features": {
+            "type": "boolean",
+            "default": false
+          },
+          "confirm_insert_features": {
+            "type": "boolean",
+            "default": false
+          },
+          "checkpoint": {
+            "type": "boolean",
+            "default": true
+          },
+          "allow_unsaved_document": {
+            "type": "boolean",
+            "default": false,
+            "description": "Explicitly allow first geometry in an unsaved document"
+          },
+          "save_path": {
+            "type": "string",
+            "description": "Save unsaved document before first geometry"
+          },
+          "budget": {
+            "type": "object",
+            "additionalProperties": true,
+            "description": "Stop-loss limits"
+          },
+          "ui_guard": {
+            "type": "object",
+            "additionalProperties": true,
+            "description": "Watchdog and known-dialog policy"
+          },
+          "recovery": {
+            "type": "object",
+            "additionalProperties": true,
+            "description": "Finite recovery policy; auto retry is capped at one"
+          },
+          "execution_timeout_sec": {
+            "type": "number",
+            "exclusiveMinimum": 0,
+            "maximum": 1200.0,
+            "description": "How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result."
+          },
+          "idempotency_key": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 256,
+            "description": "Durable request identity; shape mutations derive it from document, starting revision and payload when omitted. An identical request is answered from its receipt (request_receipt.replayed) instead of running twice. It runs again when nothing would be duplicated: a create that left no file, or the same edit after mode=revert. An identical edit that FAILED is not run again: pass a new key to repeat it."
+          },
+          "expected_revision": {
+            "type": "string",
+            "description": "Starting revision from get_model_context; required with idempotency_key or plan_id"
+          }
+        }
       }
     },
     "chamfer_edges": {
@@ -502,7 +625,7 @@
           },
           "document_path": {
             "type": "string",
-            "description": "Active saved part path; required with idempotency_key or plan_id"
+            "description": "Saved part the request is keyed to: required with idempotency_key or plan_id, which activate it first; without them it is not used and the tool works on the active document"
           },
           "expected_revision": {
             "type": "string",
@@ -627,7 +750,7 @@
           },
           "document_path": {
             "type": "string",
-            "description": "Active saved part path; required with idempotency_key or plan_id"
+            "description": "Saved part the request is keyed to: required with idempotency_key or plan_id, which activate it first; without them it is not used and the tool works on the active document"
           },
           "expected_revision": {
             "type": "string",
@@ -637,6 +760,70 @@
         "required": [
           "seed_features"
         ]
+      }
+    },
+    "clear_colour_rules": {
+      "name": "clear_colour_rules",
+      "description": "Remove colour rules a part keeps: those with the given labels, or all of them. The faces keep their colours; the part is not saved.",
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [],
+        "properties": {
+          "labels": {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 256,
+            "items": {
+              "type": "string"
+            },
+            "description": "Labels of the rules to remove; omitted: all"
+          },
+          "document_path": {
+            "type": "string",
+            "description": "Absolute path of the part. Default: the active document"
+          },
+          "allow_unsaved_document": {
+            "type": "boolean",
+            "default": false,
+            "description": "Explicitly allow first geometry in an unsaved document"
+          },
+          "save_path": {
+            "type": "string",
+            "description": "Save unsaved document before first geometry"
+          },
+          "budget": {
+            "type": "object",
+            "additionalProperties": true,
+            "description": "Stop-loss limits"
+          },
+          "ui_guard": {
+            "type": "object",
+            "additionalProperties": true,
+            "description": "Watchdog and known-dialog policy"
+          },
+          "recovery": {
+            "type": "object",
+            "additionalProperties": true,
+            "description": "Finite recovery policy; auto retry is capped at one"
+          },
+          "execution_timeout_sec": {
+            "type": "number",
+            "exclusiveMinimum": 0,
+            "maximum": 1200.0,
+            "description": "How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result."
+          },
+          "idempotency_key": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 256,
+            "description": "Durable request identity; shape mutations derive it from document, starting revision and payload when omitted. An identical request is answered from its receipt (request_receipt.replayed) instead of running twice. It runs again when nothing would be duplicated: a create that left no file, or the same edit after mode=revert. An identical edit that FAILED is not run again: pass a new key to repeat it."
+          },
+          "expected_revision": {
+            "type": "string",
+            "description": "Starting revision from get_model_context; required with idempotency_key or plan_id"
+          }
+        }
       }
     },
     "close_document": {
@@ -688,7 +875,7 @@
           },
           "document_path": {
             "type": "string",
-            "description": "Active saved part path; required with idempotency_key or plan_id"
+            "description": "Saved part the request is keyed to: required with idempotency_key or plan_id, which activate it first; without them it is not used and the tool works on the active document"
           },
           "expected_revision": {
             "type": "string",
@@ -742,7 +929,7 @@
           },
           "document_path": {
             "type": "string",
-            "description": "Active saved part path; required with idempotency_key or plan_id"
+            "description": "Saved part the request is keyed to: required with idempotency_key or plan_id, which activate it first; without them it is not used and the tool works on the active document"
           },
           "expected_revision": {
             "type": "string",
@@ -869,7 +1056,7 @@
           "transform": {
             "type": "object",
             "additionalProperties": false,
-            "description": "Places the reference mesh in model mm (Y up, X width, Z depth): matrix (4x4 rows) or translate, rotate_deg [x,y,z] (extrinsic X, then Y, then Z) and scale (mm per mesh unit). A Z-up mesh facing -Y needs rotate_deg [-90,0,0]; omit for a mesh already in model coordinates.",
+            "description": "Mesh to model mm (Y up): matrix (4x4 rows) or translate, rotate_deg [x,y,z] (extrinsic X, Y, Z), scale (mm per unit); a Z-up mesh facing -Y: rotate_deg [-90,0,0]",
             "properties": {
               "matrix": {
                 "type": "array",
@@ -987,7 +1174,7 @@
                   "type": "string"
                 }
               },
-              "description": "One of bbox [[x,y,z],[x,y,z]], cylinder {axis or direction, center, radius, from, to}, sphere {center, radius}, component, body; label optional"
+              "description": "As in exclude"
             },
             "description": "Compare only inside these zones"
           },
@@ -1096,6 +1283,15 @@
             "exclusiveMinimum": 0,
             "maximum": 1200.0,
             "description": "How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result."
+          },
+          "return_images": {
+            "type": "string",
+            "enum": [
+              "paths",
+              "thumbnails",
+              "inline"
+            ],
+            "description": "thumbnails 256 px (default), inline full size, or paths"
           }
         },
         "required": [
@@ -1115,10 +1311,14 @@
             "type": "string",
             "description": "Absolute reference image (uniform background) or mesh .stl/.obj/.ply"
           },
+          "reference_mesh": {
+            "type": "string",
+            "description": "A reference mesh by the name compare_mesh uses (same as image_path)"
+          },
           "transform": {
             "type": "object",
             "additionalProperties": false,
-            "description": "Places the reference mesh in model mm (Y up, X width, Z depth): matrix (4x4 rows) or translate, rotate_deg [x,y,z] (extrinsic X, then Y, then Z) and scale (mm per mesh unit). A Z-up mesh facing -Y needs rotate_deg [-90,0,0]; omit for a mesh already in model coordinates.",
+            "description": "Mesh to model mm (Y up): matrix (4x4 rows) or translate, rotate_deg [x,y,z] (extrinsic X, Y, Z), scale (mm per unit); a Z-up mesh facing -Y: rotate_deg [-90,0,0]",
             "properties": {
               "matrix": {
                 "type": "array",
@@ -1235,11 +1435,18 @@
             "exclusiveMinimum": 0,
             "maximum": 1200.0,
             "description": "How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result."
+          },
+          "return_images": {
+            "type": "string",
+            "enum": [
+              "paths",
+              "thumbnails",
+              "inline"
+            ],
+            "description": "thumbnails 256 px (default), inline full size, or paths"
           }
         },
-        "required": [
-          "image_path"
-        ],
+        "required": [],
         "additionalProperties": false
       }
     },
@@ -1417,9 +1624,35 @@
         "required": []
       }
     },
+    "create_checkpoint": {
+      "name": "create_checkpoint",
+      "description": "Copy the active (or named) saved part to a checkpoint: its saved bytes in about a second, or a silent SaveAs copy when it has unsaved changes (up to a minute and a half on a part of 1500 features: save_document first). restore_checkpoint(checkpoint_id) puts it back; list_checkpoints shows those of a part (the last 10 are kept, per part). execute_python(checkpoint=true) takes one before a script and names it when the script fails.",
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [],
+        "properties": {
+          "label": {
+            "type": "string",
+            "maxLength": 120,
+            "description": "What the checkpoint is for"
+          },
+          "document_path": {
+            "type": "string",
+            "description": "Absolute path of the part; it is activated or opened. Default: the active document"
+          },
+          "execution_timeout_sec": {
+            "type": "number",
+            "exclusiveMinimum": 0,
+            "maximum": 1200.0,
+            "description": "How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result."
+          }
+        }
+      }
+    },
     "create_multibody_insert": {
       "name": "create_multibody_insert",
-      "description": "Create an insert and scoped host pocket from explicit profiles with clearance verification and rollback. Useful for planar profile fits in a hand-built part. In a shape program start from a template (model_api_lookup: template:inlay, template:pin_socket, template:curved_inlay); model.surface_patch handles supported curved skins.",
+      "description": "Create an insert and scoped host pocket from explicit profiles with clearance verification and rollback. Useful for planar profile fits in a hand-built part. An insert cut out of the host itself (its top the host surface, the floor at a depth, a sheet or a plane) is the execute_python helper insert_and_pocket (model_api_lookup python_build). In a shape program start from a template (model_api_lookup: template:inlay, template:pin_socket, template:curved_inlay); model.surface_patch handles supported curved skins.",
       "inputSchema": {
         "type": "object",
         "description": "Multibody insert",
@@ -1499,7 +1732,7 @@
           },
           "document_path": {
             "type": "string",
-            "description": "Active saved part path; required with idempotency_key or plan_id"
+            "description": "Saved part the request is keyed to: required with idempotency_key or plan_id, which activate it first; without them it is not used and the tool works on the active document"
           },
           "expected_revision": {
             "type": "string",
@@ -1560,7 +1793,7 @@
           },
           "document_path": {
             "type": "string",
-            "description": "Active saved part path; required with idempotency_key or plan_id"
+            "description": "Saved part the request is keyed to: required with idempotency_key or plan_id, which activate it first; without them it is not used and the tool works on the active document"
           },
           "expected_revision": {
             "type": "string",
@@ -1614,7 +1847,7 @@
           },
           "document_path": {
             "type": "string",
-            "description": "Active saved part path; required with idempotency_key or plan_id"
+            "description": "Saved part the request is keyed to: required with idempotency_key or plan_id, which activate it first; without them it is not used and the tool works on the active document"
           },
           "expected_revision": {
             "type": "string",
@@ -1742,7 +1975,7 @@
           },
           "document_path": {
             "type": "string",
-            "description": "Active saved part path; required with idempotency_key or plan_id"
+            "description": "Saved part the request is keyed to: required with idempotency_key or plan_id, which activate it first; without them it is not used and the tool works on the active document"
           },
           "expected_revision": {
             "type": "string",
@@ -1818,7 +2051,7 @@
           },
           "document_path": {
             "type": "string",
-            "description": "Active saved part path; required with idempotency_key or plan_id"
+            "description": "Saved part the request is keyed to: required with idempotency_key or plan_id, which activate it first; without them it is not used and the tool works on the active document"
           },
           "expected_revision": {
             "type": "string",
@@ -1888,7 +2121,7 @@
           },
           "document_path": {
             "type": "string",
-            "description": "Active saved part path; required with idempotency_key or plan_id"
+            "description": "Saved part the request is keyed to: required with idempotency_key or plan_id, which activate it first; without them it is not used and the tool works on the active document"
           },
           "expected_revision": {
             "type": "string",
@@ -1987,7 +2220,7 @@
           },
           "document_path": {
             "type": "string",
-            "description": "Active saved part path; required with idempotency_key or plan_id"
+            "description": "Saved part the request is keyed to: required with idempotency_key or plan_id, which activate it first; without them it is not used and the tool works on the active document"
           },
           "expected_revision": {
             "type": "string",
@@ -2057,7 +2290,7 @@
           },
           "document_path": {
             "type": "string",
-            "description": "Active saved part path; required with idempotency_key or plan_id"
+            "description": "Saved part the request is keyed to: required with idempotency_key or plan_id, which activate it first; without them it is not used and the tool works on the active document"
           },
           "expected_revision": {
             "type": "string",
@@ -2069,7 +2302,7 @@
     },
     "create_swept_member": {
       "name": "create_swept_member",
-      "description": "Create a checked sweep from a new/existing path and circular, elliptical or custom profile. Validates path and profile contact; uses a native circle sketch on SW2026. For ordinary round members use model.tube or model.variable_tube.",
+      "description": "Create a checked sweep from a new/existing path and circular, elliptical or custom profile. Validates path and profile contact; uses a native circle sketch on SW2026. For ordinary round members use model.tube or model.variable_tube. In execute_python, sweep_checked(kind, path, diameter= | profile=) sweeps or cuts along a path sketch with the same native sweep and checks the result against the path (model_api_lookup python_build).",
       "inputSchema": {
         "type": "object",
         "description": "Swept member",
@@ -2203,7 +2436,7 @@
           },
           "document_path": {
             "type": "string",
-            "description": "Active saved part path; required with idempotency_key or plan_id"
+            "description": "Saved part the request is keyed to: required with idempotency_key or plan_id, which activate it first; without them it is not used and the tool works on the active document"
           },
           "expected_revision": {
             "type": "string",
@@ -2276,7 +2509,7 @@
           },
           "document_path": {
             "type": "string",
-            "description": "Active saved part path; required with idempotency_key or plan_id"
+            "description": "Saved part the request is keyed to: required with idempotency_key or plan_id, which activate it first; without them it is not used and the tool works on the active document"
           },
           "expected_revision": {
             "type": "string",
@@ -2300,7 +2533,7 @@
     },
     "delete_feature": {
       "name": "delete_feature",
-      "description": "Delete a feature by name. Set delete_absorbed=true to also remove the absorbed sketch (else it orphans on SW2026).",
+      "description": "Delete exactly one feature by name (delete_features with one name). Features that depend on it refuse the call (DELETE_CASCADE_REFUSED, listed) unless allow_cascade=true keeps them broken. delete_absorbed=true also removes its sketch (else it stays as a sketch of its own). A checkpoint is taken first.",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -2311,6 +2544,16 @@
             "type": "boolean",
             "default": false,
             "description": "Also delete absorbed sketches/features"
+          },
+          "allow_cascade": {
+            "type": "boolean",
+            "default": false,
+            "description": "Delete even though dependents stay broken"
+          },
+          "checkpoint": {
+            "type": "boolean",
+            "default": true,
+            "description": "Copy the part to a checkpoint first"
           },
           "allow_unsaved_document": {
             "type": "boolean",
@@ -2350,7 +2593,7 @@
           },
           "document_path": {
             "type": "string",
-            "description": "Active saved part path; required with idempotency_key or plan_id"
+            "description": "Saved part the request is keyed to: required with idempotency_key or plan_id, which activate it first; without them it is not used and the tool works on the active document"
           },
           "expected_revision": {
             "type": "string",
@@ -2360,6 +2603,104 @@
         "required": [
           "name"
         ]
+      }
+    },
+    "delete_features": {
+      "name": "delete_features",
+      "description": "Delete exactly the named features of a part (and the sketches only they use), nothing else. Every feature that depends on them is listed first (would_break) and refuses the call (DELETE_CASCADE_REFUSED, nothing changed) unless allow_cascade=true, which keeps those dependents in the tree with errors; to delete them as well, name them. dry_run=true only reports. A checkpoint is taken first; if SolidWorks deletes anything else the part is restored from it (DELETE_UNEXPECTED_LOSS). The answer has the health of the tree and an undo call; the part is not saved.",
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "names"
+        ],
+        "properties": {
+          "names": {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 200,
+            "uniqueItems": true,
+            "items": {
+              "type": "string",
+              "minLength": 1
+            },
+            "description": "Feature names to delete"
+          },
+          "dry_run": {
+            "type": "boolean",
+            "default": false,
+            "description": "Report the plan, change nothing"
+          },
+          "allow_cascade": {
+            "type": "boolean",
+            "default": false,
+            "description": "Delete even though dependents stay broken"
+          },
+          "delete_absorbed": {
+            "type": "boolean",
+            "default": true,
+            "description": "Also delete the sketches the features absorbed, unless another feature uses them"
+          },
+          "checkpoint": {
+            "type": "boolean",
+            "default": true,
+            "description": "Copy the part to a checkpoint first (restore_checkpoint undoes)"
+          },
+          "colour_rules": {
+            "type": "string",
+            "enum": [
+              "changed",
+              "all",
+              "defer"
+            ],
+            "default": "changed",
+            "description": "Kept colour rules afterwards: the bodies the deletion changed, every face, or none until save_document"
+          },
+          "document_path": {
+            "type": "string",
+            "description": "Absolute path of the part; it is activated or opened. Default: the active document"
+          },
+          "allow_unsaved_document": {
+            "type": "boolean",
+            "default": false,
+            "description": "Explicitly allow first geometry in an unsaved document"
+          },
+          "save_path": {
+            "type": "string",
+            "description": "Save unsaved document before first geometry"
+          },
+          "budget": {
+            "type": "object",
+            "additionalProperties": true,
+            "description": "Stop-loss limits"
+          },
+          "ui_guard": {
+            "type": "object",
+            "additionalProperties": true,
+            "description": "Watchdog and known-dialog policy"
+          },
+          "recovery": {
+            "type": "object",
+            "additionalProperties": true,
+            "description": "Finite recovery policy; auto retry is capped at one"
+          },
+          "execution_timeout_sec": {
+            "type": "number",
+            "exclusiveMinimum": 0,
+            "maximum": 1200.0,
+            "description": "How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result."
+          },
+          "idempotency_key": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 256,
+            "description": "Durable request identity; shape mutations derive it from document, starting revision and payload when omitted. An identical request is answered from its receipt (request_receipt.replayed) instead of running twice. It runs again when nothing would be duplicated: a create that left no file, or the same edit after mode=revert. An identical edit that FAILED is not run again: pass a new key to repeat it."
+          },
+          "expected_revision": {
+            "type": "string",
+            "description": "Starting revision from get_model_context; required with idempotency_key or plan_id"
+          }
+        }
       }
     },
     "draw_arc": {
@@ -2429,7 +2770,7 @@
           },
           "document_path": {
             "type": "string",
-            "description": "Active saved part path; required with idempotency_key or plan_id"
+            "description": "Saved part the request is keyed to: required with idempotency_key or plan_id, which activate it first; without them it is not used and the tool works on the active document"
           },
           "expected_revision": {
             "type": "string",
@@ -2498,7 +2839,7 @@
           },
           "document_path": {
             "type": "string",
-            "description": "Active saved part path; required with idempotency_key or plan_id"
+            "description": "Saved part the request is keyed to: required with idempotency_key or plan_id, which activate it first; without them it is not used and the tool works on the active document"
           },
           "expected_revision": {
             "type": "string",
@@ -2571,7 +2912,7 @@
           },
           "document_path": {
             "type": "string",
-            "description": "Active saved part path; required with idempotency_key or plan_id"
+            "description": "Saved part the request is keyed to: required with idempotency_key or plan_id, which activate it first; without them it is not used and the tool works on the active document"
           },
           "expected_revision": {
             "type": "string",
@@ -2644,7 +2985,7 @@
           },
           "document_path": {
             "type": "string",
-            "description": "Active saved part path; required with idempotency_key or plan_id"
+            "description": "Saved part the request is keyed to: required with idempotency_key or plan_id, which activate it first; without them it is not used and the tool works on the active document"
           },
           "expected_revision": {
             "type": "string",
@@ -2717,7 +3058,7 @@
           },
           "document_path": {
             "type": "string",
-            "description": "Active saved part path; required with idempotency_key or plan_id"
+            "description": "Saved part the request is keyed to: required with idempotency_key or plan_id, which activate it first; without them it is not used and the tool works on the active document"
           },
           "expected_revision": {
             "type": "string",
@@ -2800,7 +3141,7 @@
           },
           "document_path": {
             "type": "string",
-            "description": "Active saved part path; required with idempotency_key or plan_id"
+            "description": "Saved part the request is keyed to: required with idempotency_key or plan_id, which activate it first; without them it is not used and the tool works on the active document"
           },
           "expected_revision": {
             "type": "string",
@@ -2983,6 +3324,15 @@
             "maximum": 1200.0,
             "description": "How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result."
           },
+          "return_images": {
+            "type": "string",
+            "enum": [
+              "paths",
+              "thumbnails",
+              "inline"
+            ],
+            "description": "thumbnails 256 px (default), inline full size, or paths"
+          },
           "idempotency_key": {
             "type": "string",
             "minLength": 1,
@@ -2996,26 +3346,75 @@
     },
     "execute_python": {
       "name": "execute_python",
-      "description": "Run Python on the shared STA with sw, doc, automation and typed COM helpers; print returns output. Raw API units are metres. Helpers in mm: closest_point(face, xyz), extreme_point(body, direction), face_owner(face), body_by_name(name), surface_kind(face), doc_title(doc), robust_bbox(body), faces(body) (typed IFace2 list), set_rgb(face | body | feature, rgb), save_as_copy(path, prefs={\"swStepAP\": 214}), swconst.<name> (any SolidWorks enum), array_r8(values), VARIANT. MaterialPropertyValues assignments become verified VT_R8 writes (a plain list stores garbage on SW2026). Traps: a COM property is not called (doc.GetTitle, not doc.GetTitle()); ByRef out-parameters come back in a tuple (typed) or as VARIANT(VT_BYREF | VT_I4, 0) (dynamic); arrays of doubles go in as array_r8. A failed call carries details.call_hint. Prefer shape programs for supported geometry. A long run answers RUNNING: collect it with wait_operation; a timeout never cancels COM.",
+      "description": "Run Python on the shared STA with sw, doc, automation and typed COM helpers; print returns output. It runs on the document_path part (activated first) or the ACTIVE one; the answer names it. Raw API units are metres, the helpers work in mm: model_api_lookup(\"python\") lists them, their failure answers and the COM traps; a failure carries details.call_hint and details.script_location. code, or script_path: a .py file run under its own name; args reaches it as ARGS; namespace=\"session\" keeps global names for the next call on the same part; files given to register_helpers run first. progress(done, total, label) and the last printed lines show in RUNNING answers. checkpoint=true copies the part first. The answer holds the stdout (print summaries, not bulk data) and result as str(result) (json.dumps it); changes and feature_health when the tree changed, after a failure too while SolidWorks answers (post_state). A long run answers RUNNING: collect it with wait_operation; a timeout never cancels COM.",
       "inputSchema": {
         "type": "object",
         "properties": {
           "code": {
             "type": "string"
           },
-          "allow_unsaved_document": {
-            "type": "boolean",
-            "default": false,
-            "description": "Explicitly allow first geometry in an unsaved document"
-          },
-          "save_path": {
+          "script_path": {
             "type": "string",
-            "description": "Save unsaved document before first geometry"
+            "description": "Absolute path of a .py file to run instead of code"
           },
-          "budget": {
+          "args": {
             "type": "object",
             "additionalProperties": true,
-            "description": "Stop-loss limits"
+            "description": "Values the script reads as the dictionary ARGS"
+          },
+          "namespace": {
+            "type": "string",
+            "enum": [
+              "fresh",
+              "session"
+            ],
+            "default": "fresh",
+            "description": "session keeps the script's global names for the next call while the same document is active"
+          },
+          "command_in_progress": {
+            "type": "boolean",
+            "default": true,
+            "description": "Run the script inside ISldWorks.CommandInProgress, as builds run: a COM call of a large part costs about 0.3 ms instead of 4; false runs it outside, as before 6.44.0rc6"
+          },
+          "checkpoint": {
+            "type": "boolean",
+            "default": false,
+            "description": "Copy the active saved part to a checkpoint before the script runs; a failed script names restore_checkpoint with its id in recommended_actions"
+          },
+          "helpers": {
+            "type": "array",
+            "maxItems": 16,
+            "items": {
+              "type": "string"
+            },
+            "description": "Absolute .py files run before the script in this call only, after the registered helpers"
+          },
+          "document_path": {
+            "type": "string",
+            "description": "Part to run the script on: activated (opened silently when closed) and checked first. Default: the active document"
+          },
+          "colour_rules": {
+            "type": "string",
+            "enum": [
+              "changed",
+              "all",
+              "defer"
+            ],
+            "description": "Kept colour rules after a change: changed (default) paints the bodies the script touched, all every face, defer none until save_document"
+          },
+          "post": {
+            "type": "array",
+            "uniqueItems": true,
+            "items": {
+              "type": "string",
+              "enum": [
+                "changes",
+                "health",
+                "colour_rules",
+                "revision"
+              ]
+            },
+            "description": "Checks after the script (default the first three; [] for a reading script): changes, feature health, kept colour rules; revision (asked for only) adds data.revision"
           },
           "ui_guard": {
             "type": "object",
@@ -3039,18 +3438,12 @@
             "maxLength": 256,
             "description": "Durable request identity; shape mutations derive it from document, starting revision and payload when omitted. An identical request is answered from its receipt (request_receipt.replayed) instead of running twice. It runs again when nothing would be duplicated: a create that left no file, or the same edit after mode=revert. An identical edit that FAILED is not run again: pass a new key to repeat it."
           },
-          "document_path": {
-            "type": "string",
-            "description": "Active saved part path; required with idempotency_key or plan_id"
-          },
           "expected_revision": {
             "type": "string",
             "description": "Starting revision from get_model_context; required with idempotency_key or plan_id"
           }
         },
-        "required": [
-          "code"
-        ]
+        "required": []
       }
     },
     "execute_python_async": {
@@ -3062,6 +3455,11 @@
           "code": {
             "type": "string"
           },
+          "checkpoint": {
+            "type": "boolean",
+            "default": false,
+            "description": "Copy the active saved part to a checkpoint before the script runs; a failed script names restore_checkpoint with its id in recommended_actions"
+          },
           "allow_unsaved_document": {
             "type": "boolean",
             "default": false,
@@ -3100,7 +3498,7 @@
           },
           "document_path": {
             "type": "string",
-            "description": "Active saved part path; required with idempotency_key or plan_id"
+            "description": "Saved part the request is keyed to: required with idempotency_key or plan_id, which activate it first; without them it is not used and the tool works on the active document"
           },
           "expected_revision": {
             "type": "string",
@@ -3127,7 +3525,7 @@
     },
     "expert_tools": {
       "name": "expert_tools",
-      "description": "Discover expert operations: list with optional query (a word or a category: export, appearance, session, document, raw_api, measure, presentation), describe one schema, then call with nested arguments. Covers colours (set_face_colors, set_body_color), export_file, open/close_document, restart_solidworks, get_session_report, a turntable of the model for screen recording (present_model), custom features and raw API (execute_python). DEPRECATED entries name replacements.",
+      "description": "Discover expert operations: list with optional query (a word or a category: sketch, geometry, reference, view, export, appearance, session, document, raw_api, measure, presentation, checkpoint, features), describe one schema (brief=true: argument names and types), then call with nested arguments. Covers colours (set_face_colors, set_body_color), export_file, open/close_document, restart_solidworks, get_session_report, a turntable of the model for screen recording (present_model), checkpoints of a part (create_checkpoint, restore_checkpoint), the feature tree (feature_health: errors and broken references; delete_features: the named features only, dependents listed first; suppress_features, set_sketch_plane, group_features, reorder_feature, rollback_to), custom features and raw API (execute_python, checkpoint=true for a way back). DEPRECATED entries name replacements. execution_timeout_sec and return_images of the called tool go inside arguments. Read model_api_lookup(\"python\") before execute_python.",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -3146,6 +3544,10 @@
           },
           "name": {
             "type": "string"
+          },
+          "brief": {
+            "type": "boolean",
+            "description": "describe: argument names and types only"
           },
           "arguments": {
             "type": "object",
@@ -3238,7 +3640,7 @@
           },
           "document_path": {
             "type": "string",
-            "description": "Active saved part path; required with idempotency_key or plan_id"
+            "description": "Saved part the request is keyed to: required with idempotency_key or plan_id, which activate it first; without them it is not used and the tool works on the active document"
           },
           "expected_revision": {
             "type": "string",
@@ -3255,7 +3657,7 @@
     },
     "export_file": {
       "name": "export_file",
-      "description": "Export the active document by extension: STEP, STL, IGES, Parasolid (.x_t/.x_b), 3MF, SAT, WRL, PLY, etc. A shape model is delivered with export_model (checked SLDPRT, STEP, STL).",
+      "description": "Export the active document by extension: STEP, STL, IGES, Parasolid (x_t, x_b), 3MF, SAT, WRL, PLY and others; a shape model is delivered with export_model (checked SLDPRT, STEP, STL).",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -3301,7 +3703,7 @@
           },
           "document_path": {
             "type": "string",
-            "description": "Active saved part path; required with idempotency_key or plan_id"
+            "description": "Saved part the request is keyed to: required with idempotency_key or plan_id, which activate it first; without them it is not used and the tool works on the active document"
           },
           "expected_revision": {
             "type": "string",
@@ -3325,7 +3727,7 @@
           },
           "expected_revision": {
             "type": "string",
-            "description": "Fresh revision from get_model_context or the last answer"
+            "description": "Fresh revision from get_model_context (detail=\"revision\" is enough) or the last answer; a delivery is bound to an exact revision, so \"current\" is refused"
           },
           "directory": {
             "type": "string",
@@ -3344,11 +3746,18 @@
           "expected_bodies": {
             "type": "array",
             "minItems": 1,
-            "maxItems": 64,
+            "maxItems": 1000,
             "uniqueItems": true,
             "items": {
               "type": "string"
             }
+          },
+          "max_bodies": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 1000,
+            "default": 64,
+            "description": "Raise the body limit for a part of more than 64 bodies (every body is checked and written)"
           },
           "deviation_mm": {
             "type": "number",
@@ -3487,7 +3896,7 @@
           },
           "document_path": {
             "type": "string",
-            "description": "Active saved part path; required with idempotency_key or plan_id"
+            "description": "Saved part the request is keyed to: required with idempotency_key or plan_id, which activate it first; without them it is not used and the tool works on the active document"
           },
           "expected_revision": {
             "type": "string",
@@ -3506,6 +3915,74 @@
           ],
           "reason": "Legacy extrusion lacks the guarded feature verification of advanced_extrude.",
           "migration": "Map the legacy Blind/MidPlane arguments to advanced_extrude; describe its schema first."
+        }
+      }
+    },
+    "feature_health": {
+      "name": "feature_health",
+      "description": "Health of the feature tree of the active (or named) part in one call: every feature with an error or a warning (the What's Wrong list: code and code_name) and the solid bodies; a deleted parent shows in its dependents at once, before any rebuild. About 0.1 s on 860 features. healthy: no errors, missing references or warnings this server has not reported before (new_warnings; the first report counts all), while warning_count counts all. bodies=true adds the kernel check of every solid body (kernel_faults). On request: end_refs reads the end-condition references of extrudes \"up to body/surface/vertex\" (slow: a rollback each, limited by end_refs_limit), sketch_relations counts dangling sketch relations (12 s on 860 features), rebuild=true runs ForceRebuild3 first. No feature changes; after rebuild or end_refs SolidWorks marks the part as changed (document_dirty in the answer).",
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [],
+        "properties": {
+          "document_path": {
+            "type": "string",
+            "description": "Absolute path of the part; it is activated or opened. Default: the active document"
+          },
+          "scope": {
+            "type": "object",
+            "additionalProperties": false,
+            "description": "One of {\"after\": \"<feature>\"} (the features below it) or {\"names\": [\"<feature>\", ...]}; omitted: the whole tree",
+            "properties": {
+              "after": {
+                "type": "string",
+                "minLength": 1
+              },
+              "names": {
+                "type": "array",
+                "minItems": 1,
+                "maxItems": 500,
+                "items": {
+                  "type": "string",
+                  "minLength": 1
+                }
+              }
+            }
+          },
+          "rebuild": {
+            "type": "boolean",
+            "default": false,
+            "description": "ForceRebuild3 before reading (What's Wrong dialogs stay closed)"
+          },
+          "bodies": {
+            "type": "boolean",
+            "default": false,
+            "description": "IBody2.Check3 of every solid body: kernel_faults [{body, count, codes}]"
+          },
+          "end_refs": {
+            "type": "boolean",
+            "default": false,
+            "description": "Check the references of extrudes up to a body, surface or vertex: each rolls back and rebuilds (10 s per extrude on an 860-feature part)"
+          },
+          "end_refs_limit": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 1000,
+            "default": 8,
+            "description": "At most this many extrudes are read, the last of the scope first; the rest are listed in end_refs_not_checked"
+          },
+          "sketch_relations": {
+            "type": "boolean",
+            "default": false,
+            "description": "Count dangling relations of every sketch"
+          },
+          "execution_timeout_sec": {
+            "type": "number",
+            "exclusiveMinimum": 0,
+            "maximum": 1200.0,
+            "description": "How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result."
+          }
         }
       }
     },
@@ -3574,7 +4051,7 @@
           },
           "document_path": {
             "type": "string",
-            "description": "Active saved part path; required with idempotency_key or plan_id"
+            "description": "Saved part the request is keyed to: required with idempotency_key or plan_id, which activate it first; without them it is not used and the tool works on the active document"
           },
           "expected_revision": {
             "type": "string",
@@ -3628,7 +4105,7 @@
           },
           "document_path": {
             "type": "string",
-            "description": "Active saved part path; required with idempotency_key or plan_id"
+            "description": "Saved part the request is keyed to: required with idempotency_key or plan_id, which activate it first; without them it is not used and the tool works on the active document"
           },
           "expected_revision": {
             "type": "string",
@@ -3761,10 +4238,14 @@
     },
     "get_model_context": {
       "name": "get_model_context",
-      "description": "Start here: connect and read the active document, revision, parameters and bodies. Compact summary by default; components=[names] adds those component records, detail=full the whole map. include_source retrieves its editable program; check_edit_compatibility optionally checks unmanaged features.",
+      "description": "Start here: connect and read the active document, revision, parameters and bodies. Compact summary by default; components=[names] adds those component records, detail=full the whole map. include_source retrieves its editable program; check_edit_compatibility optionally checks unmanaged features. On a large multibody part a call after any change or save takes about a minute (exact extents of every body); a repeated call is fast.",
       "inputSchema": {
         "type": "object",
         "properties": {
+          "document_path": {
+            "type": "string",
+            "description": "Part to describe instead of the active one"
+          },
           "include_source": {
             "type": "boolean",
             "default": false
@@ -3777,10 +4258,11 @@
             "type": "string",
             "enum": [
               "summary",
-              "full"
+              "full",
+              "revision"
             ],
             "default": "summary",
-            "description": "full adds the complete component map and static API fields"
+            "description": "full adds the complete component map and static API fields; revision answers the document, its revision and counts only, without the extents of every body"
           },
           "components": {
             "type": "array",
@@ -3890,6 +4372,85 @@
         "required": []
       }
     },
+    "group_features": {
+      "name": "group_features",
+      "description": "Put features of a part into a feature tree folder (made when missing). Features that follow one another are grouped where they are; others are moved in, keeping their order (SolidWorks refuses a move before a feature they depend on: not_moved). A sketch absorbed by a feature goes with it. The geometry must stay: a move that changes a body is undone from the checkpoint (GEOMETRY_CHANGED). The answer lists the members; not saved.",
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "names",
+          "folder"
+        ],
+        "properties": {
+          "names": {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 200,
+            "uniqueItems": true,
+            "items": {
+              "type": "string",
+              "minLength": 1
+            },
+            "description": "Feature names"
+          },
+          "folder": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Name of the folder"
+          },
+          "checkpoint": {
+            "type": "boolean",
+            "default": true,
+            "description": "Copy the part to a checkpoint first (restore_checkpoint undoes)"
+          },
+          "document_path": {
+            "type": "string",
+            "description": "Absolute path of the part; it is activated or opened. Default: the active document"
+          },
+          "allow_unsaved_document": {
+            "type": "boolean",
+            "default": false,
+            "description": "Explicitly allow first geometry in an unsaved document"
+          },
+          "save_path": {
+            "type": "string",
+            "description": "Save unsaved document before first geometry"
+          },
+          "budget": {
+            "type": "object",
+            "additionalProperties": true,
+            "description": "Stop-loss limits"
+          },
+          "ui_guard": {
+            "type": "object",
+            "additionalProperties": true,
+            "description": "Watchdog and known-dialog policy"
+          },
+          "recovery": {
+            "type": "object",
+            "additionalProperties": true,
+            "description": "Finite recovery policy; auto retry is capped at one"
+          },
+          "execution_timeout_sec": {
+            "type": "number",
+            "exclusiveMinimum": 0,
+            "maximum": 1200.0,
+            "description": "How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result."
+          },
+          "idempotency_key": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 256,
+            "description": "Durable request identity; shape mutations derive it from document, starting revision and payload when omitted. An identical request is answered from its receipt (request_receipt.replayed) instead of running twice. It runs again when nothing would be duplicated: a create that left no file, or the same edit after mode=revert. An identical edit that FAILED is not run again: pass a new key to repeat it."
+          },
+          "expected_revision": {
+            "type": "string",
+            "description": "Starting revision from get_model_context; required with idempotency_key or plan_id"
+          }
+        }
+      }
+    },
     "hide_body": {
       "name": "hide_body",
       "description": "Hide a body by name.",
@@ -3937,7 +4498,7 @@
           },
           "document_path": {
             "type": "string",
-            "description": "Active saved part path; required with idempotency_key or plan_id"
+            "description": "Saved part the request is keyed to: required with idempotency_key or plan_id, which activate it first; without them it is not used and the tool works on the active document"
           },
           "expected_revision": {
             "type": "string",
@@ -4430,7 +4991,7 @@
           },
           "document_path": {
             "type": "string",
-            "description": "Active saved part path; required with idempotency_key or plan_id"
+            "description": "Saved part the request is keyed to: required with idempotency_key or plan_id, which activate it first; without them it is not used and the tool works on the active document"
           },
           "expected_revision": {
             "type": "string",
@@ -4445,9 +5006,79 @@
         "additionalProperties": true
       }
     },
+    "import_file": {
+      "name": "import_file",
+      "description": "Open a STEP (.step, .stp), IGES (.igs, .iges) or Parasolid (.x_t, .x_b) file as a new part and diagnose it: every solid body with volume, faces and kernel faults (IBody2.Check3), sheet bodies, the features the import made, and the repair when a body is faulty (delete_face with a patch). 3D Interconnect is off for the call (BaseBody features, no link to the file) unless interconnect=true; system options are restored. A modal dialog that stays open during the import is closed and named (dialogs_closed). Meshes are not imported: probe_reference and compare_mesh read them. save_as=<new .SLDPRT> saves the part. A failure after the file opened names the part that stays open (IMPORT_FAILED, document).",
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "path"
+        ],
+        "properties": {
+          "path": {
+            "type": "string",
+            "description": "Absolute path of an existing STEP, IGES or Parasolid file"
+          },
+          "interconnect": {
+            "type": "boolean",
+            "default": false,
+            "description": "Keep the part linked to the file (3D Interconnect, MBimport feature)"
+          },
+          "save_as": {
+            "type": "string",
+            "description": "New absolute .SLDPRT path to save the imported part"
+          },
+          "allow_unsaved_document": {
+            "type": "boolean",
+            "default": false,
+            "description": "Explicitly allow first geometry in an unsaved document"
+          },
+          "save_path": {
+            "type": "string",
+            "description": "Save unsaved document before first geometry"
+          },
+          "budget": {
+            "type": "object",
+            "additionalProperties": true,
+            "description": "Stop-loss limits"
+          },
+          "ui_guard": {
+            "type": "object",
+            "additionalProperties": true,
+            "description": "Watchdog and known-dialog policy"
+          },
+          "recovery": {
+            "type": "object",
+            "additionalProperties": true,
+            "description": "Finite recovery policy; auto retry is capped at one"
+          },
+          "execution_timeout_sec": {
+            "type": "number",
+            "exclusiveMinimum": 0,
+            "maximum": 1200.0,
+            "description": "How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result."
+          },
+          "idempotency_key": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 256,
+            "description": "Durable request identity; shape mutations derive it from document, starting revision and payload when omitted. An identical request is answered from its receipt (request_receipt.replayed) instead of running twice. It runs again when nothing would be duplicated: a create that left no file, or the same edit after mode=revert. An identical edit that FAILED is not run again: pass a new key to repeat it."
+          },
+          "document_path": {
+            "type": "string",
+            "description": "Saved part the request is keyed to: required with idempotency_key or plan_id, which activate it first; without them it is not used and the tool works on the active document"
+          },
+          "expected_revision": {
+            "type": "string",
+            "description": "Starting revision from get_model_context; required with idempotency_key or plan_id"
+          }
+        }
+      }
+    },
     "inspect_model": {
       "name": "inspect_model",
-      "description": "Measure native geometry without images or helper sketches. Only the requested checks come back; bodies=[names] (or no check at all) adds body facts. body_pairs checks fits (read each passed=true/false/null): zone limits a pair to a box, fit_check measures coaxial pin and hole faces (radial and end clearances), local_minima lists every separate near-contact place. precision=delivery adds exact bounds and kernel/feature health; precision=tessellation checks the STL of every body as export_model writes it. printability={} adds print checks: does the model stand on its base (centre of mass over the footprint) and the thinnest wall of every body.",
+      "description": "Measure native geometry without images or helper sketches. Only the requested checks come back; bodies=[names] (or no check at all) adds body facts. body_pairs checks fits (read each passed=true/false/null): zone limits a pair to a box, fit_check measures coaxial pin and hole faces (radial and end clearances), local_minima lists every separate near-contact place. interference={} checks every pair at once (overlaps, gaps below min_clearance_mm). precision=delivery adds exact bounds and kernel/feature health; precision=tessellation checks the STL of every body as export_model writes it. printability={} adds print checks: does the model stand on its base (centre of mass over the footprint), the thinnest wall and the overhangs that need support of every body. smoothness={} adds curvature, ripples and kinks of faces. On an assembly: interference and body_pairs of components, and motion={moving, axis, angles|travel} turns or slides components without moving the model (margin, first contact and its pair).",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -4457,7 +5088,7 @@
           },
           "expected_revision": {
             "type": "string",
-            "description": "Fresh revision from get_model_context or the last answer"
+            "description": "Fresh revision from get_model_context or the last answer; \"current\" takes the revision the part has now"
           },
           "components": {
             "type": "array",
@@ -4467,13 +5098,13 @@
             "items": {
               "type": "string"
             },
-            "description": "Shape component names to frame; consumed components must be addressed through their result"
+            "description": "Shape component names"
           },
           "sections": {
             "type": "array",
             "minItems": 1,
             "maxItems": 4,
-            "description": "Native radial samples (first outward hits) around center in the plane of normal, inside the single-body component",
+            "description": "Radial samples as in observe_model",
             "items": {
               "type": "object",
               "properties": {
@@ -4531,7 +5162,7 @@
           "body_pairs": {
             "type": "array",
             "minItems": 1,
-            "maxItems": 8,
+            "maxItems": 32,
             "description": "e.g. [{\"id\":\"pin\",\"a\":{\"body\":\"Stand\"},\"b\":{\"body\":\"FootL\"},\"min_clearance_mm\":0.2,\"fit_check\":true}]; relation and tri-state clearance_check.passed (UNKNOWN never certifies a gap)",
             "items": {
               "type": "object",
@@ -4610,6 +5241,61 @@
               "additionalProperties": false
             }
           },
+          "interference": {
+            "type": "object",
+            "additionalProperties": false,
+            "description": "Every pair at once: {bodies (default all), min_clearance_mm (0.1), max_pairs (200)}; pairs with boxes farther apart are skipped",
+            "properties": {
+              "bodies": {
+                "type": "array",
+                "maxItems": 200,
+                "items": {
+                  "type": "string"
+                }
+              },
+              "min_clearance_mm": {
+                "type": "number",
+                "minimum": 0,
+                "maximum": 100
+              },
+              "max_pairs": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 400
+              }
+            }
+          },
+          "insertion": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "body",
+              "host",
+              "direction"
+            ],
+            "description": "Does body slide into host along direction (its way in): blocked_share and blocked_at",
+            "properties": {
+              "body": {
+                "type": "string"
+              },
+              "host": {
+                "type": "string"
+              },
+              "direction": {
+                "type": "array",
+                "minItems": 3,
+                "maxItems": 3,
+                "items": {
+                  "type": "number"
+                }
+              },
+              "samples": {
+                "type": "integer",
+                "minimum": 50,
+                "maximum": 20000
+              }
+            }
+          },
           "precision": {
             "type": "string",
             "enum": [
@@ -4623,7 +5309,7 @@
           "printability": {
             "type": "object",
             "additionalProperties": false,
-            "description": "{} or {min_wall_mm (1.2), up (Y), contact_tolerance_mm (0: gap to the plate that still supports), scale (print mm per model mm), accept: [{body | component | bbox, min_mm, label}] places meant to be thin}",
+            "description": "{} or {min_wall_mm (1.2), up (Y), contact_tolerance_mm (0: gap to the plate that still supports), scale (print mm per model mm), accept: [{body | component | bbox, min_mm, label}] places meant to be thin, overhang_deg (45: steepest overhang from the vertical printed without support)}",
             "properties": {
               "min_wall_mm": {
                 "type": "number",
@@ -4648,11 +5334,88 @@
                 "minimum": 0,
                 "maximum": 10
               },
+              "overhang_deg": {
+                "type": "number",
+                "exclusiveMinimum": 0,
+                "exclusiveMaximum": 90
+              },
               "accept": {
                 "type": "array",
                 "maxItems": 32,
                 "items": {
                   "type": "object"
+                }
+              }
+            }
+          },
+          "smoothness": {
+            "type": "object",
+            "additionalProperties": false,
+            "description": "{} or {bodies: [names] (default all), grid (12: samples per side of a face), edges (true)}: curvature range and ripples of every curved face, and how neighbouring faces meet (corner, kink, tangent, smooth)",
+            "properties": {
+              "bodies": {
+                "type": "array",
+                "minItems": 1,
+                "items": {
+                  "type": "string"
+                }
+              },
+              "grid": {
+                "type": "integer",
+                "minimum": 2,
+                "maximum": 40
+              },
+              "edges": {
+                "type": "boolean"
+              }
+            }
+          },
+          "motion": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "moving",
+              "axis"
+            ],
+            "description": "Assembly: {moving: [components], axis: {component, feature} (axis or port) or {point, direction} mm, angles: [deg] or travel: [mm], min_clearance_mm, ignore: [[a, b]]}",
+            "properties": {
+              "moving": {
+                "type": "array",
+                "minItems": 1,
+                "maxItems": 16,
+                "items": {
+                  "type": "string"
+                }
+              },
+              "axis": {
+                "type": "object"
+              },
+              "angles": {
+                "type": "array",
+                "minItems": 1,
+                "items": {
+                  "type": "number"
+                }
+              },
+              "travel": {
+                "type": "array",
+                "minItems": 1,
+                "items": {
+                  "type": "number"
+                }
+              },
+              "min_clearance_mm": {
+                "type": "number",
+                "minimum": 0,
+                "maximum": 100
+              },
+              "ignore": {
+                "type": "array",
+                "items": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
                 }
               }
             }
@@ -4773,7 +5536,7 @@
           },
           "document_path": {
             "type": "string",
-            "description": "Active saved part path; required with idempotency_key or plan_id"
+            "description": "Saved part the request is keyed to: required with idempotency_key or plan_id, which activate it first; without them it is not used and the tool works on the active document"
           },
           "expected_revision": {
             "type": "string",
@@ -4806,6 +5569,69 @@
           }
         },
         "required": []
+      }
+    },
+    "list_checkpoints": {
+      "name": "list_checkpoints",
+      "description": "Checkpoints of a part, newest first: id, label, time, size, feature and body counts, and whether unsaved changes were included.",
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [],
+        "properties": {
+          "document_path": {
+            "type": "string",
+            "description": "Absolute path of the part. Default: the active document"
+          },
+          "execution_timeout_sec": {
+            "type": "number",
+            "exclusiveMinimum": 0,
+            "maximum": 1200.0,
+            "description": "How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result."
+          }
+        }
+      }
+    },
+    "list_colour_rules": {
+      "name": "list_colour_rules",
+      "description": "The colour rules a part keeps (set_face_colors keep=true), in the order they are applied.",
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [],
+        "properties": {
+          "document_path": {
+            "type": "string",
+            "description": "Absolute path of the part. Default: the active document"
+          },
+          "execution_timeout_sec": {
+            "type": "number",
+            "exclusiveMinimum": 0,
+            "maximum": 1200.0,
+            "description": "How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result."
+          }
+        }
+      }
+    },
+    "list_external_references": {
+      "name": "list_external_references",
+      "description": "External references of the active (or named) part: model, feature, status (broken, locked, in_context, out_of_context, dangling). A part with references that are not broken opens with the dialog \"Open External Referenced documents\" unless it is opened silently.",
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [],
+        "properties": {
+          "document_path": {
+            "type": "string",
+            "description": "Absolute path of the part. Default: the active document"
+          },
+          "execution_timeout_sec": {
+            "type": "number",
+            "exclusiveMinimum": 0,
+            "maximum": 1200.0,
+            "description": "How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result."
+          }
+        }
       }
     },
     "list_features": {
@@ -5026,6 +5852,15 @@
           "annotation_directory": {
             "type": "string",
             "description": "Optional absolute directory for annotated crop images"
+          },
+          "return_images": {
+            "type": "string",
+            "enum": [
+              "paths",
+              "thumbnails",
+              "inline"
+            ],
+            "description": "thumbnails 256 px (default), inline full size, or paths"
           }
         },
         "required": [
@@ -5112,7 +5947,7 @@
           },
           "document_path": {
             "type": "string",
-            "description": "Active saved part path; required with idempotency_key or plan_id"
+            "description": "Saved part the request is keyed to: required with idempotency_key or plan_id, which activate it first; without them it is not used and the tool works on the active document"
           },
           "expected_revision": {
             "type": "string",
@@ -5124,7 +5959,7 @@
     },
     "model_api_lookup": {
       "name": "model_api_lookup",
-      "description": "Look up shape constructor signatures, topics and examples; COM-free. topic='all' returns the whole reference in one call; 'index' lists constructors and topics; also 'workflow', 'pitfalls', 'cheatsheet', 'examples' (one snippet per constructor), 'templates' (vetted joints: peg and socket, inlay, hinge, collar) and 'template:<name>' as code. An unknown topic answers did_you_mean. The limits topic gives numerical component, execution and draft budgets.",
+      "description": "Look up shape constructor signatures, topics and examples; COM-free. topic='all' returns the whole reference in one call; 'index' lists constructors and topics; also 'workflow', 'pitfalls', 'cheatsheet', 'examples' (one snippet per constructor), 'templates' (vetted joints: peg and socket, inlay, hinge, collar), 'template:<name>' as code and 'python' (the helpers and traps of expert execute_python). An unknown topic answers did_you_mean. The limits topic gives numerical component, execution and draft budgets.",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -5169,7 +6004,7 @@
     },
     "observe_model": {
       "name": "observe_model",
-      "description": "Capture revision-bound native views at shared scale (default front, right, isometric); restores the working camera afterward. components gives a close-up with context; cameras adds custom views; fit=\"content\" crops empty margins; color_by=\"body\" paints every body its own colour; highlight=[components] tints their faces (colours are restored). flat=true writes <directory>/<view>.png. sections adds targeted radial samples.",
+      "description": "Capture revision-bound native views at shared scale (default front, right, isometric; with cameras and no views, the cameras alone); restores the working camera afterward. components gives a close-up with context; cameras adds custom views; fit=\"content\" crops empty margins; color_by=\"body\" paints every body its own colour; highlight=[components] tints their faces (colours are restored). flat=true writes <directory>/<view>.png. sections adds targeted radial samples. return_images=\"inline\" sends every frame at full size (hundreds of KB each): keep the default thumbnails and read the files you need.",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -5183,7 +6018,7 @@
           },
           "expected_revision": {
             "type": "string",
-            "description": "Fresh revision from get_model_context or the last answer"
+            "description": "Fresh revision from get_model_context or the last answer; \"current\" takes the revision the part has now"
           },
           "components": {
             "type": "array",
@@ -5194,6 +6029,16 @@
               "type": "string"
             },
             "description": "Shape component names to frame; consumed components must be addressed through their result"
+          },
+          "bodies": {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 256,
+            "uniqueItems": true,
+            "items": {
+              "type": "string"
+            },
+            "description": "Body names to frame, any part"
           },
           "sections": {
             "type": "array",
@@ -5247,9 +6092,9 @@
           },
           "views": {
             "type": "array",
-            "minItems": 1,
             "maxItems": 6,
             "uniqueItems": true,
+            "description": "Standard views; default front, right, isometric when no cameras are given. Left out or [] with cameras: the cameras alone",
             "items": {
               "type": "string",
               "enum": [
@@ -5269,7 +6114,17 @@
             "items": {
               "type": "object"
             },
-            "description": "Custom cameras {name, direction, up}: direction looks from the eye INTO the model (front [0,0,-1], right [-1,0,0], front-left with the eye at -X [0.55,-0.22,-1]); up defaults to [0,1,0]; views and cameras together at most 6"
+            "description": "Custom cameras {name, direction, up}: direction looks from the eye INTO the model (front [0,0,-1], right [-1,0,0], front-left with the eye at -X [0.55,-0.22,-1]); up defaults to [0,1,0]; box_mm [[min],[max]] or fit (all | [bodies]) frames that camera, width its image; views and cameras together at most 6"
+          },
+          "display": {
+            "type": "string",
+            "enum": [
+              "current",
+              "shaded",
+              "shaded_edges"
+            ],
+            "default": "current",
+            "description": "Display mode of the frames; the user's mode is restored"
           },
           "fit": {
             "type": "string",
@@ -5320,6 +6175,15 @@
             "exclusiveMinimum": 0,
             "maximum": 1200.0,
             "description": "How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result."
+          },
+          "return_images": {
+            "type": "string",
+            "enum": [
+              "paths",
+              "thumbnails",
+              "inline"
+            ],
+            "description": "thumbnails 256 px (default), inline full size, or paths"
           }
         },
         "required": [
@@ -5331,13 +6195,23 @@
     },
     "open_document": {
       "name": "open_document",
-      "description": "Open an existing SolidWorks document. Shape tools that take document_path open or activate that part themselves.",
+      "description": "Open an existing SolidWorks document, silently by default: a part with external references opens without the \"Open External Referenced documents\" dialog. Shape tools that take document_path open or activate that part themselves (silently too).",
       "inputSchema": {
         "type": "object",
         "properties": {
           "filepath": {
             "type": "string",
             "description": "Path to file"
+          },
+          "external_references": {
+            "type": "string",
+            "enum": [
+              "skip",
+              "load",
+              "ask"
+            ],
+            "default": "skip",
+            "description": "skip: referenced documents stay closed (no dialog); load: they are loaded in memory (no dialog); ask: the SolidWorks dialogs as before"
           },
           "allow_unsaved_document": {
             "type": "boolean",
@@ -5377,7 +6251,7 @@
           },
           "document_path": {
             "type": "string",
-            "description": "Active saved part path; required with idempotency_key or plan_id"
+            "description": "Saved part the request is keyed to: required with idempotency_key or plan_id, which activate it first; without them it is not used and the tool works on the active document"
           },
           "expected_revision": {
             "type": "string",
@@ -5530,6 +6404,251 @@
         }
       }
     },
+    "probe_model": {
+      "name": "probe_model",
+      "description": "Measure the built part read-only in a frame of your own (source=\"draft\": the drafted program, COM-free). mode: rays (hits, body, component); height_map (rays from origin + a*u + b*v along w: depths, base plane, RECESS/BUMP, values at points, npz, image); sections (polylines per body in a plane: outer loops, holes, areas); diff_reference (model and reference mesh height maps in one frame: difference stats, regions beyond tolerance_mm, image).",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "mode": {
+            "type": "string",
+            "enum": [
+              "rays",
+              "height_map",
+              "sections",
+              "diff_reference"
+            ]
+          },
+          "document_path": {
+            "type": "string",
+            "description": "Absolute saved part path; an open document is activated, a closed one is opened"
+          },
+          "expected_revision": {
+            "type": "string"
+          },
+          "source": {
+            "type": "string",
+            "enum": [
+              "native",
+              "draft"
+            ],
+            "default": "native"
+          },
+          "code": {
+            "type": "string",
+            "maxLength": 150000,
+            "description": "draft: a program instead of document_path"
+          },
+          "parameters": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "number"
+            }
+          },
+          "rays": {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 1000,
+            "items": {
+              "type": "object"
+            },
+            "description": "[{\"origin\": [x,y,z], \"direction\": [x,y,z]}]"
+          },
+          "hits": {
+            "type": "string",
+            "enum": [
+              "first",
+              "all"
+            ],
+            "default": "first"
+          },
+          "frame": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "origin": {
+                "type": "array",
+                "minItems": 3,
+                "maxItems": 3,
+                "items": {
+                  "type": "number"
+                }
+              },
+              "u": {
+                "type": "array",
+                "minItems": 3,
+                "maxItems": 3,
+                "items": {
+                  "type": "number"
+                }
+              },
+              "v": {
+                "type": "array",
+                "minItems": 3,
+                "maxItems": 3,
+                "items": {
+                  "type": "number"
+                }
+              },
+              "w": {
+                "type": "array",
+                "minItems": 3,
+                "maxItems": 3,
+                "items": {
+                  "type": "number"
+                }
+              }
+            },
+            "description": "w defaults to u x v; the plane in front of the surfaces"
+          },
+          "box": {
+            "type": "array",
+            "minItems": 4,
+            "maxItems": 4,
+            "items": {
+              "type": "number"
+            },
+            "description": "[a0, a1, b0, b1] mm along u, v (sections: the window in the plane)"
+          },
+          "step_mm": {
+            "type": "number",
+            "exclusiveMinimum": 0
+          },
+          "points": {
+            "type": "array",
+            "maxItems": 64,
+            "items": {
+              "type": "array",
+              "items": {
+                "type": "number"
+              }
+            }
+          },
+          "threshold_mm": {
+            "type": "number",
+            "exclusiveMinimum": 0
+          },
+          "base": {
+            "type": "string",
+            "enum": [
+              "plane",
+              "quadratic"
+            ],
+            "default": "plane",
+            "description": "height_map: quadratic for a curved face"
+          },
+          "plane": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "axis": {
+                "type": "string",
+                "enum": [
+                  "X",
+                  "Y",
+                  "Z"
+                ]
+              },
+              "offset_mm": {
+                "type": "number",
+                "default": 0
+              },
+              "origin": {
+                "type": "array",
+                "minItems": 3,
+                "maxItems": 3,
+                "items": {
+                  "type": "number"
+                }
+              },
+              "normal": {
+                "type": "array",
+                "minItems": 3,
+                "maxItems": 3,
+                "items": {
+                  "type": "number"
+                }
+              }
+            }
+          },
+          "reference_mesh": {
+            "type": "string"
+          },
+          "transform": {
+            "type": "object",
+            "additionalProperties": false,
+            "description": "Mesh to model mm (Y up): matrix (4x4 rows) or translate, rotate_deg [x,y,z] (extrinsic X, Y, Z), scale (mm per unit); a Z-up mesh facing -Y: rotate_deg [-90,0,0]",
+            "properties": {
+              "matrix": {
+                "type": "array",
+                "items": {
+                  "type": "array",
+                  "items": {
+                    "type": "number"
+                  }
+                }
+              },
+              "translate": {
+                "type": "array",
+                "items": {
+                  "type": "number"
+                }
+              },
+              "rotate_deg": {
+                "type": "array",
+                "items": {
+                  "type": "number"
+                }
+              },
+              "scale": {
+                "type": "number",
+                "exclusiveMinimum": 0
+              }
+            }
+          },
+          "tolerance_mm": {
+            "type": "number",
+            "exclusiveMinimum": 0,
+            "default": 0.1
+          },
+          "bodies": {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 64,
+            "uniqueItems": true,
+            "items": {
+              "type": "string"
+            }
+          },
+          "image": {
+            "type": "boolean",
+            "default": true
+          },
+          "directory": {
+            "type": "string"
+          },
+          "execution_timeout_sec": {
+            "type": "number",
+            "exclusiveMinimum": 0,
+            "maximum": 1200.0,
+            "description": "How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result."
+          },
+          "return_images": {
+            "type": "string",
+            "enum": [
+              "paths",
+              "thumbnails",
+              "inline"
+            ],
+            "description": "thumbnails 256 px (default), inline full size, or paths"
+          }
+        },
+        "required": [
+          "mode"
+        ],
+        "additionalProperties": false
+      }
+    },
     "probe_ray": {
       "name": "probe_ray",
       "description": "Return the first hit point and entity/body along a ray. Hits visible bodies only; hide occluders when needed. Coordinates and tolerance use user units.",
@@ -5583,7 +6702,7 @@
     },
     "probe_rays": {
       "name": "probe_rays",
-      "description": "Batch first-hit ray queries on visible bodies. Use for a specific location or section question; coordinates use user units.",
+      "description": "Batch first-hit ray queries on visible bodies. Use for a specific location or section question; coordinates use user units. Faces and bodies go through one native RayIntersections call per 1000 rays (visible solid bodies) and each hit carries normal and a stable face_id; edges and vertices are probed ray by ray. For thousands of rays or a relief grid use ray_cast and height_map in execute_python.",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -5642,13 +6761,14 @@
               "feature_lines",
               "fit",
               "components",
-              "symmetry"
+              "symmetry",
+              "outermost_part_map"
             ]
           },
           "transform": {
             "type": "object",
             "additionalProperties": false,
-            "description": "Places the reference mesh in model mm (Y up, X width, Z depth): matrix (4x4 rows) or translate, rotate_deg [x,y,z] (extrinsic X, then Y, then Z) and scale (mm per mesh unit). A Z-up mesh facing -Y needs rotate_deg [-90,0,0]; omit for a mesh already in model coordinates.",
+            "description": "Mesh to model mm (Y up): matrix (4x4 rows) or translate, rotate_deg [x,y,z] (extrinsic X, Y, Z), scale (mm per unit); a Z-up mesh facing -Y: rotate_deg [-90,0,0]",
             "properties": {
               "matrix": {
                 "type": "array",
@@ -5676,6 +6796,25 @@
                 "exclusiveMinimum": 0
               }
             }
+          },
+          "meshes": {
+            "type": "array",
+            "maxItems": 16,
+            "items": {
+              "type": "object"
+            },
+            "description": "More parts [{path, label, transform}]: one reference; outermost_part_map labels"
+          },
+          "frame": {
+            "type": "object",
+            "description": "height_map, outermost_part_map: {origin,u,v,w} as probe_model"
+          },
+          "box": {
+            "type": "array",
+            "items": {
+              "type": "number"
+            },
+            "description": "With frame: [a0,a1,b0,b1]"
           },
           "zone": {
             "type": "array",
@@ -5751,6 +6890,15 @@
             "type": "number",
             "description": "height_map: recess/bump depth; default scales with the zone"
           },
+          "base": {
+            "type": "string",
+            "enum": [
+              "plane",
+              "quadratic"
+            ],
+            "default": "plane",
+            "description": "height_map: quadratic for a curved face"
+          },
           "crease_angle_deg": {
             "type": "number",
             "minimum": 5,
@@ -5821,6 +6969,15 @@
             "exclusiveMinimum": 0,
             "maximum": 1200.0,
             "description": "How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result."
+          },
+          "return_images": {
+            "type": "string",
+            "enum": [
+              "paths",
+              "thumbnails",
+              "inline"
+            ],
+            "description": "thumbnails 256 px (default), inline full size, or paths"
           }
         },
         "required": [
@@ -5921,7 +7078,7 @@
     },
     "recover_environment": {
       "name": "recover_environment",
-      "description": "Apply a bounded recovery policy: inspect UI, clear selection, exit sketch, repair Freeze Bar and at most one explicitly requested retry. Does not resolve an unknown COM outcome.",
+      "description": "Apply a bounded recovery policy: inspect UI, clear selection, exit sketch, repair Freeze Bar and at most one explicitly requested retry. Refuses while a dialog is open, except What's Wrong (the rebuild error list): it clicks its Close button, as every call does when What's Wrong is the only window in the way, and returns the feature errors it listed (feature_health); dialog_policy={\"rebuild_error\": \"close\"} closes it also with SOLIDWORKS_MCP_REBUILD_DIALOGS=1. Any other dialog is answered by a person in SolidWorks. Does not resolve an unknown COM outcome.",
       "inputSchema": {
         "type": "object",
         "description": "Recovery request",
@@ -5937,6 +7094,19 @@
             "type": "integer",
             "minimum": 0,
             "maximum": 1
+          },
+          "dialog_policy": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "rebuild_error": {
+                "type": "string",
+                "enum": [
+                  "close"
+                ]
+              }
+            },
+            "description": "Only {\"rebuild_error\": \"close\"}: close What's Wrong even when automatic closing is off"
           },
           "allow_unsaved_document": {
             "type": "boolean",
@@ -5976,7 +7146,7 @@
           },
           "document_path": {
             "type": "string",
-            "description": "Active saved part path; required with idempotency_key or plan_id"
+            "description": "Saved part the request is keyed to: required with idempotency_key or plan_id, which activate it first; without them it is not used and the tool works on the active document"
           },
           "expected_revision": {
             "type": "string",
@@ -5989,7 +7159,7 @@
     },
     "reference_axis": {
       "name": "reference_axis",
-      "description": "Create a reference axis (InsertAxis2) from defining entities, e.g. two planes.",
+      "description": "Create a reference axis (InsertAxis2) from defining entities such as two planes.",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -6041,7 +7211,7 @@
           },
           "document_path": {
             "type": "string",
-            "description": "Active saved part path; required with idempotency_key or plan_id"
+            "description": "Saved part the request is keyed to: required with idempotency_key or plan_id, which activate it first; without them it is not used and the tool works on the active document"
           },
           "expected_revision": {
             "type": "string",
@@ -6119,7 +7289,7 @@
           },
           "document_path": {
             "type": "string",
-            "description": "Active saved part path; required with idempotency_key or plan_id"
+            "description": "Saved part the request is keyed to: required with idempotency_key or plan_id, which activate it first; without them it is not used and the tool works on the active document"
           },
           "expected_revision": {
             "type": "string",
@@ -6127,6 +7297,41 @@
           }
         },
         "required": []
+      }
+    },
+    "register_helpers": {
+      "name": "register_helpers",
+      "description": "Register helper Python files that every execute_python runs first, in the namespace of the script, like exec of the file. Each is compiled once and again only when the file changes, and tracebacks name its lines. The list belongs to the server process: every session of it runs the same helpers (script.helpers in an answer names them), and it is gone after a server restart. replace=false adds to the list, clear=true (or paths=[]) empties it. COM-free.",
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [],
+        "properties": {
+          "paths": {
+            "type": "array",
+            "maxItems": 16,
+            "items": {
+              "type": "string"
+            },
+            "description": "Absolute .py paths, run in this order; required unless clear=true"
+          },
+          "replace": {
+            "type": "boolean",
+            "default": true,
+            "description": "false adds to the registered files"
+          },
+          "clear": {
+            "type": "boolean",
+            "default": false,
+            "description": "Empty the list (some MCP clients drop an empty paths list)"
+          },
+          "execution_timeout_sec": {
+            "type": "number",
+            "exclusiveMinimum": 0,
+            "maximum": 1200.0,
+            "description": "How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result."
+          }
+        }
       }
     },
     "rename_body": {
@@ -6179,7 +7384,7 @@
           },
           "document_path": {
             "type": "string",
-            "description": "Active saved part path; required with idempotency_key or plan_id"
+            "description": "Saved part the request is keyed to: required with idempotency_key or plan_id, which activate it first; without them it is not used and the tool works on the active document"
           },
           "expected_revision": {
             "type": "string",
@@ -6242,7 +7447,7 @@
           },
           "document_path": {
             "type": "string",
-            "description": "Active saved part path; required with idempotency_key or plan_id"
+            "description": "Saved part the request is keyed to: required with idempotency_key or plan_id, which activate it first; without them it is not used and the tool works on the active document"
           },
           "expected_revision": {
             "type": "string",
@@ -6299,9 +7504,113 @@
         "additionalProperties": true
       }
     },
+    "reorder_feature": {
+      "name": "reorder_feature",
+      "description": "Move one feature in the tree of a part: before or after another feature, into a folder (at its start), to the top or the end. SolidWorks refuses a move before a feature it depends on (REFUSED, nothing moves); a sketch absorbed by a feature moves with it. The answer has the bodies the move changed (keep_geometry=true undoes such a move), the health of the tree and an undo call; not saved.",
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "name"
+        ],
+        "properties": {
+          "name": {
+            "type": "string",
+            "minLength": 1,
+            "description": "The feature to move"
+          },
+          "target": {
+            "type": "string",
+            "description": "The feature or folder of before, after and folder"
+          },
+          "where": {
+            "type": "string",
+            "enum": [
+              "before",
+              "after",
+              "folder",
+              "top",
+              "end"
+            ],
+            "default": "after"
+          },
+          "keep_geometry": {
+            "type": "boolean",
+            "default": false,
+            "description": "Undo the move when a body changes"
+          },
+          "checkpoint": {
+            "type": "boolean",
+            "default": true,
+            "description": "Copy the part to a checkpoint first (restore_checkpoint undoes)"
+          },
+          "document_path": {
+            "type": "string",
+            "description": "Absolute path of the part; it is activated or opened. Default: the active document"
+          },
+          "allow_unsaved_document": {
+            "type": "boolean",
+            "default": false,
+            "description": "Explicitly allow first geometry in an unsaved document"
+          },
+          "save_path": {
+            "type": "string",
+            "description": "Save unsaved document before first geometry"
+          },
+          "budget": {
+            "type": "object",
+            "additionalProperties": true,
+            "description": "Stop-loss limits"
+          },
+          "ui_guard": {
+            "type": "object",
+            "additionalProperties": true,
+            "description": "Watchdog and known-dialog policy"
+          },
+          "recovery": {
+            "type": "object",
+            "additionalProperties": true,
+            "description": "Finite recovery policy; auto retry is capped at one"
+          },
+          "execution_timeout_sec": {
+            "type": "number",
+            "exclusiveMinimum": 0,
+            "maximum": 1200.0,
+            "description": "How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result."
+          },
+          "idempotency_key": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 256,
+            "description": "Durable request identity; shape mutations derive it from document, starting revision and payload when omitted. An identical request is answered from its receipt (request_receipt.replayed) instead of running twice. It runs again when nothing would be duplicated: a create that left no file, or the same edit after mode=revert. An identical edit that FAILED is not run again: pass a new key to repeat it."
+          },
+          "expected_revision": {
+            "type": "string",
+            "description": "Starting revision from get_model_context; required with idempotency_key or plan_id"
+          }
+        }
+      }
+    },
+    "reset_namespace": {
+      "name": "reset_namespace",
+      "description": "Drop the names that execute_python(namespace=\"session\") keeps between calls (they are also dropped when another document becomes active). COM-free.",
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [],
+        "properties": {
+          "execution_timeout_sec": {
+            "type": "number",
+            "exclusiveMinimum": 0,
+            "maximum": 1200.0,
+            "description": "How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result."
+          }
+        }
+      }
+    },
     "restart_solidworks": {
       "name": "restart_solidworks",
-      "description": "Verified SolidWorks restart. Use it to release memory after a SOLIDWORKS_MEMORY_HIGH warning (get_executor_status: memory), and for a quarantined session whose MCP owner process exited (owner_alive=false); then follow with reconcile_session(operation_id). Lists open documents and refuses when any is unsaved unless discard_unsaved=true; then exits SolidWorks, waits for the process to end, starts it and reconnects. Documents are not reopened: shape tools open document_path themselves. Returns previous and new PIDs. Takes minutes: collect with wait_operation.",
+      "description": "Verified SolidWorks restart. Use it after SOLIDWORKS_MEMORY_HIGH (get_executor_status: memory), and for a quarantined session whose MCP owner exited (owner_alive=false), then reconcile_session(operation_id). Lists open documents and refuses when any is unsaved, unless save_unsaved=true (saves the ones with a file first; a failed save stops the restart) or discard_unsaved=true; then exits SolidWorks, waits for the process to end, starts it and reconnects. The documents with a file open again in order, silently, the active one active again, listed with their revisions (reopen=false: none). Takes minutes: collect with wait_operation. While a call hangs (stuck_suspected; CAD_SESSION_BUSY): force=true ends SolidWorks by PID outside the queue once it has gone min_stuck_sec (300) without progress and its window does not answer, a dialog holds it or it used no CPU (NOT_STUCK with the numbers otherwise), frees the queue and opens the saved documents again; unsaved changes are lost.",
       "inputSchema": {
         "type": "object",
         "description": "Restart request",
@@ -6310,6 +7619,37 @@
             "type": "boolean",
             "default": false,
             "description": "Close unsaved documents without saving and end an unresponsive process"
+          },
+          "save_unsaved": {
+            "type": "boolean",
+            "default": false,
+            "description": "Save every unsaved document that has a file, in place and silently, before the restart; one never saved still needs discard_unsaved"
+          },
+          "reopen": {
+            "type": "boolean",
+            "default": true,
+            "description": "Open the documents that have a file again afterwards (a discarded one as last saved)"
+          },
+          "force": {
+            "type": "boolean",
+            "default": false,
+            "description": "End a SolidWorks that hangs, outside the queue (the signs are checked)"
+          },
+          "unconditional": {
+            "type": "boolean",
+            "default": false,
+            "description": "With force=true and discard_unsaved=true: end it without the check"
+          },
+          "min_stuck_sec": {
+            "type": "number",
+            "minimum": 30,
+            "maximum": 7200,
+            "default": 300,
+            "description": "With force=true: how long the running call must have gone without progress"
+          },
+          "lease_token": {
+            "type": "string",
+            "description": "The token of session_lease when this session holds the lease"
           },
           "allow_unsaved_document": {
             "type": "boolean",
@@ -6349,7 +7689,7 @@
           },
           "document_path": {
             "type": "string",
-            "description": "Active saved part path; required with idempotency_key or plan_id"
+            "description": "Saved part the request is keyed to: required with idempotency_key or plan_id, which activate it first; without them it is not used and the tool works on the active document"
           },
           "expected_revision": {
             "type": "string",
@@ -6360,9 +7700,75 @@
         "additionalProperties": true
       }
     },
+    "restore_checkpoint": {
+      "name": "restore_checkpoint",
+      "description": "Put a part back as it was at a checkpoint: close it, copy the checkpoint over the file, open it and return its revision. The state it replaces becomes a checkpoint first, so a restore can be undone the same way; a failed restore puts that state back. Refuses a part with unsaved changes unless discard_unsaved=true.",
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "checkpoint_id"
+        ],
+        "properties": {
+          "checkpoint_id": {
+            "type": "string",
+            "description": "From create_checkpoint or list_checkpoints"
+          },
+          "discard_unsaved": {
+            "type": "boolean",
+            "default": false,
+            "description": "Drop unsaved changes of the open part"
+          },
+          "allow_unsaved_document": {
+            "type": "boolean",
+            "default": false,
+            "description": "Explicitly allow first geometry in an unsaved document"
+          },
+          "save_path": {
+            "type": "string",
+            "description": "Save unsaved document before first geometry"
+          },
+          "budget": {
+            "type": "object",
+            "additionalProperties": true,
+            "description": "Stop-loss limits"
+          },
+          "ui_guard": {
+            "type": "object",
+            "additionalProperties": true,
+            "description": "Watchdog and known-dialog policy"
+          },
+          "recovery": {
+            "type": "object",
+            "additionalProperties": true,
+            "description": "Finite recovery policy; auto retry is capped at one"
+          },
+          "execution_timeout_sec": {
+            "type": "number",
+            "exclusiveMinimum": 0,
+            "maximum": 1200.0,
+            "description": "How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result."
+          },
+          "idempotency_key": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 256,
+            "description": "Durable request identity; shape mutations derive it from document, starting revision and payload when omitted. An identical request is answered from its receipt (request_receipt.replayed) instead of running twice. It runs again when nothing would be duplicated: a create that left no file, or the same edit after mode=revert. An identical edit that FAILED is not run again: pass a new key to repeat it."
+          },
+          "document_path": {
+            "type": "string",
+            "description": "Saved part the request is keyed to: required with idempotency_key or plan_id, which activate it first; without them it is not used and the tool works on the active document"
+          },
+          "expected_revision": {
+            "type": "string",
+            "description": "Starting revision from get_model_context; required with idempotency_key or plan_id"
+          }
+        }
+      }
+    },
     "revolve_boss": {
       "name": "revolve_boss",
-      "description": "Revolve a profile sketch into a solid (FeatureRevolve2). The sketch must contain a centerline (sketch_contour type 'centerline') or provide axis_name. angle in degrees (360=full); thin_thickness in user units. Auto-verifies.",
+      "description": "Revolve a profile sketch into a solid (FeatureRevolve2), or cut=true to remove material. The sketch must contain a centerline (sketch_contour type 'centerline') or provide axis_name (a reference axis). angle in degrees (360=full); thin_thickness in user units. Auto-verifies. In execute_python revolve_checked checks the result against the profile (python_build).",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -6392,6 +7798,11 @@
           "thin_thickness": {
             "type": "number",
             "default": 1
+          },
+          "cut": {
+            "type": "boolean",
+            "default": false,
+            "description": "Revolved cut instead of a boss (merge is ignored)"
           },
           "feature_name": {
             "type": "string"
@@ -6441,7 +7852,7 @@
           },
           "document_path": {
             "type": "string",
-            "description": "Active saved part path; required with idempotency_key or plan_id"
+            "description": "Saved part the request is keyed to: required with idempotency_key or plan_id, which activate it first; without them it is not used and the tool works on the active document"
           },
           "expected_revision": {
             "type": "string",
@@ -6449,6 +7860,72 @@
           }
         },
         "required": []
+      }
+    },
+    "rollback_to": {
+      "name": "rollback_to",
+      "description": "Move the rollback bar of a part before a feature, or back to the end (\"end\"). Features made while the bar is up go in at the bar. The answer has the bodies as they are at the bar, the health of the tree and the call that moves the bar back to the end.",
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [],
+        "properties": {
+          "feature": {
+            "type": "string",
+            "minLength": 1,
+            "default": "end",
+            "description": "The bar goes before this feature; end: to the end of the tree"
+          },
+          "checkpoint": {
+            "type": "boolean",
+            "default": true,
+            "description": "Copy the part to a checkpoint first (restore_checkpoint undoes)"
+          },
+          "document_path": {
+            "type": "string",
+            "description": "Absolute path of the part; it is activated or opened. Default: the active document"
+          },
+          "allow_unsaved_document": {
+            "type": "boolean",
+            "default": false,
+            "description": "Explicitly allow first geometry in an unsaved document"
+          },
+          "save_path": {
+            "type": "string",
+            "description": "Save unsaved document before first geometry"
+          },
+          "budget": {
+            "type": "object",
+            "additionalProperties": true,
+            "description": "Stop-loss limits"
+          },
+          "ui_guard": {
+            "type": "object",
+            "additionalProperties": true,
+            "description": "Watchdog and known-dialog policy"
+          },
+          "recovery": {
+            "type": "object",
+            "additionalProperties": true,
+            "description": "Finite recovery policy; auto retry is capped at one"
+          },
+          "execution_timeout_sec": {
+            "type": "number",
+            "exclusiveMinimum": 0,
+            "maximum": 1200.0,
+            "description": "How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result."
+          },
+          "idempotency_key": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 256,
+            "description": "Durable request identity; shape mutations derive it from document, starting revision and payload when omitted. An identical request is answered from its receipt (request_receipt.replayed) instead of running twice. It runs again when nothing would be duplicated: a create that left no file, or the same edit after mode=revert. An identical edit that FAILED is not run again: pass a new key to repeat it."
+          },
+          "expected_revision": {
+            "type": "string",
+            "description": "Starting revision from get_model_context; required with idempotency_key or plan_id"
+          }
+        }
       }
     },
     "run_transaction": {
@@ -6532,7 +8009,7 @@
           },
           "document_path": {
             "type": "string",
-            "description": "Active saved part path; required with idempotency_key or plan_id"
+            "description": "Saved part the request is keyed to: required with idempotency_key or plan_id, which activate it first; without them it is not used and the tool works on the active document"
           },
           "expected_revision": {
             "type": "string",
@@ -6594,7 +8071,7 @@
           },
           "document_path": {
             "type": "string",
-            "description": "Active saved part path; required with idempotency_key or plan_id"
+            "description": "Saved part the request is keyed to: required with idempotency_key or plan_id, which activate it first; without them it is not used and the tool works on the active document"
           },
           "expected_revision": {
             "type": "string",
@@ -6625,7 +8102,7 @@
           "transform": {
             "type": "object",
             "additionalProperties": false,
-            "description": "Places the reference mesh in model mm (Y up, X width, Z depth): matrix (4x4 rows) or translate, rotate_deg [x,y,z] (extrinsic X, then Y, then Z) and scale (mm per mesh unit). A Z-up mesh facing -Y needs rotate_deg [-90,0,0]; omit for a mesh already in model coordinates.",
+            "description": "Mesh to model mm (Y up): matrix (4x4 rows) or translate, rotate_deg [x,y,z] (extrinsic X, Y, Z), scale (mm per unit); a Z-up mesh facing -Y: rotate_deg [-90,0,0]",
             "properties": {
               "matrix": {
                 "type": "array",
@@ -6689,6 +8166,16 @@
             },
             "description": "{axis, offset_mm} or {origin, normal}, e.g. {\"axis\": \"Y\", \"offset_mm\": 190}"
           },
+          "zone": {
+            "type": "array",
+            "items": {
+              "type": "array",
+              "items": {
+                "type": "number"
+              }
+            },
+            "description": "Cut both sections to this box and frame on it"
+          },
           "bodies": {
             "type": "array",
             "minItems": 1,
@@ -6711,6 +8198,15 @@
             "exclusiveMinimum": 0,
             "maximum": 1200.0,
             "description": "How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result."
+          },
+          "return_images": {
+            "type": "string",
+            "enum": [
+              "paths",
+              "thumbnails",
+              "inline"
+            ],
+            "description": "thumbnails 256 px (default), inline full size, or paths"
           }
         },
         "required": [
@@ -6798,6 +8294,15 @@
             "exclusiveMinimum": 0,
             "maximum": 1200.0,
             "description": "How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result."
+          },
+          "return_images": {
+            "type": "string",
+            "enum": [
+              "paths",
+              "thumbnails",
+              "inline"
+            ],
+            "description": "thumbnails 256 px (default), inline full size, or paths"
           }
         },
         "required": [
@@ -6849,6 +8354,86 @@
           "origin",
           "direction"
         ]
+      }
+    },
+    "server_memory": {
+      "name": "server_memory",
+      "description": "Memory of the MCP server process itself (not SolidWorks): private MB, object types, and with tracemalloc the lines that allocated most. start_tracing=true starts tracemalloc (it sees only later allocations; SOLIDWORKS_MCP_TRACEMALLOC=1 starts it with the server).",
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [],
+        "properties": {
+          "start_tracing": {
+            "type": "boolean",
+            "default": false
+          },
+          "stop_tracing": {
+            "type": "boolean",
+            "default": false
+          },
+          "top": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 50,
+            "default": 12
+          },
+          "object_types": {
+            "type": "boolean",
+            "default": true
+          },
+          "execution_timeout_sec": {
+            "type": "number",
+            "exclusiveMinimum": 0,
+            "maximum": 1200.0,
+            "description": "How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result."
+          }
+        }
+      }
+    },
+    "session_lease": {
+      "name": "session_lease",
+      "description": "A lease of the SolidWorks session for one session of the client (voluntary): acquire with a label gives a token; while another token holds it restart_solidworks and the automatic restart before a build refuse (SESSION_LEASED) and get_executor_status shows session_owner. renew keeps it (ttl_sec, default 3600), release ends it; it also ends when its server process is gone.",
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [],
+        "properties": {
+          "action": {
+            "type": "string",
+            "enum": [
+              "status",
+              "acquire",
+              "renew",
+              "release"
+            ],
+            "default": "status"
+          },
+          "label": {
+            "type": "string",
+            "maxLength": 80
+          },
+          "ttl_sec": {
+            "type": "number",
+            "minimum": 60,
+            "maximum": 14400,
+            "default": 3600
+          },
+          "token": {
+            "type": "string"
+          },
+          "force": {
+            "type": "boolean",
+            "default": false,
+            "description": "Take or end a lease another session holds (ask the user first)"
+          },
+          "execution_timeout_sec": {
+            "type": "number",
+            "exclusiveMinimum": 0,
+            "maximum": 1200.0,
+            "description": "How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result."
+          }
+        }
       }
     },
     "set_body_color": {
@@ -6912,7 +8497,7 @@
           },
           "document_path": {
             "type": "string",
-            "description": "Active saved part path; required with idempotency_key or plan_id"
+            "description": "Saved part the request is keyed to: required with idempotency_key or plan_id, which activate it first; without them it is not used and the tool works on the active document"
           },
           "expected_revision": {
             "type": "string",
@@ -6973,7 +8558,7 @@
           },
           "document_path": {
             "type": "string",
-            "description": "Active saved part path; required with idempotency_key or plan_id"
+            "description": "Saved part the request is keyed to: required with idempotency_key or plan_id, which activate it first; without them it is not used and the tool works on the active document"
           },
           "expected_revision": {
             "type": "string",
@@ -6987,7 +8572,7 @@
     },
     "set_face_colors": {
       "name": "set_face_colors",
-      "description": "Appearance / colour / paint faces of the active part by rules, one call for the whole model: [{rgb, component | body | feature, surface_kind, bbox, transparency, label}]. component covers the faces made by that program component and by the components it consumed; later rules win; mirrored bodies copy the colour of the mirror-image face (propagate_mirror). Every write is a VT_R8 array read back; the answer counts faces per colour and body. Does not save: save_document keeps the colours. In a shape program, model.appearance does the same after every build.",
+      "description": "Appearance / colour / paint faces of the active part by rules, one call for the whole model: [{rgb, component | body | feature, surface_kind, bbox, normal_dir, inside_outline, transparency, label}]. component covers the faces made by that program component and by the components it consumed; later rules win; mirrored bodies copy the colour of the mirror-image face (propagate_mirror). keep=true keeps the rules in the part: execute_python that changes the tree, delete_features, shape edits and apply_colour_rules colour new faces again (a label replaces its kept rule); each time they paint every face of the part, a minute or more with dozens of rules on a large part. Every write is read back; the answer counts faces per colour and body; mirror and pattern instances take the colours of their seed at every rebuild (instance_colours; keep_instance_colours=true keeps the written ones). Does not save: save_document keeps the colours and rules. In a shape program, model.appearance does the same after every build.",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -7036,6 +8621,52 @@
                   },
                   "description": "[[min x,y,z],[max x,y,z]] mm: face centre inside"
                 },
+                "normal_dir": {
+                  "type": "array",
+                  "items": {
+                    "type": "number"
+                  },
+                  "description": "[x,y,z]: faces whose outward normal lies within normal_tolerance_deg (30) of it over normal_min_share (0.5) of their area"
+                },
+                "normal_tolerance_deg": {
+                  "type": "number",
+                  "exclusiveMinimum": 0,
+                  "maximum": 180
+                },
+                "normal_min_share": {
+                  "type": "number",
+                  "exclusiveMinimum": 0,
+                  "maximum": 1
+                },
+                "inside_outline": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "plane",
+                    "polygon"
+                  ],
+                  "description": "Faces seen through a closed outline: plane {origin, normal} or {axis, offset_mm}, polygon [[x,y,z], ...] model mm, direction from the outline to the faces (default the plane normal, else its opposite); a face is in when its interior point lies inside the outline along direction and it is the first surface met there",
+                  "properties": {
+                    "plane": {
+                      "type": "object"
+                    },
+                    "polygon": {
+                      "type": "array",
+                      "items": {
+                        "type": "array",
+                        "items": {
+                          "type": "number"
+                        }
+                      }
+                    },
+                    "direction": {
+                      "type": "array",
+                      "items": {
+                        "type": "number"
+                      }
+                    }
+                  }
+                },
                 "transparency": {
                   "type": "number",
                   "minimum": 0,
@@ -7050,6 +8681,16 @@
           "propagate_mirror": {
             "type": "boolean",
             "default": true
+          },
+          "keep_instance_colours": {
+            "type": "boolean",
+            "default": false,
+            "description": "Switch PropagateVisualProperty off on the mirrors and patterns whose instances the rules colour, so the colours stay after a rebuild"
+          },
+          "keep": {
+            "type": "boolean",
+            "default": false,
+            "description": "Keep the rules in the part and colour new faces again after later changes"
           },
           "document_path": {
             "type": "string",
@@ -7099,6 +8740,84 @@
         "required": [
           "rules"
         ]
+      }
+    },
+    "set_sketch_plane": {
+      "name": "set_sketch_plane",
+      "description": "Put a sketch onto another plane (Front, Top, Right or a plane name): the fix for a sketch whose plane is gone. By default the geometry must stay: when a body changes (volume beyond 1e-5 of it, faces or box) the sketch goes back onto its plane, or the part back to the checkpoint, and the answer is GEOMETRY_CHANGED with the differences; keep_geometry=false moves it on purpose. The answer has the bodies, the health of the tree and an undo call; not saved.",
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "sketch",
+          "plane"
+        ],
+        "properties": {
+          "sketch": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Name of the sketch"
+          },
+          "plane": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Front, Top, Right or a plane name"
+          },
+          "keep_geometry": {
+            "type": "boolean",
+            "default": true,
+            "description": "Undo the change when a body changes"
+          },
+          "checkpoint": {
+            "type": "boolean",
+            "default": true,
+            "description": "Copy the part to a checkpoint first (restore_checkpoint undoes)"
+          },
+          "document_path": {
+            "type": "string",
+            "description": "Absolute path of the part; it is activated or opened. Default: the active document"
+          },
+          "allow_unsaved_document": {
+            "type": "boolean",
+            "default": false,
+            "description": "Explicitly allow first geometry in an unsaved document"
+          },
+          "save_path": {
+            "type": "string",
+            "description": "Save unsaved document before first geometry"
+          },
+          "budget": {
+            "type": "object",
+            "additionalProperties": true,
+            "description": "Stop-loss limits"
+          },
+          "ui_guard": {
+            "type": "object",
+            "additionalProperties": true,
+            "description": "Watchdog and known-dialog policy"
+          },
+          "recovery": {
+            "type": "object",
+            "additionalProperties": true,
+            "description": "Finite recovery policy; auto retry is capped at one"
+          },
+          "execution_timeout_sec": {
+            "type": "number",
+            "exclusiveMinimum": 0,
+            "maximum": 1200.0,
+            "description": "How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result."
+          },
+          "idempotency_key": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 256,
+            "description": "Durable request identity; shape mutations derive it from document, starting revision and payload when omitted. An identical request is answered from its receipt (request_receipt.replayed) instead of running twice. It runs again when nothing would be duplicated: a create that left no file, or the same edit after mode=revert. An identical edit that FAILED is not run again: pass a new key to repeat it."
+          },
+          "expected_revision": {
+            "type": "string",
+            "description": "Starting revision from get_model_context; required with idempotency_key or plan_id"
+          }
+        }
       }
     },
     "set_units": {
@@ -7154,7 +8873,7 @@
           },
           "document_path": {
             "type": "string",
-            "description": "Active saved part path; required with idempotency_key or plan_id"
+            "description": "Saved part the request is keyed to: required with idempotency_key or plan_id, which activate it first; without them it is not used and the tool works on the active document"
           },
           "expected_revision": {
             "type": "string",
@@ -7271,7 +8990,7 @@
           },
           "document_path": {
             "type": "string",
-            "description": "Active saved part path; required with idempotency_key or plan_id"
+            "description": "Saved part the request is keyed to: required with idempotency_key or plan_id, which activate it first; without them it is not used and the tool works on the active document"
           },
           "expected_revision": {
             "type": "string",
@@ -7328,7 +9047,7 @@
           },
           "document_path": {
             "type": "string",
-            "description": "Active saved part path; required with idempotency_key or plan_id"
+            "description": "Saved part the request is keyed to: required with idempotency_key or plan_id, which activate it first; without them it is not used and the tool works on the active document"
           },
           "expected_revision": {
             "type": "string",
@@ -7430,7 +9149,7 @@
           },
           "document_path": {
             "type": "string",
-            "description": "Active saved part path; required with idempotency_key or plan_id"
+            "description": "Saved part the request is keyed to: required with idempotency_key or plan_id, which activate it first; without them it is not used and the tool works on the active document"
           },
           "expected_revision": {
             "type": "string",
@@ -7440,6 +9159,182 @@
         "required": [
           "segments"
         ]
+      }
+    },
+    "split_part_to_assembly": {
+      "name": "split_part_to_assembly",
+      "description": "Make one part file per group of bodies of a saved multibody part and an assembly of them in the same place. Every body keeps its name and colours (face, feature, body and part colours as shown). link=\"none\" (default): a part file holds copies of its own bodies only, with no external reference, and the colour rules the source keeps for them (set_face_colors keep=true); link=\"derived\" inserts the whole source with a live link (every file holds the whole source and follows it). groups: {part name: [body names]}; bodies in no group come back in left_out. The parts go to directory as <name>.SLDPRT, the assembly to assembly_path with every component fixed at the origin; the answer compares the volumes with the source and counts live external references. The new assembly is the active document afterwards.",
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "document_path",
+          "groups",
+          "directory",
+          "assembly_path"
+        ],
+        "properties": {
+          "document_path": {
+            "type": "string",
+            "description": "Absolute path of the saved multibody part"
+          },
+          "groups": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "description": "{part name: [body names]}: one part file per entry"
+          },
+          "directory": {
+            "type": "string",
+            "description": "Absolute folder for the part files"
+          },
+          "assembly_path": {
+            "type": "string",
+            "description": "Absolute path of the new .SLDASM"
+          },
+          "link": {
+            "type": "string",
+            "enum": [
+              "none",
+              "derived"
+            ],
+            "default": "none"
+          },
+          "overwrite": {
+            "type": "boolean",
+            "default": false
+          },
+          "allow_unsaved_document": {
+            "type": "boolean",
+            "default": false,
+            "description": "Explicitly allow first geometry in an unsaved document"
+          },
+          "save_path": {
+            "type": "string",
+            "description": "Save unsaved document before first geometry"
+          },
+          "budget": {
+            "type": "object",
+            "additionalProperties": true,
+            "description": "Stop-loss limits"
+          },
+          "ui_guard": {
+            "type": "object",
+            "additionalProperties": true,
+            "description": "Watchdog and known-dialog policy"
+          },
+          "recovery": {
+            "type": "object",
+            "additionalProperties": true,
+            "description": "Finite recovery policy; auto retry is capped at one"
+          },
+          "execution_timeout_sec": {
+            "type": "number",
+            "exclusiveMinimum": 0,
+            "maximum": 1200.0,
+            "description": "How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result."
+          },
+          "idempotency_key": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 256,
+            "description": "Durable request identity; shape mutations derive it from document, starting revision and payload when omitted. An identical request is answered from its receipt (request_receipt.replayed) instead of running twice. It runs again when nothing would be duplicated: a create that left no file, or the same edit after mode=revert. An identical edit that FAILED is not run again: pass a new key to repeat it."
+          },
+          "expected_revision": {
+            "type": "string",
+            "description": "Starting revision from get_model_context; required with idempotency_key or plan_id"
+          }
+        }
+      }
+    },
+    "suppress_features": {
+      "name": "suppress_features",
+      "description": "Suppress or unsuppress features of a part in one call. Suppressing a feature suppresses what depends on it (also_changed); unsuppressing brings back the named features only, unless dependents=true. Bodies that come back get their names again (SolidWorks gives them default names). A checkpoint is taken first; the answer has the bodies changed, the health of the tree with new problems named and an undo call; the part is not saved.",
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "names"
+        ],
+        "properties": {
+          "names": {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 200,
+            "uniqueItems": true,
+            "items": {
+              "type": "string",
+              "minLength": 1
+            },
+            "description": "Feature names"
+          },
+          "state": {
+            "type": "string",
+            "enum": [
+              "suppressed",
+              "unsuppressed"
+            ],
+            "default": "suppressed"
+          },
+          "dependents": {
+            "type": "boolean",
+            "default": false,
+            "description": "Unsuppress: what was suppressed with them comes back too"
+          },
+          "checkpoint": {
+            "type": "boolean",
+            "default": true,
+            "description": "Copy the part to a checkpoint first (restore_checkpoint undoes)"
+          },
+          "document_path": {
+            "type": "string",
+            "description": "Absolute path of the part; it is activated or opened. Default: the active document"
+          },
+          "allow_unsaved_document": {
+            "type": "boolean",
+            "default": false,
+            "description": "Explicitly allow first geometry in an unsaved document"
+          },
+          "save_path": {
+            "type": "string",
+            "description": "Save unsaved document before first geometry"
+          },
+          "budget": {
+            "type": "object",
+            "additionalProperties": true,
+            "description": "Stop-loss limits"
+          },
+          "ui_guard": {
+            "type": "object",
+            "additionalProperties": true,
+            "description": "Watchdog and known-dialog policy"
+          },
+          "recovery": {
+            "type": "object",
+            "additionalProperties": true,
+            "description": "Finite recovery policy; auto retry is capped at one"
+          },
+          "execution_timeout_sec": {
+            "type": "number",
+            "exclusiveMinimum": 0,
+            "maximum": 1200.0,
+            "description": "How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result."
+          },
+          "idempotency_key": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 256,
+            "description": "Durable request identity; shape mutations derive it from document, starting revision and payload when omitted. An identical request is answered from its receipt (request_receipt.replayed) instead of running twice. It runs again when nothing would be duplicated: a create that left no file, or the same edit after mode=revert. An identical edit that FAILED is not run again: pass a new key to repeat it."
+          },
+          "expected_revision": {
+            "type": "string",
+            "description": "Starting revision from get_model_context; required with idempotency_key or plan_id"
+          }
+        }
       }
     },
     "sync_model_graph": {
@@ -7509,7 +9404,7 @@
           },
           "document_path": {
             "type": "string",
-            "description": "Active saved part path; required with idempotency_key or plan_id"
+            "description": "Saved part the request is keyed to: required with idempotency_key or plan_id, which activate it first; without them it is not used and the tool works on the active document"
           },
           "expected_revision": {
             "type": "string",
@@ -7589,6 +9484,15 @@
             "exclusiveMinimum": 0,
             "maximum": 1200.0,
             "description": "How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result."
+          },
+          "return_images": {
+            "type": "string",
+            "enum": [
+              "paths",
+              "thumbnails",
+              "inline"
+            ],
+            "description": "thumbnails 256 px (default), inline full size, or paths"
           }
         },
         "required": [

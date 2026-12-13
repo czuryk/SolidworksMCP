@@ -20,8 +20,10 @@ import win32com.client
 
 from ..constants import SwErrors, SwPlanes
 from .com_utils import (ComAdapter, array_r8, com_get, create_select_data,
-                        resolve_solidworks_constant, select_by_id2,
-                        transform_point, typed)
+                        read_scope, resolve_solidworks_constant,
+                        select_by_id2, transform_point, typed)
+from .feature_health import wrap
+from .feature_index import tree_entries
 from .runtime import atomic_json_write, structured_error
 
 
@@ -75,30 +77,16 @@ class ParametricSketchOperations:
                 current_doc = refreshed
 
     def _snapshot_feature_names_parametric(self, doc):
-        names = set()
-        feature = com_get(doc, "FirstFeature", default=None)
-        guard = 0
-        while feature is not None and guard < 10000:
-            guard += 1
-            names.add(str(com_get(feature, "Name", default="")))
-            feature = com_get(feature, "GetNextFeature", default=None)
-        return names
+        return {entry.name for entry in tree_entries(self, doc, include_sub=False)}
 
     def _find_new_sketch_feature(self, doc, previous_names):
         """Return the newest ProfileFeature created after a snapshot."""
         candidate = None
-        feature = com_get(doc, "FirstFeature", default=None)
-        guard = 0
-        while feature is not None and guard < 10000:
-            guard += 1
-            name = str(com_get(feature, "Name", default=""))
-            feature_type = str(com_get(
-                feature, "GetTypeName2", default="")).lower()
-            if name not in previous_names and feature_type in {
+        for entry in tree_entries(self, doc, include_sub=False):
+            if entry.name not in previous_names and entry.type.lower() in {
                     "profilefeature", "3dprofilefeature"}:
-                candidate = feature
-            feature = com_get(feature, "GetNextFeature", default=None)
-        return candidate
+                candidate = entry.name
+        return None if candidate is None else self._find_sketch_feature(doc, candidate)
 
     def _rollback_created_sketch(self, created_feature, requested_name):
         if created_feature is None:
@@ -164,12 +152,12 @@ class ParametricSketchOperations:
             feat = self._find_feature(doc, name)
             if feat is not None:
                 return feat
-        feat = com_get(doc, "FirstFeature", default=None)
-        while feat is not None:
-            if str(com_get(feat, "Name", default="")) == name:
-                return feat
-            feat = com_get(feat, "GetNextFeature", default=None)
-        return None
+        # The walk keeps its COM objects: they are released inside the command scope.
+        with read_scope(self):
+            entries = tree_entries(self, doc, include_sub=False, keep=True)
+            found = next((wrap(entry.feature) for entry in entries if entry.name == name), None)
+            del entries
+        return found
 
     def _sketch_specific(self, feature):
         return com_get(feature, "GetSpecificFeature2", default=None)

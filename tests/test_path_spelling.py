@@ -59,6 +59,24 @@ class SpellingTests(unittest.TestCase):
         self.assertNotEqual(proper, rebuilt)
         self.assertEqual(geometry_state(document(self.lower))['path'], os.path.realpath(self.path))
 
+    def test_an_unchanged_part_opened_under_another_spelling_stays_unchanged(self):
+        # Found live (6.34): a part opened as d:\... failed every inspection and export with
+        # OBSERVATION_STATE_CHANGED, because the stored state carries the spelling on disk.
+        from solidworks_mcp.automation.shape_observation import ensure_unchanged
+        from solidworks_mcp.shape_program import ProgramError
+        opened = document(self.lower)
+        state = geometry_state(opened)
+        self.assertNotEqual(state['path'], self.lower)
+        automation = SimpleNamespace(app=SimpleNamespace(ActiveDoc=opened))
+        ensure_unchanged(automation, opened, state)
+        rebuilt = document(self.lower, stamp=8)
+        with self.assertRaises(ProgramError) as caught:
+            ensure_unchanged(SimpleNamespace(app=SimpleNamespace(ActiveDoc=rebuilt)), rebuilt, state)
+        self.assertEqual(caught.exception.code, 'OBSERVATION_STATE_CHANGED')
+        other = document(Path(self.temp.name) / 'Other.SLDPRT')
+        with self.assertRaises(ProgramError):
+            ensure_unchanged(SimpleNamespace(app=SimpleNamespace(ActiveDoc=other)), opened, state)
+
     def test_the_request_layer_opens_a_part_under_the_callers_spelling(self):
         arguments = {'mode': 'edit', 'document_path': str(self.path), 'expected_revision': 'rev1',
                      'parameters': {'H': 120}}

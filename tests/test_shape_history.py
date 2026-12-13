@@ -134,6 +134,10 @@ class RevertTests(unittest.TestCase):
         self.opened.side_effect = [{'success': False, 'message': 'cannot open'}, {'success': True}]
         result = self.revert()
         error = result['data']['error']
+        # A failed revert keeps its safety copy on purpose (details.checkpoint); the test removes it.
+        checkpoint = Path(error['details']['checkpoint'])
+        self.addCleanup(checkpoint.unlink, missing_ok=True)
+        self.assertTrue(checkpoint.is_file())
         self.assertEqual(error['code'], 'REVERT_FAILED')
         self.assertTrue(error['document_restored'])
         self.assertEqual(self.path.read_bytes(), b'current state')

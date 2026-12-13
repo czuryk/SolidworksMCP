@@ -1,6 +1,7 @@
 """Pure dependency planning for incremental native shape changes."""
 import json
 from .shape_equations import topology
+from .shape_freeform import next_tail
 
 
 # These nodes read the live body of their first seed while they are built.
@@ -18,6 +19,8 @@ def hidden_host_consumers(new_specs,changed):
     """
     hosts={s['seeds'][0] for s in new_specs if s['id'] in changed and s['kind'] in LIVE_HOST_KINDS}
     hosts|={seed for s in new_specs if s['id'] in changed and s['kind'] in LIVE_SEED_KINDS for seed in s['seeds']}
+    # Extrudes and surface curves read the live bodies of their scope, end body and face host.
+    hosts|={host for s in new_specs if s['id'] in changed for host in s.get('live_hosts') or []}
     return {s['id'] for s in new_specs if s['id'] not in changed and hosts & set(
         s['seeds'] if s['kind'] in {'combine','place'} else s.get('consumes') or [])}
 
@@ -55,6 +58,7 @@ def reconcile_plan(old_specs,new_specs,rebuild_native_shapes=False):
     while True:
         more={s['id'] for s in old_specs+new_specs if set(s.get('seeds') or []) & changed}
         more|=hidden_host_consumers(new_specs,changed)
+        more|=next_tail(new_specs,changed)
         if more.issubset(changed):break
         changed.update(more)
     return {'remove':[s['id'] for s in reversed(old_specs) if s['id'] in changed],

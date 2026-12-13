@@ -79,14 +79,15 @@ the exact reversed parameterization once, checks native health, and retains that
 choice in the native record for edits. This changes neither the geometric locus
 nor the shape family; failed recovery remains an error.
 
-Native STL reading uses a typed ITessellation interface, caches shared vertex
-data, and temporarily enables ISldWorks.CommandInProgress for the read loop.
-The previous command state is restored on both success and failure. Requested
-mesh tolerances remain explicit and no display mesh or global STL preferences
-are substituted. The delivery manifest records per-body tessellation counts,
-native data reads and elapsed time.
+Since 6.34.0rc1 the STL meshes come from SOLIDWORKS itself: one 3MF of the whole
+part, split per body (the STL of the faces of a body as the fallback), inside one
+ISldWorks.CommandInProgress scope per export. The system STL and 3MF options are
+journaled on disk before they change and restored afterwards; the selection is
+recorded and selected again. Requested mesh tolerances remain explicit and no
+display mesh is substituted. The delivery manifest records per-body facet counts,
+how each mesh was made, the options read back and the times.
 
-The default catalog contains 13 tools. Start with `get_model_context`, inspect
+The default catalog contains 17 tools. Start with `get_model_context`, inspect
 the reference images and write a compact `execute_model_code` shape program.
 Use Python functions and loops to compose the volumes. Native profiles, frames,
 parameter bindings, checkpoints and automatic observations belong to the compiler.
@@ -301,6 +302,45 @@ The default response stays compact and omits source.
 Legacy CAD tools also use the serial STA executor. Their individual geometry
 validation and rollback contracts remain separate from the shape compiler.
 
+## Parts without a shape program
+
+A part built by hand, imported or grown past a shape program
+(`get_model_context` reports `document_editable: false`) is changed by scripts:
+`expert_tools` → `execute_python` with `script_path`, `args` and `checkpoint=true`.
+Read `model_api_lookup("python")` first: it lists the helpers and the COM traps
+they avoid. Script files keep their line numbers in tracebacks, `register_helpers`
+runs your own helper files before every script, and `namespace="session"` keeps
+names between calls while the same document is active. A running script shows
+its output in `RUNNING` answers, and every answer, after a failure too, says what
+the script changed: bodies, sheets, features and the health of the tree.
+
+Checked helpers build a feature and compare it with what was asked before they
+keep it: `extrude_checked`, `sweep_checked`, `revolve_checked`, `loft_checked` and
+`insert_and_pocket`, an insert and its pocket with a wall clearance for
+multi-colour printing (`model_api_lookup("python_build")`). A wrong result is
+deleted again and the answer says why nothing was built.
+
+Take a checkpoint before risky work (`create_checkpoint`, `restore_checkpoint`).
+`feature_health` lists every feature with an error or a warning; `delete_features`
+deletes exactly the named features and refuses a cascade; `suppress_features`,
+`set_sketch_plane`, `group_features`, `reorder_feature` and `rollback_to` change
+the tree with a body comparison and an undo call. `import_file` opens STEP, IGES
+and Parasolid files as new parts with a diagnosis of their bodies.
+
+## Assemblies
+
+Every tool either works on an active assembly or answers
+`ASSEMBLY_NOT_SUPPORTED` before it changes anything. `get_model_context` reads
+the components, their placement and the mates; script helpers place, move, fix
+and mate components (`model_api_lookup("assembly")`). An assembly program in
+`execute_model_code` declares parts, ports, mates, subassemblies, patterns,
+mirrors and motion checks; like a shape program it is analyzed without
+SOLIDWORKS, created in one call, edited with the fewest native changes and
+reverted. Parts can be built top down from assembly parameters or a master
+skeleton part. `split_part_to_assembly` turns a multibody part into part files
+and an assembly in place; `inspect_model` checks interference, clearance and
+motion; `export_model` delivers STEP, one STL per part and 3MF with a manifest.
+
 ## Program limits
 
 Shape programs accept up to **512 components** at the interpreter boundary. A
@@ -311,7 +351,8 @@ body/feature counts. Read the active values with `model_api_lookup(topic="limits
 
 Pattern count remains 2–100 including the seed; combine expected_bodies remains
 1–32. Source is limited to 150,000 characters, range to 10,000 entries and execution
-to 50,000 line events. Delivery still accepts 1–64 named bodies. STL triangle
+to 50,000 line events. Delivery accepts 1–64 named bodies by default and up to 1000
+with `export_model(max_bodies=...)`. STL triangle
 budgets, native record size and diagnostic face budgets remain separate.
 
 Nested patterns can expand far beyond their component count. Analyze estimates

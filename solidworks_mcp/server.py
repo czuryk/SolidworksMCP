@@ -10,6 +10,20 @@ Section View API are typed-only (FirstOffset/FirstReverseDirection,
 CreateSectionView/RemoveSectionView).
 Author: Samsaam Ali Baig
 
+New in v6.36.0: feature_health (What's Wrong list, broken end-condition references, dangling sketch
+relations in one call; summary in execute_python answers that change the tree); delete_features and
+delete_feature delete exactly the named features with swDelete_Advanced and refuse when dependents
+would break (DeleteSelection2 0 still took the features using a body along, and 3 meant children);
+"Show errors every rebuild" is off while the server works, so no What's Wrong dialog blocks it.
+New in v6.35.0: every tool refuses unknown arguments (nested expert arguments too) and renames a
+few aliases (path -> filepath, tool -> name); checkpoints of a part (create_checkpoint,
+list_checkpoints, restore_checkpoint, execute_python(checkpoint=true)); extrude end-condition codes
+from swconst (up to surface was sent as offset from surface, offset as up to body); body_pairs up
+to 32.
+New in v6.34.0: STL meshes from SolidWorks itself (one 3MF of all bodies, split per body; STL of
+the faces of a body as the fallback) instead of per-facet ITessellation reads, which are removed;
+system STL options set once per export, journaled on disk and restored (also after a crash);
+balanced CommandInProgress (SolidWorks counts it); Kiro as a long-wait client.
 New in v6.32.0: compare_mesh findings beyond distances (turned faces,
 moved creases, sub-tolerance offsets, accept, baseline), probe_reference for the reference mesh,
 long waits for Claude Code as the client, short RUNNING and compact inspection answers, flat
@@ -378,14 +392,17 @@ sketch_contour, screenshots, async execution.
 """
 
 import io
+import math
 import base64
 import asyncio
 import os
 import numpy as np  # Load the native runtime before any STA connection to SolidWorks.
 import sys
 import json
+import contextlib
 import copy
 import logging
+import re
 import subprocess
 import traceback
 import tempfile
@@ -403,6 +420,8 @@ from mcp.types import Tool, TextContent, ImageContent, CallToolResult, JSONRPCMe
 from .automation import SolidWorksAutomation
 from . import __version__
 from .automation.jobs import JobManager
+from .automation.rebuild_dialogs import (suppress as suppress_rebuild_dialogs,
+                                         restore as restore_rebuild_dialogs)
 from .automation.com_utils import (com_get, typed, select_by_id2,
                                    select_by_ray, get_modeler,
                                    detect_modal_dialog, get_typed_module)
@@ -413,6 +432,7 @@ from .tool_registry import (NEW_TOOLS, NEW_TOOL_NAMES, MUTATING_TOOLS,
                             FIRST_GEOMETRY_TOOLS, augment_tool_schemas,
                             dispatch_new_tool)
 from .automation.runtime import enrich_legacy_error
+from .automation.assembly_support import assembly_gate
 from .shape_tools import SHAPE_TOOL_NAMES
 from .schema_portability import portable_tool, schema_profile
 from .automation.shape_service import SHAPE_INSTRUCTIONS
@@ -480,9 +500,18 @@ LONG_WAIT_SEC = min(MAX_WAIT_SEC, long_wait_default())
 # "timeout" (default 1e8 ms) and aborts a silent stdio call after 30 min; progress notifications,
 # sent here every 10 s, reset that idle timer (checked in Claude Code 2.1.321). The desktop app's
 # MCP bridge (clientInfo local-agent-mode-<server>) cuts every call at 60 s whatever the progress
-# and restarts the server (measured): it keeps SYNC_WAIT_SEC. SOLIDWORKS_MCP_LONG_WAIT_CLIENTS adds
-# names; SOLIDWORKS_MCP_LONG_WAIT=0 turns long waits off for every client.
-DEFAULT_LONG_WAIT_CLIENTS = {'claude-code'}
+# and restarts the server (measured): it keeps SYNC_WAIT_SEC. Kiro (clientInfo kiro, checked in the
+# kiro-agent extension of Kiro IDE 1.5.49, MCP client 0.66.123) calls every MCP tool with a request
+# timeout of 86 400 000 ms (24 h) and sends no progress token, so a whole build or export fits one
+# call. SOLIDWORKS_MCP_LONG_WAIT_CLIENTS adds names; SOLIDWORKS_MCP_LONG_WAIT=0 turns long waits
+# off for every client.
+DEFAULT_LONG_WAIT_CLIENTS = {'claude-code', 'kiro'}
+# What known long-wait clients allow for one call (get_executor_status client.transport).
+LONG_WAIT_CLIENT_FACTS = {
+    'claude-code': {'call_limit': 'minutes', 'progress_extends_idle_timeout': True},
+    'kiro': {'call_limit_sec': 86400, 'progress_extends_call': False,
+             'measured': 'kiro-agent MCP client: tools/call timeout 864e5 ms, no progress token'},
+}
 LONG_WAIT_CLIENTS = DEFAULT_LONG_WAIT_CLIENTS | {
     name.strip().lower() for name in os.environ.get('SOLIDWORKS_MCP_LONG_WAIT_CLIENTS', '').split(',')
     if name.strip()}
@@ -490,12 +519,179 @@ LONG_WAIT_CLIENTS = DEFAULT_LONG_WAIT_CLIENTS | {
 SHORT_CALL_CLIENT_PREFIXES = ('local-agent-mode',)
 # Long operations publish their phase for RUNNING answers; resolved late for test patching.
 sw_automation._runtime.progress_sink = lambda stage: cad_executor.report_stage(stage)
+cad_executor.before_running = sw_automation._runtime.heartbeat
+
+
+def _solidworks_facts():
+    """COM-free facts of SolidWorks for a RUNNING answer.
+
+    On the car body an agent left the server seven times in one operation (PowerShell Get-Process, its own window list)
+    to tell work from a hang; a real hang answered stage "running" and progress null at its 1065th second. A dialog
+    blocks the window (the main frame is disabled); a hung window does not answer WM_NULL within a second.
+    """
+    from .automation.com_utils import detect_modal_dialog
+    state = detect_modal_dialog(include_controls=True) or {}
+    facts = {}
+    blocking = [item for item in state.get('window_details') or [] if isinstance(item, dict) and item.get('blocking')]
+    if blocking:
+        facts['dialogs'] = [{key: item.get(key) for key in ('title', 'classification', 'buttons') if item.get(key)}
+                            for item in blocking[:3]]
+    elif state.get('dialogs'):
+        facts['dialogs'] = [{'title': title} for title in state['dialogs'][:3]]
+    hwnd = state.get('main_window_hwnd')
+    if hwnd:
+        facts['responding'] = _window_answers(hwnd)
+    if state.get('main_window_enabled') is False:
+        facts['main_window_enabled'] = False
+    return facts or None
+
+
+def _window_answers(hwnd, timeout_ms=1000):
+    """Whether a window answers WM_NULL within timeout_ms (SendMessageTimeout, SMTO_ABORTIFHUNG); None if unknown."""
+    try:
+        import ctypes
+        from ctypes import wintypes
+        result = ctypes.c_size_t(0)
+        answered = ctypes.windll.user32.SendMessageTimeoutW(wintypes.HWND(int(hwnd)), 0, 0, 0, 0x0002,
+                                                             int(timeout_ms), ctypes.byref(result))
+        return bool(answered)
+    except Exception:
+        return None
+
+
+cad_executor.running_facts = _solidworks_facts
+
+FORCE_STUCK_SEC = 300.
+
+
+def _session_owner():
+    try:
+        from .automation.session_owner import live_owner, public
+        return public(live_owner())
+    except Exception:
+        return None
+
+
+def _leased_by_other(token):
+    """R5: the public record of a session lease another token holds, or None."""
+    try:
+        from .automation.session_owner import holds
+        return holds(token)
+    except Exception:
+        return None
+
+
+def _leased_failure(token):
+    owner = _leased_by_other(token)
+    return failure('SESSION_LEASED', f"SolidWorks is leased by {owner['label']!r} for {owner['expires_in_sec']} s "
+                   'more: restart_solidworks waits for its release (or pass its lease_token)', owner=owner)
+
+
+def _stuck_signs(min_stuck_sec, samples=2):
+    """R1: the facts that tell a hung SolidWorks from a long honest operation, and the verdict.
+
+    Stuck: the running operation has gone min_stuck_sec without progress and SolidWorks does not answer its window
+    (sampled twice), used no CPU for that long or a dialog holds it (the live acceptance of 13.12.2026: a message box
+    held the call, and an idle SolidWorks never advanced its CPU time; neither counted, so neither hang could be
+    ended). Without a running operation: the window does not answer or a dialog blocks it (the queue is free, so
+    restart_solidworks without force can be tried first otherwise).
+    """
+    sample = getattr(cad_executor, 'before_running', None)
+    if sample is not None:
+        # A fresh CPU sample: the last one is only as recent as the last answer that waited on the operation.
+        try:
+            sample()
+        except Exception:
+            pass
+    active = cad_executor.active_facts()
+    facts = {}
+    for index in range(samples):
+        facts = _solidworks_facts() or {}
+        if facts.get('responding') is not False:
+            break
+        if index + 1 < samples:
+            time.sleep(1.)
+    signs = {'operation': active, 'solidworks': facts, 'min_stuck_sec': min_stuck_sec}
+    hung_window = facts.get('responding') is False
+    held = bool(facts.get('dialogs')) or facts.get('main_window_enabled') is False
+    if active:
+        quiet = float(active.get('seconds_without_progress') or 0.)
+        cpu_quiet = active.get('seconds_without_cpu')
+        idle = cpu_quiet is not None and float(cpu_quiet) >= min_stuck_sec
+        stuck = (float(active.get('elapsed_sec') or 0.) >= min_stuck_sec and quiet >= min_stuck_sec
+                 and (hung_window or idle or held))
+    else:
+        stuck = hung_window or bool(facts.get('dialogs'))
+    signs['stuck'] = bool(stuck)
+    return signs
+
+
+def _force_restart(arguments):
+    """R1: end a SolidWorks that stopped answering, outside the STA queue, and free the queue.
+
+    restart_solidworks without force waits in the queue behind the call it should end (03.12: a broken external
+    reference held SolidWorks for 21+ minutes and the restart answered CAD_SESSION_BUSY). Returns (answer, paths to
+    open again, active path) after the process ended, or (refusal, None, None).
+    """
+    from .automation.session_identity import known_documents, solidworks_processes as current_processes
+    from .automation.session_restart import end_processes
+    unconditional = arguments.get('unconditional', False) is True
+    min_stuck = arguments.get('min_stuck_sec', FORCE_STUCK_SEC)
+    if isinstance(min_stuck, bool) or not isinstance(min_stuck, (int, float)) or not 30 <= min_stuck <= 7200:
+        return failure('INVALID_ARGUMENT', 'min_stuck_sec is 30 to 7200'), None, None
+    if unconditional and arguments.get('discard_unsaved') is not True:
+        return failure('INVALID_ARGUMENT', 'unconditional=true ends SolidWorks without signs of a hang and loses '
+                       'its unsaved work: pass discard_unsaved=true with it'), None, None
+    signs = _stuck_signs(float(min_stuck))
+    if not unconditional and not signs['stuck']:
+        active = signs['operation']
+        message = ('SolidWorks shows no sign of a hang: ' + (
+            f"{active['tool']} has run {round(active['elapsed_sec'])} s, {round(active['seconds_without_progress'])} s "
+            f"without progress (needs {round(min_stuck)} s with a window that does not answer, a dialog that holds it "
+            "or no CPU time)"
+            if active else 'no operation runs and its window answers; use restart_solidworks without force'))
+        return failure('NOT_STUCK', message, **signs, recommended_actions=(
+            [{'tool': 'wait_operation', 'why': 'The operation is still working', 'arguments': {
+                'operation_id': active['operation_id']}}] if active else
+            [{'tool': 'expert_tools', 'why': 'An ordinary verified restart', 'arguments': {
+                'action': 'call', 'name': 'restart_solidworks', 'arguments': {'save_unsaved': True}}}])), None, None
+    active = signs['operation'] or {}
+    processes = active.get('solidworks_processes') or current_processes()
+    known = known_documents()
+    paths = list(known['paths'])
+    hint = active.get('document_hint')
+    if isinstance(hint, str) and hint.lower().endswith(('.sldprt', '.sldasm', '.slddrw')) and os.path.isfile(hint):
+        paths.append(hint)
+    ended, alive = end_processes(processes)
+    if alive:
+        return failure('SOLIDWORKS_EXIT_TIMEOUT', 'The SolidWorks process could not be ended', ended=ended,
+                       still_running=alive, **signs), None, None
+    reset = cad_executor.force_reset('SOLIDWORKS_TERMINATED')
+    return ({'success': True, 'message': 'SolidWorks was ended', 'error_code': 0, 'error_name': 'swSuccess',
+             'data': {'ended_pids': ended, 'operation': reset, 'signs': signs}},
+            paths, known['active'] or (hint if hint in paths else None))
 # One JSON line per tool call (sizes and outcomes only); SOLIDWORKS_MCP_TRACE=0 keeps it in memory.
 session_trace = SessionTrace(None if os.environ.get('SOLIDWORKS_MCP_TRACE') == '0'
                              else default_state_dir() / 'sessions')
 # Mutations record their checkpoint in the session journal for recovery.
 sw_automation._runtime.journal_sink = lambda **facts: cad_executor.annotate(**facts)
 server = Server("SolidworksMCP", version=__version__, instructions=SHAPE_INSTRUCTIONS)
+# D7: how views travel in an answer. The car body session got every render inline and its log grew to about 600 MB,
+# with several context compactions: thumbnails (at most THUMBNAIL_PX on the long side) are the default, the full
+# images (at most INLINE_PX) come on request, paths only for clients without image input.
+IMAGE_MODES = ('paths', 'thumbnails', 'inline')
+DEFAULT_IMAGE_MODE = 'thumbnails'
+THUMBNAIL_PX = 256
+INLINE_PX = 1400
+IMAGE_TOOLS = {'execute_model_code', 'observe_model', 'compare_reference', 'compare_mesh', 'section_reference',
+               'probe_reference', 'probe_model', 'measure_reference', 'take_screenshot', 'section_screenshot'}
+# No "default" key on purpose: a client that fills declared defaults in would override SOLIDWORKS_MCP_RETURN_IMAGES.
+RETURN_IMAGES = {"type": "string", "enum": list(IMAGE_MODES),
+                 "description": "thumbnails 256 px (default), inline full size, or paths"}
+# execute_python(checkpoint=true): a copy of the active part before the script runs (A2).
+PYTHON_CHECKPOINT = {"type": "boolean", "default": False,
+                     "description": "Copy the active saved part to a checkpoint before the script runs; a failed "
+                                    "script names restore_checkpoint with its id in recommended_actions"}
 
 
 # ============================================================================
@@ -538,11 +734,15 @@ def _all_tools() -> list[Tool]:
         ),
         Tool(
             name="open_document",
-            description="Open an existing SolidWorks document. Shape tools that take document_path open or activate that part themselves.",
+            description="Open an existing SolidWorks document, silently by default: a part with external references opens without the \"Open External Referenced documents\" dialog. Shape tools that take document_path open or activate that part themselves (silently too).",
             inputSchema={
                 "type": "object",
                 "properties": {
-                    "filepath": {"type": "string", "description": "Path to file"}
+                    "filepath": {"type": "string", "description": "Path to file"},
+                    "external_references": {"type": "string", "enum": ["skip", "load", "ask"], "default": "skip",
+                                            "description": "skip: referenced documents stay closed (no dialog); load: "
+                                                           "they are loaded in memory (no dialog); ask: the "
+                                                           "SolidWorks dialogs as before"}
                 },
                 "required": ["filepath"]
             }
@@ -864,10 +1064,11 @@ def _all_tools() -> list[Tool]:
         ),
         Tool(
             name="revolve_boss",
-            description="Revolve a profile sketch into a solid (FeatureRevolve2). "
-                        "The sketch must contain a centerline (sketch_contour type "
-                        "'centerline') or provide axis_name. angle in degrees "
-                        "(360=full); thin_thickness in user units. Auto-verifies.",
+            description="Revolve a profile sketch into a solid (FeatureRevolve2), or cut=true "
+                        "to remove material. The sketch must contain a centerline (sketch_contour type "
+                        "'centerline') or provide axis_name (a reference axis). angle in degrees "
+                        "(360=full); thin_thickness in user units. Auto-verifies. In execute_python "
+                        "revolve_checked checks the result against the profile (python_build).",
             inputSchema={
                 "type": "object",
                 "properties": {
@@ -878,6 +1079,8 @@ def _all_tools() -> list[Tool]:
                     "merge": {"type": "boolean", "default": True},
                     "thin": {"type": "boolean", "default": False},
                     "thin_thickness": {"type": "number", "default": 1},
+                    "cut": {"type": "boolean", "default": False,
+                            "description": "Revolved cut instead of a boss (merge is ignored)"},
                     "feature_name": {"type": "string"},
                     "auto_verify": {"type": "boolean", "default": True},
                     "unit": {"type": "string"}
@@ -927,7 +1130,7 @@ def _all_tools() -> list[Tool]:
         Tool(
             name="reference_axis",
             description="Create a reference axis (InsertAxis2) from defining "
-                        "entities, e.g. two planes.",
+                        "entities such as two planes.",
             inputSchema={
                 "type": "object",
                 "properties": {
@@ -1012,8 +1215,8 @@ def _all_tools() -> list[Tool]:
         Tool(
             name="export_file",
             description="Export the active document by extension: STEP, STL, "
-                        "IGES, Parasolid (.x_t/.x_b), 3MF, SAT, WRL, PLY, etc. "
-                        "A shape model is delivered with export_model (checked SLDPRT, STEP, STL).",
+                        "IGES, Parasolid (x_t, x_b), 3MF, SAT, WRL, PLY and others; "
+                        "a shape model is delivered with export_model (checked SLDPRT, STEP, STL).",
             inputSchema={
                 "type": "object",
                 "properties": {
@@ -1029,14 +1232,20 @@ def _all_tools() -> list[Tool]:
         ),
         Tool(
             name="delete_feature",
-            description="Delete a feature by name. Set delete_absorbed=true to also "
-                        "remove the absorbed sketch (else it orphans on SW2026).",
+            description="Delete exactly one feature by name (delete_features with one name). Features "
+                        "that depend on it refuse the call (DELETE_CASCADE_REFUSED, listed) unless "
+                        "allow_cascade=true keeps them broken. delete_absorbed=true also removes its "
+                        "sketch (else it stays as a sketch of its own). A checkpoint is taken first.",
             inputSchema={
                 "type": "object",
                 "properties": {
                     "name": {"type": "string"},
                     "delete_absorbed": {"type": "boolean", "default": False,
-                                        "description": "Also delete absorbed sketches/features"}
+                                        "description": "Also delete absorbed sketches/features"},
+                    "allow_cascade": {"type": "boolean", "default": False,
+                                      "description": "Delete even though dependents stay broken"},
+                    "checkpoint": {"type": "boolean", "default": True,
+                                   "description": "Copy the part to a checkpoint first"}
                 },
                 "required": ["name"]
             }
@@ -1139,7 +1348,7 @@ def _all_tools() -> list[Tool]:
         ),
         Tool(
             name="set_face_colors",
-            description='Appearance / colour / paint faces of the active part by rules, one call for the whole model: [{rgb, component | body | feature, surface_kind, bbox, transparency, label}]. component covers the faces made by that program component and by the components it consumed; later rules win; mirrored bodies copy the colour of the mirror-image face (propagate_mirror). Every write is a VT_R8 array read back; the answer counts faces per colour and body. Does not save: save_document keeps the colours. In a shape program, model.appearance does the same after every build.',
+            description='Appearance / colour / paint faces of the active part by rules, one call for the whole model: [{rgb, component | body | feature, surface_kind, bbox, normal_dir, inside_outline, transparency, label}]. component covers the faces made by that program component and by the components it consumed; later rules win; mirrored bodies copy the colour of the mirror-image face (propagate_mirror). keep=true keeps the rules in the part: execute_python that changes the tree, delete_features, shape edits and apply_colour_rules colour new faces again (a label replaces its kept rule); each time they paint every face of the part, a minute or more with dozens of rules on a large part. Every write is read back; the answer counts faces per colour and body; mirror and pattern instances take the colours of their seed at every rebuild (instance_colours; keep_instance_colours=true keeps the written ones). Does not save: save_document keeps the colours and rules. In a shape program, model.appearance does the same after every build.',
             inputSchema={
                 "type": "object",
                 "properties": {
@@ -1152,9 +1361,23 @@ def _all_tools() -> list[Tool]:
                                             "surface_kind": {"type": "string", "enum": ["plane", "cylinder", "cone", "sphere", "torus", "bspline", "other"]},
                                             "bbox": {"type": "array", "items": {"type": "array", "items": {"type": "number"}},
                                                      "description": "[[min x,y,z],[max x,y,z]] mm: face centre inside"},
+                                            "normal_dir": {"type": "array", "items": {"type": "number"},
+                                                           "description": "[x,y,z]: faces whose outward normal lies within normal_tolerance_deg (30) of it over normal_min_share (0.5) of their area"},
+                                            "normal_tolerance_deg": {"type": "number", "exclusiveMinimum": 0, "maximum": 180},
+                                            "normal_min_share": {"type": "number", "exclusiveMinimum": 0, "maximum": 1},
+                                            "inside_outline": {"type": "object", "additionalProperties": False,
+                                                               "required": ["plane", "polygon"],
+                                                               "description": "Faces seen through a closed outline: plane {origin, normal} or {axis, offset_mm}, polygon [[x,y,z], ...] model mm, direction from the outline to the faces (default the plane normal, else its opposite); a face is in when its interior point lies inside the outline along direction and it is the first surface met there",
+                                                               "properties": {"plane": {"type": "object"},
+                                                                              "polygon": {"type": "array", "items": {"type": "array", "items": {"type": "number"}}},
+                                                                              "direction": {"type": "array", "items": {"type": "number"}}}},
                                             "transparency": {"type": "number", "minimum": 0, "maximum": 1},
                                             "label": {"type": "string"}}}},
                     "propagate_mirror": {"type": "boolean", "default": True},
+                    "keep_instance_colours": {"type": "boolean", "default": False,
+                                              "description": "Switch PropagateVisualProperty off on the mirrors and patterns whose instances the rules colour, so the colours stay after a rebuild"},
+                    "keep": {"type": "boolean", "default": False,
+                             "description": "Keep the rules in the part and colour new faces again after later changes"},
                     "document_path": {"type": "string", "description": "Saved part to colour; default the active document"}
                 },
                 "required": ["rules"]
@@ -1210,7 +1433,7 @@ def _all_tools() -> list[Tool]:
         ),
         Tool(
             name="probe_rays",
-            description='Batch first-hit ray queries on visible bodies. Use for a specific location or section question; coordinates use user units.',
+            description='Batch first-hit ray queries on visible bodies. Use for a specific location or section question; coordinates use user units. Faces and bodies go through one native RayIntersections call per 1000 rays (visible solid bodies) and each hit carries normal and a stable face_id; edges and vertices are probed ray by ray. For thousands of rays or a relief grid use ray_cast and height_map in execute_python.',
             inputSchema={
                 "type": "object",
                 "properties": {
@@ -1409,11 +1632,41 @@ def _all_tools() -> list[Tool]:
         ),
         Tool(
             name="execute_python",
-            description='Run Python on the shared STA with sw, doc, automation and typed COM helpers; print returns output. Raw API units are metres. Helpers in mm: closest_point(face, xyz), extreme_point(body, direction), face_owner(face), body_by_name(name), surface_kind(face), doc_title(doc), robust_bbox(body), faces(body) (typed IFace2 list), set_rgb(face | body | feature, rgb), save_as_copy(path, prefs={"swStepAP": 214}), swconst.<name> (any SolidWorks enum), array_r8(values), VARIANT. MaterialPropertyValues assignments become verified VT_R8 writes (a plain list stores garbage on SW2026). Traps: a COM property is not called (doc.GetTitle, not doc.GetTitle()); ByRef out-parameters come back in a tuple (typed) or as VARIANT(VT_BYREF | VT_I4, 0) (dynamic); arrays of doubles go in as array_r8. A failed call carries details.call_hint. Prefer shape programs for supported geometry. A long run answers RUNNING: collect it with wait_operation; a timeout never cancels COM.',
+            description='Run Python on the shared STA with sw, doc, automation and typed COM helpers; print returns output. It runs on the document_path part (activated first) or the ACTIVE one; the answer names it. Raw API units are metres, the helpers work in mm: model_api_lookup("python") lists them, their failure answers and the COM traps; a failure carries details.call_hint and details.script_location. code, or script_path: a .py file run under its own name; args reaches it as ARGS; namespace="session" keeps global names for the next call on the same part; files given to register_helpers run first. progress(done, total, label) and the last printed lines show in RUNNING answers. checkpoint=true copies the part first. The answer holds the stdout (print summaries, not bulk data) and result as str(result) (json.dumps it); changes and feature_health when the tree changed, after a failure too while SolidWorks answers (post_state). A long run answers RUNNING: collect it with wait_operation; a timeout never cancels COM.',
             inputSchema={
                 "type": "object",
-                "properties": {"code": {"type": "string"}},
-                "required": ["code"]
+                "properties": {"code": {"type": "string"},
+                               "script_path": {"type": "string",
+                                               "description": "Absolute path of a .py file to run instead of code"},
+                               "args": {"type": "object", "additionalProperties": True,
+                                        "description": "Values the script reads as the dictionary ARGS"},
+                               "namespace": {"type": "string", "enum": ["fresh", "session"], "default": "fresh",
+                                             "description": "session keeps the script's global names for the next "
+                                                            "call while the same document is active"},
+                               "command_in_progress": {"type": "boolean", "default": True,
+                                                       "description": "Run the script inside ISldWorks."
+                                                                      "CommandInProgress, as builds run: a COM call "
+                                                                      "of a large part costs about 0.3 ms instead of "
+                                                                      "4; false runs it outside, as before 6.44.0rc6"},
+                               "checkpoint": PYTHON_CHECKPOINT,
+                               "helpers": {"type": "array", "maxItems": 16, "items": {"type": "string"},
+                                           "description": "Absolute .py files run before the script in this call "
+                                                          "only, after the registered helpers"},
+                               "document_path": {"type": "string",
+                                                 "description": "Part to run the script on: activated (opened "
+                                                                "silently when closed) and checked first. Default: "
+                                                                "the active document"},
+                               "colour_rules": {"type": "string", "enum": ["changed", "all", "defer"],
+                                                "description": "Kept colour rules after a change: changed (default) "
+                                                               "paints the bodies the script touched, all every face, "
+                                                               "defer none until save_document"},
+                               "post": {"type": "array", "uniqueItems": True,
+                                        "items": {"type": "string",
+                                                  "enum": ["changes", "health", "colour_rules", "revision"]},
+                                        "description": "Checks after the script (default the first three; [] for a "
+                                                       "reading script): changes, feature health, kept colour rules; "
+                                                       "revision (asked for only) adds data.revision"}},
+                "required": []
             }
         ),
         Tool(
@@ -1421,7 +1674,7 @@ def _all_tools() -> list[Tool]:
             description='Submit raw Python to the same serial STA and return job_id; wait_operation(operation_id=job_id) collects it. Does not enable parallel CAD or cancellation; raw API units are metres.',
             inputSchema={
                 "type": "object",
-                "properties": {"code": {"type": "string"}},
+                "properties": {"code": {"type": "string"}, "checkpoint": PYTHON_CHECKPOINT},
                 "required": ["code"]
             }
         ),
@@ -1467,11 +1720,13 @@ def _all_tools() -> list[Tool]:
             tool.inputSchema.setdefault("properties", {})["execution_timeout_sec"] = {
                 "type":"number", "exclusiveMinimum":0, "maximum":MAX_WAIT_SEC,
                 "description":"How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result."}
+        if tool.name in IMAGE_TOOLS:
+            tool.inputSchema.setdefault("properties", {})["return_images"] = dict(RETURN_IMAGES)
         if tool.name in MUTATING_TOOLS and tool.name not in {"observe_model", "export_model"}:
             props = tool.inputSchema.setdefault("properties", {})
             props.setdefault("idempotency_key", {"type":"string", "minLength":1, "maxLength":256,
                 "description":"Durable request identity; shape mutations derive it from document, starting revision and payload when omitted. An identical request is answered from its receipt (request_receipt.replayed) instead of running twice. It runs again when nothing would be duplicated: a create that left no file, or the same edit after mode=revert. An identical edit that FAILED is not run again: pass a new key to repeat it."})
-            props.setdefault("document_path", {"type":"string", "description":"Active saved part path; required with idempotency_key or plan_id"})
+            props.setdefault("document_path", {"type":"string", "description":"Saved part the request is keyed to: required with idempotency_key or plan_id, which activate it first; without them it is not used and the tool works on the active document"})
             props.setdefault("expected_revision", {"type":"string", "description":"Starting revision from get_model_context; required with idempotency_key or plan_id"})
     from .tool_lifecycle import annotate_lifecycle
     return sorted(annotate_lifecycle(result), key=lambda tool: tool.name not in SHAPE_TOOL_NAMES)
@@ -1482,10 +1737,11 @@ CORE_SESSION_TOOLS = {'get_executor_status','get_request_status','reconcile_sess
 
 
 def _expert_tool():
-    return Tool(name='expert_tools',description='Discover expert operations: list with optional query (a word or a category: export, appearance, session, document, raw_api, measure, presentation), describe one schema, then call with nested arguments. Covers colours (set_face_colors, set_body_color), export_file, open/close_document, restart_solidworks, get_session_report, a turntable of the model for screen recording (present_model), custom features and raw API (execute_python). DEPRECATED entries name replacements.',
+    return Tool(name='expert_tools',description='Discover expert operations: list with optional query (a word or a category: sketch, geometry, reference, view, export, appearance, session, document, raw_api, measure, presentation, checkpoint, features), describe one schema (brief=true: argument names and types), then call with nested arguments. Covers colours (set_face_colors, set_body_color), export_file, open/close_document, restart_solidworks, get_session_report, a turntable of the model for screen recording (present_model), checkpoints of a part (create_checkpoint, restore_checkpoint), the feature tree (feature_health: errors and broken references; delete_features: the named features only, dependents listed first; suppress_features, set_sketch_plane, group_features, reorder_feature, rollback_to), custom features and raw API (execute_python, checkpoint=true for a way back). DEPRECATED entries name replacements. execution_timeout_sec and return_images of the called tool go inside arguments. Read model_api_lookup("python") before execute_python.',
         inputSchema={'type':'object','properties':{
             'action':{'type':'string','enum':['list','describe','call'],'default':'list'},
             'query':{'type':'string','description':'Case-insensitive literal substring of the tool name or description. Use one keyword or a tool name.'},'name':{'type':'string'},
+            'brief':{'type':'boolean','description':'describe: argument names and types only'},
             'arguments':{'type':'object','additionalProperties':True}},'additionalProperties':False})
 
 
@@ -1510,22 +1766,82 @@ def _full_tool(name):
     return next((tool for tool in _all_tools() if tool.name == name), None)
 
 
+def _image_mode(requested=None):
+    """How the views of an answer travel (D7): the call's return_images, else SOLIDWORKS_MCP_RETURN_IMAGES, else
+    thumbnails. The older switch SOLIDWORKS_MCP_INLINE_IMAGES still works: 0 is paths, 1 inline."""
+    if requested in IMAGE_MODES:
+        return requested
+    chosen = os.environ.get('SOLIDWORKS_MCP_RETURN_IMAGES', '').strip().lower()
+    if chosen in IMAGE_MODES:
+        return chosen
+    legacy = os.environ.get('SOLIDWORKS_MCP_INLINE_IMAGES')
+    if legacy is not None:
+        return 'paths' if legacy == '0' else 'inline'
+    return DEFAULT_IMAGE_MODE
+
+
 def _inline_images():
-    """Views travel as inline PNG unless SOLIDWORKS_MCP_INLINE_IMAGES=0 (clients without image input)."""
-    return os.environ.get('SOLIDWORKS_MCP_INLINE_IMAGES', '1') != '0'
+    """Whether views travel inline at all (thumbnails or full size): not with SOLIDWORKS_MCP_INLINE_IMAGES=0 or
+    return_images paths, for clients without image input."""
+    return _image_mode() != 'paths'
 
 
 EXPERT_CATEGORIES = {
     'export': {'export_file', 'export_bundle', 'save_document', 'render_sketch_svg', 'export_sketch_geometry'},
-    'appearance': {'set_body_color', 'set_face_colors', 'set_body_transparency', 'show_body', 'hide_body'},
+    'appearance': {'set_body_color', 'set_face_colors', 'set_body_transparency', 'show_body', 'hide_body',
+                   'apply_colour_rules', 'list_colour_rules', 'clear_colour_rules'},
     'session': {'restart_solidworks', 'get_session_report', 'get_session_metrics', 'recover_environment',
-                'get_environment_status', 'connect_solidworks', 'get_capabilities', 'list_jobs', 'get_job_result'},
+                'get_environment_status', 'connect_solidworks', 'get_capabilities', 'list_jobs', 'get_job_result',
+                'get_solidworks_info', 'set_units', 'server_memory', 'session_lease'},
     'document': {'open_document', 'close_document', 'create_new_part', 'create_new_assembly', 'save_document',
-                 'get_document_info'},
-    'raw_api': {'execute_python', 'execute_python_async'},
-    'measure': {'body_volume', 'check_clearance', 'probe_section', 'list_bodies', 'list_features'},
+                 'import_file',
+                 'get_document_info', 'list_open_documents', 'list_external_references',
+                 'break_external_references', 'split_part_to_assembly'},
+    'raw_api': {'execute_python', 'execute_python_async', 'register_helpers', 'reset_namespace'},
+    'measure': {'body_volume', 'check_clearance', 'probe_section', 'list_bodies', 'list_features', 'probe_ray',
+                'probe_rays', 'compare_body_silhouette_to_image', 'compare_sketches', 'compare_sketch_to_reference',
+                'compare_sketch_to_image'},
     'presentation': {'present_model'},
+    'checkpoint': {'create_checkpoint', 'list_checkpoints', 'restore_checkpoint'},
+    'features': {'feature_health', 'delete_features', 'delete_feature', 'list_features', 'rename_feature',
+                 'get_feature_status', 'rename_body', 'suppress_features', 'set_sketch_plane', 'group_features',
+                 'reorder_feature', 'rollback_to'},
+    # 51 tools, all of the geometry among them, had no category.
+    'sketch': {'create_sketch', 'create_sketch_on_face', 'draw_line', 'draw_circle', 'draw_rectangle', 'draw_arc',
+               'draw_polygon', 'sketch_contour', 'close_sketch', 'get_sketch_status', 'normal_to_sketch',
+               'create_parametric_sketch', 'add_dimensions_batch', 'analyze_sketch_dof', 'image_to_sketch'},
+    'geometry': {'advanced_extrude', 'advanced_cut', 'fillet_edges', 'chamfer_edges', 'revolve_boss', 'shell',
+                 'linear_pattern', 'circular_pattern', 'mirror_feature', 'create_revolved_body', 'create_swept_member',
+                 'create_multibody_insert', 'select_face_by_ray', 'run_transaction', 'execute_cad_plan',
+                 'sync_model_graph', 'extrude_sketch', 'cut_extrude', 'create_semantic_primitive'},
+    'reference': {'reference_plane', 'reference_axis'},
+    'view': {'take_screenshot', 'section_screenshot', 'zoom_to', 'set_view_orientation', 'fix_freeze_bar'},
 }
+# E3: what a query names that is no expert tool, and where it lives instead.
+NOT_EXPERT = {
+    'boolean': 'combine(op, bodies) in execute_python; model.combine in a shape program',
+    'combine': 'combine(op, bodies) in execute_python; model.combine in a shape program',
+    'union': 'combine("add", bodies) in execute_python; model.combine(operation="union")',
+    'subtract': 'combine("subtract", bodies) in execute_python; model.combine(operation="difference")',
+    'intersect': 'combine("intersect", bodies) in execute_python; model.combine(operation="intersection")',
+    'loft': 'model.loft, model.sectioned_solid and model.loft_surface in a shape program',
+    'knit': 'model.knit in a shape program', 'thicken': 'model.thicken in a shape program',
+    'surface': 'model.boundary_surface, model.loft_surface, model.offset_surface, model.planar_surface, model.knit',
+    'ray': 'ray_cast and height_map in execute_python; probe_model(mode="rays") is a main tool',
+    'height': 'probe_model(mode="height_map") is a main tool; height_map in execute_python',
+    'section': 'probe_model(mode="sections") and section_reference are main tools',
+    'interference': 'inspect_model(body_pairs=...) is a main tool', 'clearance': 'inspect_model(body_pairs=...)',
+    'revision': 'get_model_context is a main tool', 'view': 'observe_model is a main tool',
+    'insert': 'IPartDoc.InsertPart3 in execute_python (model_api_lookup("python"), raw calls)',
+    'mate': 'asm.mate.* in an assembly program; mate(kind, a, b) in execute_python (model_api_lookup("assembly"))',
+    'port': 'model.port in a shape program; add_port in execute_python (model_api_lookup("assembly"))',
+    'motion': 'asm.check.motion in an assembly program; motion(moving, axis, angles=) in execute_python '
+              '(model_api_lookup("assembly"))',
+    'context': 'with edit_component(c) as edit: in execute_python (model_api_lookup("assembly")); an assembly '
+               'program builds parts by asm.part_from_program',
+}
+# Arguments every call takes that say nothing about the command (left out of describe(brief=true)).
+SERVICE_ARGUMENTS = {'execution_timeout_sec', 'idempotency_key', 'recovery'}
 # Words people search for that the tool names do not contain.
 EXPERT_SYNONYMS = {'save': 'export', 'saveas': 'export', 'step': 'export', 'stl': 'export', '3mf': 'export',
                    'colour': 'appearance', 'color': 'appearance', 'paint': 'appearance', 'material': 'appearance',
@@ -1533,11 +1849,33 @@ EXPERT_SYNONYMS = {'save': 'export', 'saveas': 'export', 'step': 'export', 'stl'
                    'open': 'document', 'close': 'document', 'measure': 'measure', 'distance': 'measure',
                    'turntable': 'presentation', 'video': 'presentation', 'record': 'presentation',
                    'recording': 'presentation', 'spin': 'presentation', 'rotate': 'presentation',
-                   'showcase': 'presentation', 'demo': 'presentation'}
+                   'showcase': 'presentation', 'demo': 'presentation',
+                   'undo': 'checkpoint', 'restore': 'checkpoint', 'backup': 'checkpoint',
+                   'snapshot': 'checkpoint', 'rollback': 'checkpoint',
+                   'delete': 'features', 'remove': 'features', 'health': 'features', 'errors': 'features',
+                   'tree': 'features', 'whatswrong': 'features', "what's wrong": 'features',
+                   'dependents': 'features', 'cascade': 'features', 'broken': 'features',
+                   'cut': 'geometry', 'extrude': 'geometry', 'boss': 'geometry', 'fillet': 'geometry',
+                   'chamfer': 'geometry', 'pattern': 'geometry', 'mirror': 'geometry', 'sweep': 'geometry',
+                   'revolve': 'geometry', 'feature': 'geometry', 'line': 'sketch', 'arc': 'sketch',
+                   'circle': 'sketch', 'dimension': 'sketch', 'plane': 'reference', 'axis': 'reference',
+                   'camera': 'view', 'screenshot': 'view', 'zoom': 'view', 'orientation': 'view',
+                   'ray': 'measure', 'volume': 'measure', 'probe': 'measure'}
 
 
 def _expert_category(name):
     return next((category for category, names in EXPERT_CATEGORIES.items() if name in names), None)
+
+
+def _unknown_expert_text(name, catalog):
+    """Why a name is not an expert tool, with the nearest names."""
+    import difflib
+    if name in SHAPE_TOOL_NAMES | CORE_SESSION_TOOLS:
+        return f"{name!r} is a main tool: call it directly, not through expert_tools"
+    close = difflib.get_close_matches(str(name), sorted(catalog), n=3, cutoff=0.6)
+    hint = f"; did you mean {', '.join(close)}?" if close else ''
+    return (f"Unknown expert tool {name!r}{hint}. expert_tools(action=\"list\", query=...) searches the catalog; "
+            "main tools (get_model_context, observe_model, wait_operation, ...) are called directly")
 
 
 def _resolve_expert(arguments):
@@ -1545,6 +1883,8 @@ def _resolve_expert(arguments):
     jsonschema.validate(arguments,_expert_tool().inputSchema)
     catalog = {t.name:t for t in _all_tools() if t.name not in SHAPE_TOOL_NAMES | CORE_SESSION_TOOLS}
     action=arguments.get('action','list'); name=arguments.get('name')
+    from .tool_lifecycle import catalog_summary
+    if 'brief' in arguments and action!='describe':raise ValueError('brief is only supported by describe')
     if action=='list':
         if name is not None or 'arguments' in arguments:raise ValueError('list accepts only query')
         query=arguments.get('query','').lower().strip()
@@ -1557,17 +1897,37 @@ def _resolve_expert(arguments):
                     (category is not None and own == category)):
                 tools.append({**catalog_summary(t), **({'category': own} if own else {})})
         data={'tools':tools, 'categories':sorted(EXPERT_CATEGORIES)}
+        elsewhere = NOT_EXPERT.get(query)
+        if elsewhere:
+            data['not_an_expert_tool'] = elsewhere
         if not tools:
             data['hint']='query matches a tool name, its description or a category: '+', '.join(sorted(EXPERT_CATEGORIES))
+            if elsewhere:
+                data['hint'] = elsewhere + '. ' + data['hint']
     else:
         if 'query' in arguments:raise ValueError('query is only supported by list')
-        if name not in catalog:raise ValueError('Unknown expert tool; use list or a core tool directly')
+        if name not in catalog:raise ValueError(_unknown_expert_text(name, catalog))
         if action=='describe':
             if 'arguments' in arguments:raise ValueError('describe does not execute arguments')
             data={'tool':catalog[name].model_dump(exclude_none=True)}
+            if name=='execute_python':
+                # F9: the names a script finds ready (helpers included), without reading their sources.
+                data['namespace']=_namespace_names()
+            if arguments.get('brief'):
+                # E3: after a context compaction the names and types are what a client needs again.
+                schema=catalog[name].inputSchema or {}
+                data={'tool':{'name':name,'description':catalog_summary(catalog[name])['description'],
+                              'arguments':{key:(spec.get('enum') or spec.get('type') or 'any')
+                                           for key,spec in (schema.get('properties') or {}).items()
+                                           if key not in SERVICE_ARGUMENTS},
+                              'required':list(schema.get('required') or [])}}
         else:
+            from .argument_check import check
             native_args=arguments.get('arguments',{})
-            # Nested arguments sent as JSON text by some clients are decoded like top-level ones.
+            # Nested arguments: aliases renamed and unknown keys refused like top-level ones
+            # (raises ArgumentError with unknown/allowed), then JSON text decoded.
+            if isinstance(native_args,dict):
+                native_args=check(name,catalog[name].inputSchema,native_args,where='arguments')
             native_args,_=_coerce_arguments(name,catalog[name].inputSchema,native_args)
             jsonschema.validate(native_args,catalog[name].inputSchema)
             return name,native_args
@@ -1592,8 +1952,16 @@ def format_result(r: Dict) -> str:
             lines.append(f"Error Code: {r['error_code']} ({name})")
 
     if r.get("data"):
+        data = r["data"]
+        if isinstance(data, dict) and any(isinstance(data.get(key), str) and data[key].strip()
+                                          for key in ('stdout', 'stderr', 'traceback')):
+            # E2: output and traceback the message already prints are not repeated in the details.
+            message = str(r.get('message') or '')
+            data = {key: value for key, value in data.items()
+                    if not (key in ('stdout', 'stderr', 'traceback') and isinstance(value, str) and value.strip()
+                            and value.strip() in message)}
         # Compact separators: the reader is a model, and whitespace is context.
-        lines.append("Details: " + json.dumps(r["data"], separators=(",", ":"),
+        lines.append("Details: " + json.dumps(data, separators=(",", ":"),
                                                ensure_ascii=False, default=str))
 
     return "\n".join(lines)
@@ -1617,10 +1985,14 @@ def _is_com_free(name: str, arguments: dict) -> bool:
     if name == 'probe_reference':
         # Only a render with the model beside the reference reads native bodies.
         return not (arguments or {}).get('document_path')
+    if name == 'probe_model':
+        # The draft of the program is probed without SolidWorks; the built part needs native rays.
+        return (arguments or {}).get('source', 'native') == 'draft'
     if name == 'present_model':
         # stop only flags the running turn, which holds the STA until it sees the flag.
         return (arguments or {}).get('action') == 'stop'
-    return (name in {'model_api_lookup', 'measure_reference', 'get_session_metrics'} or
+    return (name in {'model_api_lookup', 'measure_reference', 'get_session_metrics', 'register_helpers',
+                     'reset_namespace', 'session_lease', 'server_memory'} or
             (name == 'execute_model_code' and not _is_effectively_mutating(name, arguments)))
 
 
@@ -2121,7 +2493,7 @@ def _dispatch_two_phase_body_comparison(automation,
                     f"Native body tessellation export failed: {exc}",
                     details={
                         "stage": "com_native_mesh_export",
-                        "backend": "solidworks_itessellation",
+                        "backend": (applied_mesh_settings or {}).get("backend"),
                         "body_names": selected_names,
                     })
             elapsed = time.monotonic() - started
@@ -2305,8 +2677,12 @@ def _dispatch_two_phase_vector_commit(automation, arguments: dict) -> Dict:
 # Tool Handlers
 # ============================================================================
 
-def tool_result_content(name, result):
-    """Deliver view pixels inline; keep the legacy text block first."""
+INLINE_WARN_BYTES = 300 * 1024
+
+
+def tool_result_content(name, result, images=None):
+    """Deliver view pixels inline (thumbnails by default, full size or not at all on request, D7); keep the legacy
+    text block first."""
     result = copy.deepcopy(result)
     content = []
     data = result.get("data") or {}
@@ -2315,10 +2691,17 @@ def tool_result_content(name, result):
     if name in {"take_screenshot", "section_screenshot"} and result.get("success"):
         if not data.get("frame_unreadable"):
             paths.append(data.get("path"))
-    if not _inline_images():
+    mode = _image_mode(images)
+    if mode == 'paths':
         # Clients without image input read the files named in the text (images[].path).
         paths = []
-    for path in dict.fromkeys(p for p in paths if p):
+    paths = list(dict.fromkeys(p for p in paths if p))
+    if paths and mode == 'thumbnails' and isinstance(result.get('data'), dict):
+        result['data']['image_delivery'] = (f'thumbnails of at most {THUMBNAIL_PX} px; return_images="inline" for '
+                                            'full size, or open images[].path')
+    limit = THUMBNAIL_PX if mode == 'thumbnails' else INLINE_PX
+    delivered_bytes = 0
+    for path in paths:
         try:
             from PIL import Image
             import hashlib
@@ -2329,14 +2712,15 @@ def tool_result_content(name, result):
                         raise ValueError('Native observation image changed after capture')
             with Image.open(path) as source:
                 img = source.convert("RGB")
-            img.thumbnail((1400, 1400), Image.Resampling.LANCZOS)
+            img.thumbnail((limit, limit), Image.Resampling.LANCZOS)
             buf = io.BytesIO()
             img.save(buf, format="PNG")
             if item is not None and item.get('sha256'):
                 item.update(delivered_size_px=list(img.size),
                             delivered_sha256=hashlib.sha256(buf.getvalue()).hexdigest())
-            content.append(ImageContent(type="image", mimeType="image/png",
-                                       data=base64.b64encode(buf.getvalue()).decode("ascii")))
+            encoded = base64.b64encode(buf.getvalue()).decode("ascii")
+            delivered_bytes += len(encoded)
+            content.append(ImageContent(type="image", mimeType="image/png", data=encoded))
         except Exception as exc:
             if name == 'observe_model':
                 result = {**result, 'success': False, 'message': str(exc),
@@ -2345,6 +2729,12 @@ def tool_result_content(name, result):
                 content = []
                 break
             content.append(TextContent(type="text", text=f"Image delivery failed: {exc}"))
+    if delivered_bytes and isinstance(result.get('data'), dict):
+        # E6: what the images cost the context; full-size inline pictures took 6.65 MB in nine car body calls.
+        result['data']['image_bytes'] = delivered_bytes
+        if mode == 'inline' and delivered_bytes > INLINE_WARN_BYTES:
+            result['data']['image_warning'] = (f'{round(delivered_bytes / 1024)} KB of images in this answer: '
+                                               'thumbnails (the default) or images[].path cost far less')
     content.insert(0, TextContent(type="text", text=format_result(result)))
     if name in SHAPE_TOOL_NAMES:
         return CallToolResult(content=content, structuredContent=result,
@@ -2352,9 +2742,14 @@ def tool_result_content(name, result):
     return content
 
 
-def _executor_content(name, result):
+def _executor_content(name, result, images=None):
     try:
-        rendered = tool_result_content(name, result)
+        from .argument_check import notes as argument_notes
+        renamed = argument_notes()
+        if renamed and isinstance(result, dict) and isinstance(result.get('data') or {}, dict):
+            # The call used aliases (path for filepath, tool for name): the answer names what they became.
+            result = {**result, 'data': {**(result.get('data') or {}), 'normalized': renamed}}
+        rendered = tool_result_content(name, result, images)
         if not isinstance(rendered, CallToolResult):
             rendered = CallToolResult(content=rendered, structuredContent=result,
                                       isError=not result.get('success', False))
@@ -2451,10 +2846,15 @@ def _client_transport():
     """What the current client allows for one call and how to get longer waits."""
     name = _client_name()
     if _long_waits():
-        return {'call_limit': 'minutes', 'progress_extends_idle_timeout': True,
-                'note': 'long operations are collected in one call (default wait %g s)' % _default_wait()}
+        facts = LONG_WAIT_CLIENT_FACTS.get(name, {'call_limit': 'minutes', 'progress_extends_idle_timeout': True})
+        return {**facts, 'note': 'long operations are collected in one call (default wait %g s)' % _default_wait()}
     if name.startswith(SHORT_CALL_CLIENT_PREFIXES):
         return {'call_limit_sec': 60, 'progress_extends_call': False,
+                # Measured 30.11.2026 (6.42.0rc2): probe_model(zone=...) arrived without zone, plane {origin, normal}
+                # arrived with offset_mm 0, every call with tolerance_mm 0.1.
+                'arguments': ('the bridge drops undeclared top-level arguments before they reach the server (no '
+                              'INVALID_ARGUMENT: check names against the schema) and fills in declared defaults, '
+                              'nested ones too'),
                 'note': ('the Claude desktop app MCP bridge cuts every call at 60 s, so long operations are collected '
                          'with several wait_operation calls. Registering this server in Claude Code itself '
                          '(user scope in ~/.claude.json, or "claude mcp add") makes the client claude-code, which '
@@ -2588,10 +2988,33 @@ def _start_reporter(op):
     return None
 
 
+def _with_wait_plan(result, wait_sec):
+    """A RUNNING answer with an estimate says how many more waits it takes (a 30-minute
+    operation cost 32 wait_operation calls) and that get_executor_status between them adds nothing."""
+    try:
+        data = result.get('data') if isinstance(result, dict) else None
+        if not isinstance(data, dict) or data.get('status') != 'RUNNING':
+            return result
+        progress = data.get('progress') or {}
+        eta = progress.get('eta_sec')
+        done, total, elapsed = progress.get('completed'), progress.get('total'), data.get('elapsed_sec')
+        if eta is None and all(isinstance(v, (int, float)) for v in (done, total, elapsed)) and 0 < done < total:
+            # A script that reports progress(done, total) has no build history to estimate from: its own rate does
+            # (6.45.0rc8 through MCP: 8 of 10 steps after 45 s and no estimate).
+            eta = float(elapsed) * (total - done) / done
+            data['eta_sec'] = round(eta)
+        if isinstance(eta, (int, float)) and eta > 0 and wait_sec:
+            data['suggested_wait_calls'] = max(1, math.ceil(float(eta) / max(float(wait_sec), 1.)))
+        data.setdefault('next_hint', 'wait_operation again; get_executor_status in between adds nothing')
+    except Exception:
+        pass
+    return result
+
+
 async def _await_operation(op, wait_sec):
     reporter = _start_reporter(op)
     try:
-        return await cad_executor.wait(op, wait_sec)
+        return _with_wait_plan(await cad_executor.wait(op, wait_sec), wait_sec)
     finally:
         if reporter is not None:
             reporter.cancel()
@@ -2610,7 +3033,7 @@ async def _wait_operation(operation_id, wait_sec):
     if op is not None:
         reporter = _start_reporter(op) if wait_sec > 0 else None
         try:
-            result = await cad_executor.wait(op, wait_sec, withdraw_queued=False)
+            result = _with_wait_plan(await cad_executor.wait(op, wait_sec, withdraw_queued=False), wait_sec)
         finally:
             if reporter is not None:
                 reporter.cancel()
@@ -2675,6 +3098,10 @@ def _legacy_shapes(name, arguments):
         arguments['printability'] = {}
     if name == 'inspect_model' and arguments.get('printability') is False:
         del arguments['printability']
+    if name == 'inspect_model' and arguments.get('smoothness') is True:
+        arguments['smoothness'] = {}
+    if name == 'inspect_model' and arguments.get('smoothness') is False:
+        del arguments['smoothness']
     if name == 'execute_model_code' and isinstance(arguments.get('accept_warnings'), list):
         arguments['accept_warnings'] = [{'warning_id': item} if isinstance(item, str) else item
                                         for item in arguments['accept_warnings']]
@@ -2727,21 +3154,40 @@ def _coerce_arguments(name, schema, arguments):
 
 @server.call_tool(validate_input=False)
 async def _mcp_call_tool(name: str, arguments: dict):
-    """MCP entry: repair client-side argument encodings, validate against the schema, dispatch."""
+    """MCP entry: rename known aliases, refuse unknown keys, repair client-side argument encodings,
+    validate against the schema, dispatch."""
     import jsonschema
-    tool = _full_tool(name) or await server._get_cached_tool_definition(name)
-    arguments = arguments or {}
-    if tool is not None:
-        arguments, coerced = _coerce_arguments(name, tool.inputSchema, arguments)
-        try:
-            jsonschema.validate(instance=arguments, schema=tool.inputSchema)
-        except jsonschema.ValidationError as exc:
-            where = '.'.join(str(p) for p in exc.absolute_path) or '(arguments)'
-            return _executor_content(name, failure(
-                'INVALID_ARGUMENT', f'Input validation error at {where}: {exc.message}',
-                parameter=where, **({'coerced_from_text': coerced} if coerced else {}),
-                hint='expert_tools(action="describe", name=...) or the tool schema shows the expected shape'))
-    return await call_tool(name, arguments)
+    from .argument_check import ARGUMENT_NOTES, ArgumentError, check
+    # When a request reached the server, to tell a client-side queue (calls sent beside
+    # wait_operation were answered only after it) from a wait inside the server.
+    received = time.time()
+    inner = (arguments or {}).get('name') if name == 'expert_tools' else None
+    logger.info('Request received: %s%s at %.3f', name, f' ({inner})' if inner else '', received)
+    notes_token = ARGUMENT_NOTES.set(None)
+    try:
+        tool = _full_tool(name) or await server._get_cached_tool_definition(name)
+        arguments = arguments or {}
+        if tool is not None:
+            # Loose legacy schemas accept any key and their handlers read only the ones they know:
+            # an unknown key is refused here for every tool, before it can be dropped silently.
+            try:
+                arguments = check(name, tool.inputSchema, arguments)
+            except ArgumentError as exc:
+                return _executor_content(name, failure('INVALID_ARGUMENT', str(exc), **exc.details))
+            arguments, coerced = _coerce_arguments(name, tool.inputSchema, arguments)
+            try:
+                jsonschema.validate(instance=arguments, schema=tool.inputSchema)
+            except jsonschema.ValidationError as exc:
+                where = '.'.join(str(p) for p in exc.absolute_path) or '(arguments)'
+                return _executor_content(name, failure(
+                    'INVALID_ARGUMENT', f'Input validation error at {where}: {exc.message}',
+                    parameter=where, **({'coerced_from_text': coerced} if coerced else {}),
+                    hint='expert_tools(action="describe", name=...) or the tool schema shows the expected shape'))
+        return await call_tool(name, arguments)
+    finally:
+        ARGUMENT_NOTES.reset(notes_token)
+        logger.info('Request answered: %s%s after %.3f s', name, f' ({inner})' if inner else '',
+                    time.time() - received)
 
 
 async def call_tool(name: str, arguments: dict):
@@ -2773,6 +3219,8 @@ async def _dispatch_tool(name: str, arguments: dict):
     """Keep transport and COM-free analysis responsive while the STA is busy."""
     arguments = dict(arguments or {})
     timeout = arguments.pop('execution_timeout_sec', None)
+    # How the views travel shapes the answer only: never part of the request identity or the handler arguments.
+    images = arguments.pop('return_images', None)
     try:
         if name == 'expert_tools':
             try:
@@ -2783,7 +3231,8 @@ async def _dispatch_tool(name: str, arguments: dict):
                 text = getattr(exc, 'message', None) or str(exc)
                 return _executor_content(name,failure('INVALID_ARGUMENT', f'{where}: {text}' if where else text,
                     **({'hint': 'expert_tools(action="describe", name=...) shows the expected arguments'}
-                       if hasattr(exc, 'absolute_path') else {})))
+                       if hasattr(exc, 'absolute_path') else {}),
+                    **(getattr(exc, 'details', None) or {})))
             if isinstance(resolved,tuple):
                 return await _dispatch_tool(*resolved)
             return _executor_content(name,resolved)
@@ -2805,13 +3254,25 @@ async def _dispatch_tool(name: str, arguments: dict):
                 # Progress of a finished operation: its age is not a stall.
                 reader['progress'].pop('warning', None)
                 reader['progress']['finished'] = True
+            if (reader.get('progress') or {}).get('stdout_tail'):
+                # The output lines of a script once: active.progress has all 30 while it runs, the
+                # last lines of a finished script stay short here.
+                if status.get('active'):
+                    reader['progress'].pop('stdout_tail')
+                else:
+                    from .automation.python_output import clip_tail
+                    reader['progress']['stdout_tail'] = clip_tail(reader['progress']['stdout_tail'])
             result = {'success': True, 'message': 'Executor status', 'error_code': 0,
                       'error_name': 'swSuccess', 'data': {**status,
                           'server': server_state(), 'memory': solidworks_memory(),
+                          # R5: who holds the session lease, if anyone.
+                          **({'session_owner': _session_owner()} if _session_owner() else {}),
+                          # R3: a dialog in the way and whether the window answers, while a call runs.
+                          **({'solidworks': _solidworks_facts()} if status.get('worker_busy') else {}),
                           'client': {**_client_info(), 'long_waits': _long_waits(),
                                      'default_wait_sec': _default_wait(), 'max_wait_sec': _wait_limit(),
                                      'schema_profile': schema_profile(_client_name()),
-                                     'inline_images': _inline_images(),
+                                     'inline_images': _inline_images(), 'return_images': _image_mode(),
                                      'transport': _client_transport()},
                           'processes': process_snapshot(),
                           'reader': reader}}
@@ -2825,7 +3286,9 @@ async def _dispatch_tool(name: str, arguments: dict):
             rendered_as, result = await _wait_operation(arguments.get('operation_id'), arguments.get('wait_sec'))
             original = cad_executor.find(arguments.get('operation_id'))
             attach_recovery(rendered_as, getattr(original, 'arguments', None), result)
-            return await asyncio.to_thread(_executor_content, rendered_as, result)
+            # The views of a finished operation travel as its own call asked (return_images).
+            return await asyncio.to_thread(_executor_content, rendered_as, result,
+                                           getattr(original, 'image_mode', None) or None)
         elif name in {'list_jobs', 'get_job_result'}:
             if name == 'list_jobs':
                 data = {'jobs': cad_executor.list_jobs()}
@@ -2876,13 +3339,38 @@ async def _dispatch_tool(name: str, arguments: dict):
                           'error_code': 0, 'error_name': 'swSuccess',
                           'data': {'job_id': op.id, 'operation_id': op.id, 'status': 'QUEUED',
                                    'next': 'wait_operation'}}
+            elif name == 'restart_solidworks' and _leased_by_other(arguments.get('lease_token')):
+                result = _leased_failure(arguments.get('lease_token'))
+            elif name == 'restart_solidworks' and arguments.get('force') not in (None, False):
+                if arguments.get('force') is not True or not isinstance(arguments.get('unconditional', False), bool) or (
+                        set(arguments) - {'force', 'unconditional', 'min_stuck_sec', 'discard_unsaved', 'reopen',
+                                          'lease_token'}):
+                    raise ValueError('restart_solidworks force=true takes unconditional, min_stuck_sec, '
+                                     'discard_unsaved and reopen')
+                ended, paths, active_path = await asyncio.to_thread(_force_restart, arguments)
+                if not ended.get('success'):
+                    result = ended
+                else:
+                    keep = paths if arguments.get('reopen', True) is not False else []
+                    op = cad_executor.submit('restart_solidworks', arguments,
+                                             lambda: sw_automation.start_after_termination(keep, active_path),
+                                             maintenance=True)
+                    result = await _await_operation(op, wait_sec)
+                    if isinstance(result, dict):
+                        result.setdefault('data', {})['terminated'] = ended['data']
             elif name == 'restart_solidworks':
                 discard = arguments.get('discard_unsaved', False)
-                if not isinstance(discard, bool) or set(arguments) - {'discard_unsaved'}:
-                    raise ValueError('restart_solidworks accepts only a boolean discard_unsaved')
+                save = arguments.get('save_unsaved', False)
+                reopen = arguments.get('reopen', True)
+                if (not all(isinstance(flag, bool) for flag in (discard, save, reopen)) or
+                        set(arguments) - {'discard_unsaved', 'save_unsaved', 'reopen', 'force', 'unconditional',
+                                          'min_stuck_sec', 'lease_token'}):
+                    raise ValueError('restart_solidworks accepts boolean discard_unsaved, save_unsaved and reopen')
                 # Recovery tooling runs in a quarantined session and keeps its journal.
                 op = cad_executor.submit(name, arguments,
-                                         lambda: sw_automation.restart_solidworks(discard_unsaved=discard),
+                                         lambda: sw_automation.restart_solidworks(discard_unsaved=discard,
+                                                                                  save_unsaved=save,
+                                                                                  reopen=reopen),
                                          maintenance=True)
                 result = await _await_operation(op, wait_sec)
             elif name == 'reconcile_session':
@@ -2894,13 +3382,14 @@ async def _dispatch_tool(name: str, arguments: dict):
             else:
                 op = cad_executor.submit(name, arguments,
                                          lambda: _execute_cad_request(name, arguments))
+                op.image_mode = images or ''
                 result = await _await_operation(op, wait_sec)
         if isinstance(result, dict) and result.get('error_name') == 'SESSION_QUARANTINED':
             result.setdefault('data', {}).update(_quarantine_facts())
         if name == 'get_model_context' and not ((result or {}).get('data') or {}).get('cache'):
             _remember_context(arguments, result)
         attach_recovery(name, arguments, result)
-        return await asyncio.to_thread(_executor_content, name, result)
+        return await asyncio.to_thread(_executor_content, name, result, images)
     except (ValueError, SessionBusy, RequestConflict) as exc:
         code = (exc.code if isinstance(exc, RequestConflict) else
                 'SESSION_QUARANTINED' if isinstance(exc, SessionQuarantined)
@@ -2911,23 +3400,94 @@ async def _dispatch_tool(name: str, arguments: dict):
         return _executor_content(name, attach_recovery(name, arguments, failure(code, str(exc), **details)))
 
 
+def _attach_closed_dialogs(result):
+    """A3: What's Wrong windows a preflight or postflight of this call closed, with the errors they listed."""
+    closed = _take_closed_dialogs()
+    if closed and isinstance(result, dict):
+        data = result.setdefault('data', {})
+        if isinstance(data, dict):
+            data['closed_dialogs'] = list(data.get('closed_dialogs') or []) + closed
+    return result
+
+
+# D5: tools that only read a part named by document_path leave the active document as they found it (activated: true
+# with active_restored in the answer); preview restores by itself; execute_model_code edit and revert restore after
+# their receipt in _execute_cad_request, create leaves its new part active.
+RESTORE_ACTIVE_TOOLS = {'get_model_context', 'observe_model', 'inspect_model', 'compare_reference', 'compare_mesh',
+                        'section_reference', 'probe_reference', 'probe_model', 'export_model'}
+
+
+def _restore_previous_active(result):
+    from .automation.shape_observation import restore_previous_active
+    restored = restore_previous_active(sw_automation)
+    if restored and isinstance(result, dict):
+        data = result.setdefault('data', {})
+        if isinstance(data, dict):
+            data.update(restored)
+
+
 def _execute_cad_request(name, arguments):
     native_args = dict(arguments)
     native_args.pop('idempotency_key', None)
     sw_automation._target_activated = None
+    sw_automation._previous_active = None
+    # Nothing from an earlier call is reported here. The preflight of execute_request (shape and
+    # keyed mutations) runs before _call_tool_direct: what it closes is reported with this answer.
+    _take_closed_dialogs()
+    _note_open_documents()
     result = execute_request(sw_automation, name, arguments,
                              lambda: _call_tool_direct(name, native_args))
     activated = getattr(sw_automation, '_target_activated', None)
     if activated is not None and isinstance(result, dict) and isinstance(result.get('data'), dict):
         # Tools addressed by document_path report whether they switched the active document.
         result['data']['activated'] = activated
-    return result
+    if _restores_active_after_mutation(name, arguments, result):
+        # An edit or revert of another part by document_path gives the document the
+        # call found active back (after the receipt has read the edited part), so the next call without
+        # document_path works on what the user had active (PREV-05: the next script ran on the edited wheel).
+        _restore_previous_active(result)
+    return _attach_closed_dialogs(result)
+
+
+def _note_open_documents():
+    """R1: the saved documents open before each CAD call, for a forced restart that opens them again.
+
+    The live acceptance of 13.12.2026 restarted SolidWorks under a part opened by open_document and opened nothing
+    again: the documents were noted only when memory was read (after a script or a build), and the hung call never
+    got there. A few COM reads on the STA; nothing when SolidWorks is not connected or does not answer.
+    """
+    app = getattr(sw_automation, '_sw_app', None)
+    if app is None:
+        return
+    try:
+        from .automation.session_identity import note_documents
+        note_documents(app)
+    except Exception:
+        pass
+
+
+def _restores_active_after_mutation(name, arguments, result):
+    """Whether a shape mutation gives the previously active document back (R4 p. 4): edit and revert only (create
+    makes a new part active on purpose, preview restores by itself), and never after an unknown outcome, when the
+    next call has to reconcile the edited part first."""
+    if name != 'execute_model_code' or (arguments or {}).get('mode') not in {'edit', 'revert'}:
+        return False
+    if not getattr(sw_automation, '_target_activated', None) or not isinstance(result, dict):
+        return False
+    data = result.get('data') if isinstance(result.get('data'), dict) else {}
+    error = data.get('error') if isinstance(data.get('error'), dict) else {}
+    # sta_executor.failure() names the code in result['error_name'], a structured error in data.error.code (the
+    # review of 6.46.0rc21: only the second was read, so an unknown outcome still gave the active document back).
+    codes = {error.get('code'), result.get('error_name')}
+    return not (data.get('native_outcome_unknown') or
+                codes & {'REQUEST_OUTCOME_UNKNOWN', 'ROLLBACK_UNCONFIRMED', 'OUTCOME_UNKNOWN'})
 
 
 def _call_tool_direct(name: str, arguments: dict):
     """Handle MCP tool calls"""
     token = None
     lease = None
+    rebuild_scope = None
     try:
         logger.info(f"Tool: {name}, Args: {arguments}")
 
@@ -2949,6 +3509,15 @@ def _call_tool_direct(name: str, arguments: dict):
                      sw_automation.ui_preflight(name, arguments, mutating=True))
         if preflight is not None:
             return preflight
+        # A tool for the bodies, sketches or features of a part is refused
+        # with ASSEMBLY_NOT_SUPPORTED while an assembly is active, before it reads or changes anything.
+        refusal = assembly_gate(sw_automation, name, arguments)
+        if refusal is not None:
+            return refusal
+        if name not in {'recover_environment', 'get_environment_status', 'execute_python_async',
+                        'restart_solidworks'} and not offline_analysis:
+            # A3: a rebuild error must not open What's Wrong while the server works (restored in finally).
+            rebuild_scope = suppress_rebuild_dialogs(sw_automation)
         snapshot_required = mutating and name != 'observe_model'
         before_snapshot = (_offline_snapshot() if
                            (offline_analysis or isolated_native_body or not snapshot_required) else
@@ -3003,10 +3572,16 @@ def _call_tool_direct(name: str, arguments: dict):
             result = sw_automation.create_new_assembly()
 
         elif name == "open_document":
-            result = sw_automation.open_document(arguments.get("filepath", ""))
+            result = sw_automation.open_document(arguments.get("filepath", ""),
+                                                 external_references=arguments.get("external_references", "skip"))
 
         elif name == "save_document":
+            # Rules a call deferred (colour_rules="defer") are painted before the part is saved.
+            deferred_colours = _apply_deferred_colours()
             result = sw_automation.save_document(arguments.get("filepath"))
+            if deferred_colours and isinstance(result, dict):
+                result.setdefault('data', {})['colour_rules'] = deferred_colours
+            _warn_new_problems_on_save(result)
 
         elif name == "close_document":
             result = sw_automation.close_document(arguments.get("save", False))
@@ -3150,7 +3725,8 @@ def _call_tool_direct(name: str, arguments: dict):
                 thin_thickness=arguments.get("thin_thickness", 1),
                 feature_name=arguments.get("feature_name"),
                 auto_verify=arguments.get("auto_verify", True),
-                unit=arguments.get("unit"))
+                unit=arguments.get("unit"),
+                cut=arguments.get("cut", False))
 
         elif name == "shell":
             result = sw_automation.shell(
@@ -3223,9 +3799,12 @@ def _call_tool_direct(name: str, arguments: dict):
             result = _list_features_fixed()
 
         elif name == "delete_feature":
-            result = sw_automation.delete_feature(
-                arguments.get("name", ""),
-                arguments.get("delete_absorbed", False))
+            # The public tool never cascades (A1); internal rollbacks call the method directly.
+            result = sw_automation.delete_features(
+                [arguments.get("name", "")],
+                delete_absorbed=arguments.get("delete_absorbed", False),
+                allow_cascade=arguments.get("allow_cascade", False),
+                checkpoint=arguments.get("checkpoint", True))
 
         elif name == "rename_feature":
             result = sw_automation.rename_feature(
@@ -3275,7 +3854,8 @@ def _call_tool_direct(name: str, arguments: dict):
 
         elif name == "set_face_colors":
             result = _set_face_colors(arguments.get("rules"), arguments.get("propagate_mirror", True),
-                                      arguments.get("document_path"))
+                                      arguments.get("document_path"), keep=bool(arguments.get("keep", False)),
+                                      keep_instance_colours=bool(arguments.get("keep_instance_colours", False)))
 
         elif name == "body_volume":
             result = sw_automation.body_volume(
@@ -3394,12 +3974,16 @@ def _call_tool_direct(name: str, arguments: dict):
             }
 
         elif name == "execute_python":
-            code = arguments.get("code", "")
-            if not code:
-                result = sw_automation._result(False, "Code is required",
-                                               SwErrors.swInvalidInput)
-            else:
-                result = _execute_python_fixed(code, arguments.get("ui_guard"))
+            # code or script_path (exactly one) is checked inside: the answer names the argument.
+            result = _execute_python_fixed(arguments.get("code"), arguments.get("ui_guard"),
+                                           bool(arguments.get("checkpoint", False)),
+                                           script_path=arguments.get("script_path"),
+                                           args=arguments.get("args"),
+                                           namespace=arguments.get("namespace", "fresh"),
+                                           command_in_progress=arguments.get("command_in_progress", True),
+                                           helpers=arguments.get("helpers"), post=arguments.get("post"),
+                                           colour_rules=arguments.get("colour_rules", "changed"),
+                                           document_path=arguments.get("document_path"))
 
         elif name == "execute_python_async":
             code = arguments.get("code", "")
@@ -3408,7 +3992,8 @@ def _call_tool_direct(name: str, arguments: dict):
                                                SwErrors.swInvalidInput)
             else:
                 result = _execute_python_async(
-                    code, arguments.get("ui_guard"), arguments.get("budget"))
+                    code, arguments.get("ui_guard"), arguments.get("budget"),
+                    bool(arguments.get("checkpoint", False)))
 
         elif name == "get_job_result":
             result = _get_job_result(arguments.get("job_id", ""),
@@ -3483,6 +4068,8 @@ def _call_tool_direct(name: str, arguments: dict):
             if snap.get("solid_body_count", 0) > 0:
                 import time as _time
                 sw_automation._runtime.last_saved_body_at = _time.time()
+        if name in RESTORE_ACTIVE_TOOLS:
+            _restore_previous_active(result)
         result = sw_automation.ui_postflight(
             name, result, mutating=mutating)
         after_snapshot = (_offline_snapshot() if
@@ -3512,6 +4099,7 @@ def _call_tool_direct(name: str, arguments: dict):
                              "operation_result": result})
         result.setdefault("data", {})["server_elapsed_ms"] = round(
             elapsed * 1000, 3)
+        _attach_closed_dialogs(result)
         logger.info(f"Result: success={result['success']}")
         return result
 
@@ -3528,11 +4116,17 @@ def _call_tool_direct(name: str, arguments: dict):
         if token is not None:
             sw_automation._runtime.finish_tool(
                 token, False, _offline_snapshot())
+        # E4: an exception no handler expected is a server error with its type, not a COM member mismatch.
+        hresult = getattr(e, "hresult", None)
+        unsigned = hresult & 0xffffffff if isinstance(hresult, int) else None
+        code = ("COM_MEMBER_MISMATCH" if unsigned in {0x80020003, 0x80020006} else
+                "COM_CALL_FAILED" if unsigned is not None else "INTERNAL_ERROR")
         result = sw_automation._error(
-            "COM_MEMBER_MISMATCH", f"Unhandled tool error: {e}",
-            com_hresult=getattr(e, "hresult", None))
+            code, f"Unhandled tool error ({type(e).__name__}): {e}", com_hresult=hresult,
+            details={"exception_type": type(e).__name__, "log_file": str(LOG_FILE)})
         return result
     finally:
+        restore_rebuild_dialogs(rebuild_scope, sw_automation)
         if lease is not None:
             lease.close()
 
@@ -3613,6 +4207,17 @@ def _save_as_copy(path, prefs=None):
     return save_as_copy(sw_automation, path, prefs)
 
 
+def _namespace_names():
+    """Sorted names of the execute_python namespace (no SolidWorks needed)."""
+    base = ['sw', 'doc', 'automation', 'win32com', 'pythoncom', 'math', 'os', 'json', 'com_get', 'typed',
+            'select_by_id2', 'select_by_ray', 'get_modeler', 'get_typed_module', 'detect_modal_dialog', 'result',
+            'ARGS', 'progress']
+    try:
+        return sorted(set(base) | set(_com_helpers()))
+    except Exception:
+        return sorted(base)
+
+
 def _com_helpers():
     from .automation.com_helpers import HELPERS
     from .automation.model_inspection import robust_bbox
@@ -3621,7 +4226,37 @@ def _com_helpers():
     from win32com.client import VARIANT
     import win32com.client
     get_constants_module()       # Populates win32com.client.constants as well.
-    return {**HELPERS, 'robust_bbox': robust_bbox, 'set_material_values': set_material_values,
+    from .automation.script_helpers import HELPERS as SCRIPT_HELPERS
+    from .automation.extrude_checked import HELPERS as EXTRUDE_HELPERS
+    # Features, bodies and measures, bodies with their names, tree operations.
+    from .automation.build_helpers import HELPERS as BUILD_HELPERS
+    # F2, F3: planes, curves, outlines and surfaces through the shape compiler's own builders.
+    from .automation.build_surfaces import HELPERS as SURFACE_HELPERS
+    # F5: edges, fillets and chamfers.
+    from .automation.build_edges import HELPERS as EDGE_HELPERS
+    # F8: the insert cut out of a copy of the host and its pocket with a clearance, and their checks.
+    from .automation.insert_pocket import HELPERS as INSERT_HELPERS
+    # F4: a boss or cut along a path sketch, checked against the path.
+    from .automation.sweep_checked import HELPERS as SWEEP_HELPERS
+    # F4 p. 4: a boss or cut revolved about an axis, checked against Pappus (the revolved cut needs Merge=True).
+    from .automation.revolve_checked import HELPERS as REVOLVE_HELPERS
+    # F4 p. 5: a boss or cut lofted through profile sketches, checked against the frustum of the sections.
+    from .automation.loft_checked import HELPERS as LOFT_HELPERS
+    # V4 and V3: principal curvatures at a point, a grid of samples over a face, ripples and edge continuity.
+    from .automation.surface_checks import HELPERS as SURFACE_CHECK_HELPERS
+    # Components placed by matrices, fixed, their bodies, clearance between them.
+    from .automation.build_assembly import HELPERS as ASSEMBLY_HELPERS
+    # AS4: mates made, checked and rolled back; ports of a part without a shape program.
+    from .automation.assembly_mates import HELPERS as MATE_HELPERS
+    from .automation.ports import HELPERS as PORT_HELPERS
+    # AS5: motion of joints on body copies, the components inside subassemblies.
+    from .automation.assembly_motion import HELPERS as MOTION_HELPERS
+    # AS6: the part of a component edited in the context of the assembly (EditPart2, always left again).
+    from .automation.assembly_parts import HELPERS as CONTEXT_HELPERS
+    return {**HELPERS, **SCRIPT_HELPERS, **EXTRUDE_HELPERS, **BUILD_HELPERS, **SURFACE_HELPERS, **EDGE_HELPERS,
+            **INSERT_HELPERS, **SWEEP_HELPERS, **REVOLVE_HELPERS, **LOFT_HELPERS, **SURFACE_CHECK_HELPERS, **ASSEMBLY_HELPERS, **MATE_HELPERS, **PORT_HELPERS, **MOTION_HELPERS, **CONTEXT_HELPERS,
+            'robust_bbox': robust_bbox,
+            'set_material_values': set_material_values,
             'set_rgb': lambda target, rgb, transparency=None: set_rgb(target, rgb, transparency, sw_automation),
             'faces': _faces, 'save_as_copy': _save_as_copy, 'swconst': _SwConstants(),
             'constants': win32com.client.constants, 'VARIANT': VARIANT, 'array_r8': array_r8}
@@ -3667,14 +4302,18 @@ def _set_body_colors(colors, transparency=None):
             'data': {'colored': done, 'faces_coloured': faces, **({'failed': failed} if failed else {})}}
 
 
-def _set_face_colors(rules, propagate_mirror=True, document_path=None):
-    """Face colour rules on the active (or named) part; see automation.appearance.paint_faces."""
-    from .automation.appearance import paint_faces
+def _set_face_colors(rules, propagate_mirror=True, document_path=None, keep=False, keep_instance_colours=False):
+    """Face colour rules on the active (or named) part; see automation.appearance.paint_faces. keep=True keeps the
+    rules in the part (D6): they colour new faces again after later changes. keep_instance_colours=True switches the
+    propagation of visual properties off on the mirrors and patterns whose instances the rules colour (E5 p. 6)."""
+    from .automation.appearance import _mirror_planes, paint_faces, validate_rules
+    from .automation.colour_rules import keep_rules, rule_bodies
     from .automation.shape_observation import activate_target
     from .automation.shape_parametric import read_record
     from .automation.com_utils import read_scope
     from .shape_program import ProgramError
     try:
+        checked = validate_rules(rules)
         if document_path:
             activate_target(sw_automation, document_path)
         doc, error = sw_automation.get_active_doc()
@@ -3682,22 +4321,702 @@ def _set_face_colors(rules, propagate_mirror=True, document_path=None):
             return error
         record = read_record(doc)
         with read_scope(sw_automation):
-            report = paint_faces(sw_automation, doc, record, rules, bool(propagate_mirror))
+            # P2 p. 4: only the faces of the bodies these rules can colour are read (every face of the part was
+            # read before: 58-77 s on the car body for 2-39 faces); a program's mirrors need every face (mirror copies).
+            bodies = None if propagate_mirror and _mirror_planes(record) else rule_bodies(sw_automation, doc, checked)
+            report = paint_faces(sw_automation, doc, record, checked, bool(propagate_mirror),
+                                 bodies=sorted(bodies) if bodies is not None else None,
+                                 keep_instance_colours=bool(keep_instance_colours))
         ok = not report['write_failed_count']
+        message = f"{report['faces_painted']} of {report['faces_total']} faces coloured; "
+        if keep:
+            kept = keep_rules(doc, checked)
+            report['kept_rules'] = len(kept)
+            message += f'{len(kept)} rules kept in the part; save_document keeps the colours and the rules'
+        else:
+            message += 'save_document keeps the colours'
         return {'success': ok, 'error_code': 0 if ok else -1,
-                'error_name': 'swSuccess' if ok else 'FACE_COLOR_UNVERIFIED',
-                'message': f"{report['faces_painted']} of {report['faces_total']} faces coloured; "
-                           'save_document keeps the colours',
-                'data': report}
+                'error_name': 'swSuccess' if ok else 'FACE_COLOR_UNVERIFIED', 'message': message, 'data': report}
     except ProgramError as exc:
         return failure(exc.code, str(exc), **exc.details)
 
 
-def _execute_python_fixed(code: str, ui_guard=None) -> Dict:
-    """Execute raw code on the STA owner with an optional UI-only watchdog."""
+def _take_closed_dialogs():
+    take = getattr(sw_automation, 'take_closed_dialogs', None)
+    return take() if callable(take) else None
+
+
+FEATURE_TAIL = 24   # R6: the names of the last features of the tree, before and after a script.
+
+
+def _tree_state():
+    """(document, feature count, {solid body: (faces, box mm)}, update stamp, names of the last 24 features,
+    {sheet body: (faces, box mm)} or None when the sheets were unreadable, the assembly state or None) of the active
+    document, or None.
+
+    Three reads per body and two per tail feature inside one command scope (about 0.1 s for 55 bodies). Sheets are
+    kept apart from solids (6.45.0rc13): the solid changes keep their meaning, and a solid that a deleted face left
+    open is a sheet afterwards, not a removed body. An assembly has no bodies of its
+    own: its top-level components (path, placement, fixed, suppression, visibility, the state of their documents) and
+    mates stand for them (assembly_reading.assembly_state).
+    """
+    try:
+        doc = sw_automation.app.ActiveDoc if sw_automation.app else None
+        if doc is None:
+            return None
+        from .automation.com_utils import is_rpc_disconnect, read_scope
+        with read_scope(sw_automation):
+            key = str(sw_automation._get_doc_path(doc) or sw_automation._get_doc_title(doc))
+            count = int(com_get(doc, 'GetFeatureCount', default=0) or 0)
+            stamp = int(com_get(doc, 'GetUpdateStamp', default=0) or 0)
+            bodies, sheets, assembly = {}, {}, None
+            kind = int(com_get(doc, 'GetType', default=0) or 0)
+            if kind == 1:
+                bodies = _body_facts(sw_automation._get_solid_bodies(doc) or [])
+                try:
+                    sheets = _body_facts(sw_automation._get_sheet_bodies(doc) or [])
+                except Exception as exc:
+                    if is_rpc_disconnect(exc):
+                        raise
+                    sheets = None
+            elif kind == 2:
+                try:
+                    from .automation.assembly_reading import assembly_state
+                    assembly = assembly_state(sw_automation, doc)
+                except Exception as exc:
+                    if is_rpc_disconnect(exc):
+                        raise
+                    assembly = None
+            tail = _feature_tail(doc)
+        return key, count, bodies, stamp, tail, sheets, assembly
+    except Exception:
+        return None
+
+
+def _body_facts(items):
+    """{name: (face count, box mm)} of bodies."""
+    facts = {}
+    for body in items:
+        box = com_get(body, 'GetBodyBox', default=None)
+        facts[str(com_get(body, 'Name'))] = (int(com_get(body, 'GetFaceCount', default=0) or 0),
+                                             tuple(round(float(v) * 1000., 3) for v in box) if box else None)
+    return facts
+
+
+def _feature_tail(doc):
+    """Names of the last FEATURE_TAIL features (FeatureByPositionReverse 0 is the last); None when unreadable."""
+    try:
+        names = []
+        for index in range(FEATURE_TAIL):
+            feature = com_get(doc, 'FeatureByPositionReverse', index, default=None)
+            if feature is None:
+                break
+            names.append(str(com_get(feature, 'Name', default='') or ''))
+        return tuple(names)
+    except Exception:
+        return None
+
+
+def _health_due(before, after):
+    """R6: the tree is checked after a script that changed the feature count or rebuilt the part (update stamp)."""
+    if before is None or after is None or before[0] != after[0]:
+        return False
+    return before[1] != after[1] or (len(before) > 3 and len(after) > 3 and before[3] != after[3])
+
+
+def _seed_health():
+    try:
+        from .automation.feature_health import seed_problems
+        doc = sw_automation.app.ActiveDoc if sw_automation.app else None
+        if doc is not None:
+            seed_problems(sw_automation, doc)
+    except Exception as exc:
+        logger.info('Problems before the script unread: %s', exc)
+
+
+COM_GONE = {0x80010108, 0x800706BA, 0x800706BE, 0x80010100, 0x800401FD}
+
+
+def _attach_kernel_faults(changes, health=None):
+    """R7: IBody2.Check3 of the solid bodies a script added, changed, renamed or closed from a sheet; faults go into
+    changes.kernel_faults and make the feature health unhealthy. Nothing is read when no solid body changed."""
+    names = _solids_touched(changes)
+    if not names:
+        return None
+    try:
+        from .automation.com_utils import read_scope
+        from .automation.model_inspection import kernel_fault_brief
+        doc = sw_automation.app.ActiveDoc if sw_automation.app else None
+        if doc is None:
+            return None
+        unreadable = []
+        with read_scope(sw_automation):
+            found = kernel_fault_brief(sw_automation, doc, names, unreadable=unreadable)
+    except Exception as exc:
+        logger.info('Kernel check after the script unavailable: %s', exc)
+        return None
+    if unreadable:
+        changes['kernel_unreadable'] = unreadable[:24]
+    if found:
+        changes['kernel_faults'] = found
+        if isinstance(health, dict):
+            health['kernel_faults'] = len(found)
+            health['healthy'] = False
+    return found
+
+
+def _kernel_text(faults):
+    return ('; '.join(f"{item['body']}: {item['count']} fault(s) ({', '.join(item.get('codes') or []) or '?'})"
+                      for item in faults[:6]) +
+            '. body_faults(body) names the faces; a Delete Face with a patch repairs one per pass')
+
+
+def _post_after_failure(failed, exc, stage, post_steps, tree_before):
+    """R6: what a failed script changed, as after a success (changes, feature_health), when SolidWorks still answers;
+    post_state "unavailable" otherwise. On the car body three failed scripts deleted the plane PL_CHROME_L and nothing
+    said so; the user found the broken sketch a day later."""
+    if stage not in ('helpers', 'execute_python') or not post_steps or tree_before is None:
+        return
+    data = failed.setdefault('data', {})
+    hresult = getattr(exc, 'hresult', None)
+    try:
+        facts = _solidworks_facts() or {}
+    except Exception:
+        facts = {}
+    if (isinstance(hresult, int) and (hresult & 0xffffffff) in COM_GONE) or facts.get('responding') is False or \
+            facts.get('dialogs'):
+        data['post_state'] = 'unavailable'
+        return
+    try:
+        _stage('post:tree_state')
+        after = _tree_state()
+        if after is None:
+            data['post_state'] = 'unavailable'
+            return
+        changes = _tree_changes(tree_before, after) if 'changes' in post_steps else None
+        health = None
+        if 'health' in post_steps and _health_due(tree_before, after):
+            _stage('post:health')
+            health = _tree_health(tree_before, after)
+        data['post_state'] = 'read'
+        if changes and 'health' in post_steps:
+            _attach_kernel_faults(changes, health)
+        if changes:
+            data['changes'] = changes
+        if health:
+            data['feature_health'] = health
+        lines = []
+        if changes:
+            features = changes.get('features') or {}
+            if features.get('before') != features.get('after'):
+                lines.append(f"features {features.get('before')} -> {features.get('after')}")
+            for key, label in (('features_added', 'added'), ('features_removed', 'removed'),
+                               ('bodies_added', 'bodies added'), ('bodies_removed', 'bodies removed'),
+                               ('bodies_changed', 'bodies changed'), ('became_sheet', 'became a sheet'),
+                               ('became_solid', 'became a solid'), ('sheets_added', 'sheets added'),
+                               ('sheets_removed', 'sheets removed'), ('sheets_changed', 'sheets changed')):
+                if changes.get(key):
+                    lines.append(f"{label}: " + ', '.join(str(item if isinstance(item, str) else item.get('to'))
+                                                         for item in changes[key][:6]))
+            if any(key in changes for key in ASSEMBLY_CHANGE_KEYS):
+                from .automation.assembly_reading import changes_text
+                lines.append('components ' + changes_text(changes, 6))
+        if health:
+            from .automation.feature_health import describe_new
+            novel = describe_new(health)
+            if novel:
+                lines.append(novel)
+        if changes and changes.get('kernel_faults'):
+            lines.append('kernel faults: ' + _kernel_text(changes['kernel_faults']))
+        if lines:
+            head, _, rest = (failed.get('message') or '').partition('\n\n')
+            failed['message'] = head + '\n\n=== The part changed before the failure ===\n' + '\n'.join(lines) + \
+                ('\n\n' + rest if rest else '')
+            error = data.get('error') if isinstance(data.get('error'), dict) else None
+            if error is not None and isinstance(error.get('details'), dict):
+                error['details']['script_state'] = 'PARTIAL_EFFECTS_FOUND'
+    except Exception as read_error:
+        logger.info('Tree after a failed script unreadable: %s', read_error)
+        data['post_state'] = 'unavailable'
+
+
+def _script_revision():
+    """P1: the revision of the active part after a script (post=[..., "revision"]), for the next observe_model or
+    export_model without a get_model_context in between; None when it cannot be read."""
+    try:
+        from .automation.com_utils import read_scope
+        from .automation.shape_observation import document_revision
+        from .automation.shape_parametric import read_record
+        doc = sw_automation.app.ActiveDoc if sw_automation.app else None
+        if doc is None:
+            return None
+        with read_scope(sw_automation):
+            return document_revision(doc, read_record(doc))
+    except Exception as exc:
+        logger.info('Revision after the script unavailable: %s', exc)
+        return None
+
+
+def _memory_brief():
+    """B4: SolidWorks memory for an execute_python answer, as builds report it: the private GB, and the warning with its
+    reasons and action once it is high (the car body session reached about 10 GB across 815 scripts without seeing
+    it)."""
+    try:
+        state = solidworks_memory(sw_automation.app) or {}
+    except Exception:
+        return None
+    if not state.get('solidworks_private_gb'):
+        return None
+    brief = {'solidworks_private_gb': state['solidworks_private_gb'],
+             **({'open_documents': state['open_documents']} if 'open_documents' in state else {})}
+    if state.get('warning'):
+        brief.update({key: state[key] for key in ('warning', 'reasons', 'action') if key in state})
+    return brief
+
+
+def _colour_rules_after(before, after, mode='changed', changes=None):
+    """D6: a script that changed the tree of its part (features, bodies or a rebuild) gets the colour rules the part
+    keeps applied again, so faces it made or rebuilt are coloured; None when nothing changed or no rules are kept.
+
+    Mode "changed" (default) paints the faces of the bodies the script added or changed only (it was every face of the
+    part after every change: 1-2 min on the car body); "all" every face; "defer" none now: save_document or
+    apply_colour_rules paints them later.
+    """
+    if before is None or after is None or before[0] != after[0]:
+        return None
+    rebuilt = len(before) > 3 and len(after) > 3 and before[3] != after[3]
+    if before[1] == after[1] and before[2] == after[2] and not rebuilt:
+        return None
+    try:
+        from .automation.colour_rules import apply_kept, defer, read_rules
+        from .automation.shape_parametric import read_record
+        doc = sw_automation.app.ActiveDoc
+        if mode == 'defer':
+            if not read_rules(doc):
+                return None
+            defer(before[0], 'execute_python changed the part')
+            return {'deferred': True, 'apply': 'save_document or apply_colour_rules paints the kept rules'}
+        bodies = None
+        if mode == 'changed':
+            changes = changes if changes is not None else _tree_changes(before, after)
+            touched = _solids_touched(changes or {})
+            # P2 p. 4: an inside_outline rule colours what its rays see first; a body added, changed, moved or
+            # removed under its outline can show or hide faces of bodies the script did not touch.
+            from .colour_rules import outline_reach
+            gone = set((changes or {}).get('bodies_removed') or []) | {
+                item['from'] for item in (changes or {}).get('bodies_renamed') or [] if isinstance(item, dict)}
+            changed = [after[2][name][1] for name in touched if name in after[2]] + \
+                      [before[2][name][1] for name in touched | gone if name in before[2]]
+            reach = outline_reach(_kept_rules_or_none(read_rules, doc),
+                                  {name: facts[1] for name, facts in after[2].items()}, changed) if changed else set()
+            bodies = sorted(touched | reach)
+            if not bodies:
+                return None
+        try:
+            record = read_record(doc)
+        except Exception:
+            record = None
+        return apply_kept(sw_automation, doc, record, reason='execute_python changed the part', bodies=bodies)
+    except Exception as exc:
+        logger.info('Colour rules after execute_python unavailable: %s', exc)
+        return None
+
+
+def _kept_rules_or_none(read_rules, doc):
+    """The colour rules kept in the part, [] when they cannot be read (apply_kept reports that itself)."""
+    try:
+        return read_rules(doc)
+    except Exception as exc:
+        logger.info('Colour rules unread for the outline reach: %s', exc)
+        return []
+
+
+def _warn_new_problems_on_save(result):
+    """R6: a save of a part whose tree gained errors or warnings since this server last reported it says so (no
+    refusal). Only for parts whose problems are known here: the What's Wrong list takes about 0.1 s."""
+    if not isinstance(result, dict) or not result.get('success'):
+        return
+    try:
+        from .automation.com_utils import read_scope
+        from .automation.feature_health import _SEEN, _document_name, describe_new, remember_problems, whats_wrong
+        doc = sw_automation.app.ActiveDoc if sw_automation.app else None
+        if doc is None or _document_name(sw_automation, doc) not in _SEEN:
+            return
+        with read_scope(sw_automation):
+            problems = whats_wrong(sw_automation, doc)
+        new, _ = remember_problems(_document_name(sw_automation, doc), problems)
+        if not new:
+            return
+        report = {'new_errors': [item for item in new if not item['warning']],
+                  'new_warnings': [item for item in new if item['warning']]}
+        text = describe_new(report)
+        data = result.setdefault('data', {})
+        data['new_problems'] = {key: value[:8] for key, value in report.items() if value}
+        data.setdefault('warnings', []).append({'code': 'SAVED_WITH_NEW_PROBLEMS', 'message': text,
+                                                'next': 'feature_health names them; restore_checkpoint undoes'})
+        result['message'] = f"{result.get('message', 'Saved')}; saved with {text}"
+    except Exception as exc:
+        logger.info('Problems at save unread: %s', exc)
+
+
+def _apply_deferred_colours():
+    """Paint the kept colour rules of the active part when a call deferred them; None otherwise."""
+    try:
+        from .automation.colour_rules import apply_kept, take_deferred
+        from .automation.shape_parametric import read_record
+        doc = sw_automation.app.ActiveDoc if sw_automation.app else None
+        if doc is None:
+            return None
+        reason = take_deferred(str(sw_automation._get_doc_path(doc) or sw_automation._get_doc_title(doc)))
+        if reason is None:
+            return None
+        try:
+            record = read_record(doc)
+        except Exception:
+            record = None
+        return apply_kept(sw_automation, doc, record, reason='deferred by ' + reason)
+    except Exception as exc:
+        logger.info('Deferred colour rules not applied: %s', exc)
+        return None
+
+
+from .automation.assembly_reading import ASSEMBLY_CHANGE_KEYS  # noqa: E402  (AS1: the "=== Components ===" lines)
+BODY_CHANGE_KEYS = ('bodies_added', 'bodies_removed', 'bodies_renamed', 'bodies_changed', 'became_sheet',
+                    'became_solid', 'sheets_added', 'sheets_removed', 'sheets_renamed', 'sheets_changed')
+# The "=== Bodies ===" lines of a script answer.
+BODY_LINES = (('bodies_added', 'added'), ('bodies_removed', 'removed'), ('bodies_renamed', 'renamed'),
+              ('became_sheet', 'became a sheet'), ('became_solid', 'became a solid'), ('sheets_added', 'sheets added'),
+              ('sheets_removed', 'sheets removed'), ('sheets_renamed', 'sheets renamed'),
+              ('name_lost', 'lost its own name (rename_body(now, was) gives it back)'))
+
+
+def _body_item_text(item):
+    """A body change for the "=== Bodies ===" lines: a name, {from, to} or {was, now} (name_lost)."""
+    if isinstance(item, str):
+        return item
+    return f"{item.get('from', item.get('was'))} -> {item.get('to', item.get('now'))}"
+
+
+def _body_set_changes(old, new):
+    """(added, removed, renamed, {changed: detail}) between two {name: (faces, box mm)} maps; a body under a new name
+    with the same faces and box is renamed."""
+    removed, added = sorted(set(old) - set(new)), sorted(set(new) - set(old))
+    renamed = []
+    for name in list(removed):
+        match = next((other for other in added if old[name][1] is not None and new[other] == old[name]), None)
+        if match is not None:
+            renamed.append({'from': name, 'to': match})
+            removed.remove(name)
+            added.remove(match)
+    # A box that moved by round-off (0.0004 mm after breaking external references) is no
+    # change; a change says what moved.
+    detail = {}
+    for name in sorted(set(old) & set(new)):
+        (faces_before, box_before), (faces_after, box_after) = old[name], new[name]
+        moved = (max(abs(a - b) for a, b in zip(box_before, box_after))
+                 if box_before is not None and box_after is not None else None)
+        if faces_before != faces_after or (moved is not None and moved > BOX_NOISE_MM) or \
+                (moved is None and box_before != box_after):
+            detail[name] = {'faces': [faces_before, faces_after],
+                            **({'box_moved_mm': round(moved, 4)} if moved is not None else {})}
+    return added, removed, renamed, detail
+
+
+def _put_body_changes(changes, prefix, found):
+    added, removed, renamed, detail = found
+    changed = list(detail)
+    for key, value in (('added', added), ('removed', removed), ('renamed', renamed), ('changed', changed)):
+        if value:
+            changes[f'{prefix}_{key}'] = value[:24]
+    if detail:
+        changes[f'{prefix}_changed_detail'] = {name: detail[name] for name in changed[:24]}
+
+
+def _tree_changes(before, after):
+    """C2: bodies added, removed and renamed (same faces and box under a new name) by a script.
+
+    6.45.0rc13: sheet bodies apart (sheets_added, sheets_removed, sheets_renamed, sheets_changed), and a body that
+    kept its name and changed kind is no removal: became_sheet (a solid a deleted face left open; through MCP it was
+    reported removed) or became_solid (a sheet a fill or a knit closed). States without sheets (older snapshots) give
+    the solid changes alone."""
+    if before is None or after is None or before[0] != after[0]:
+        return None
+    old, new = before[2], after[2]
+    old_sheets = before[5] if len(before) > 5 else None
+    new_sheets = after[5] if len(after) > 5 else None
+    sheets = old_sheets is not None and new_sheets is not None
+    same_tail = len(before) < 5 or len(after) < 5 or before[4] == after[4]
+    # The components and mates of an assembly.
+    old_assembly = before[6] if len(before) > 6 else None
+    new_assembly = after[6] if len(after) > 6 else None
+    assembly = {}
+    if old_assembly is not None and new_assembly is not None:
+        from .automation.assembly_reading import assembly_changes
+        assembly = assembly_changes(old_assembly, new_assembly)
+    if before[1] == after[1] and old == new and same_tail and (not sheets or old_sheets == new_sheets) and \
+            not assembly:
+        return None
+    became_sheet = sorted(name for name in set(old) - set(new)
+                          if sheets and name in new_sheets and name not in old_sheets)
+    became_solid = sorted(name for name in set(new) - set(old)
+                          if sheets and name in old_sheets and name not in new_sheets)
+    changes = {'features': {'before': before[1], 'after': after[1]},
+               **({} if old_assembly is not None else {'bodies': {'before': len(old), 'after': len(new)}})}
+    _put_body_changes(changes, 'bodies', _body_set_changes(
+        {name: facts for name, facts in old.items() if name not in became_sheet},
+        {name: facts for name, facts in new.items() if name not in became_solid}))
+    if sheets:
+        if old_sheets or new_sheets:
+            changes['sheets'] = {'before': len(old_sheets), 'after': len(new_sheets)}
+        _put_body_changes(changes, 'sheets', _body_set_changes(
+            {name: facts for name, facts in old_sheets.items() if name not in became_solid},
+            {name: facts for name, facts in new_sheets.items() if name not in became_sheet}))
+        for key, value in (('became_sheet', became_sheet), ('became_solid', became_solid)):
+            if value:
+                changes[key] = value[:24]
+    lost = _names_lost(before, after, changes)
+    if lost:
+        changes['name_lost'] = lost[:24]
+    changes.update(_feature_names_changed(before, after))
+    changes.update(assembly)
+    if before[1] == after[1] and not assembly and not any(key in changes for key in BODY_CHANGE_KEYS + (
+            'features_added', 'features_removed')):
+        return None
+    return changes
+
+
+def _bare_name(name):
+    """A body name without the [n] SolidWorks appends when one feature leaves several bodies."""
+    text = str(name)
+    if text.endswith(']') and '[' in text:
+        head, _, tail = text.rpartition('[')
+        if tail[:-1].isdigit():
+            return head
+    return text
+
+
+def _box_overlap(a, b):
+    """Intersection over union of two boxes (x0, y0, z0, x1, y1, z1 mm), each side padded by 0.001 mm (a sheet is
+    flat); 0 when they do not meet."""
+    if a is None or b is None:
+        return 0.
+    pad = .001
+    lo = [max(a[i], b[i]) - pad for i in range(3)]
+    hi = [min(a[i + 3], b[i + 3]) + pad for i in range(3)]
+    if any(h <= l for l, h in zip(lo, hi)):
+        return 0.
+    inter = (hi[0] - lo[0]) * (hi[1] - lo[1]) * (hi[2] - lo[2])
+
+    def size(box):
+        return (box[3] - box[0] + 2 * pad) * (box[4] - box[1] + 2 * pad) * (box[5] - box[2] + 2 * pad)
+    return inter / max(size(a) + size(b) - inter, 1e-12)
+
+
+def _names_lost(before, after, changes):
+    """Bodies that lost their name to a feature: [{was, now}]. A body without a name of
+    its own is called after the last feature that changed it (6.46.0rc30: a cut renamed Blk to Cut-Extrude1): now is
+    the name of a feature among the last ones of the tree (its [n] stripped), and the pair is a renamed body or a
+    removed and an added body whose boxes overlap most (one each, of the same kind). was may be its feature's name too
+    (extrude_checked(name=) names both); a default name (words and a number, such as Boss-Extrude1) that is a
+    feature's name is not reported: that body never had a name of its own."""
+    old_tail = set(before[4] or []) if len(before) > 4 else set()
+    new_tail = set(after[4] or []) if len(after) > 4 else set()
+    if not new_tail:
+        return []
+    features = old_tail | new_tail
+
+    def lost(was, now):
+        bare = _bare_name(was)
+        default = bare in features and bool(re.match(r'^\D+\d+$', bare))
+        return _bare_name(now) in new_tail and was != now and not default
+    found = []
+    for prefix, old, new in (('bodies', before[2], after[2]),
+                             ('sheets', before[5] if len(before) > 5 else None, after[5] if len(after) > 5 else None)):
+        if old is None or new is None:
+            continue
+        for item in changes.get(f'{prefix}_renamed') or []:
+            if lost(item['from'], item['to']):
+                found.append({'was': item['from'], 'now': item['to']})
+        removed = [name for name in changes.get(f'{prefix}_removed') or [] if name in old]
+        added = [name for name in changes.get(f'{prefix}_added') or [] if name in new]
+        pairs = sorted(((_box_overlap(old[was][1], new[now][1]), was, now) for was in removed for now in added
+                        if lost(was, now)), reverse=True)
+        taken = set()
+        for overlap, was, now in pairs:
+            if overlap > 0 and was not in taken and now not in taken:
+                taken.update((was, now))
+                found.append({'was': was, 'now': now})
+    return found
+
+
+def _solids_touched(changes):
+    """The solid bodies a script added, changed, renamed or closed from a sheet: the kernel check and the colour
+    rules read these (both work on solid bodies)."""
+    return (set(changes.get('bodies_added') or []) | set(changes.get('bodies_changed') or []) |
+            {item['to'] for item in changes.get('bodies_renamed') or [] if isinstance(item, dict)} |
+            set(changes.get('became_solid') or []))
+
+
+def _feature_names_changed(before, after):
+    """R6: features added and removed among the last FEATURE_TAIL of the tree; a removal further back is counted
+    (features_removed_unnamed), and more additions than the tail holds too (features_added_more)."""
+    old_tail = before[4] if len(before) > 4 else None
+    new_tail = after[4] if len(after) > 4 else None
+    if old_tail is None or new_tail is None:
+        return {}
+    net = after[1] - before[1]
+    old_names, new_names = set(old_tail), set(new_tail)
+    # Features that were in the old tail are still in the new one unless removed, except those pushed out of the
+    # window by the features added after them.
+    window = old_tail[:max(0, len(old_tail) - max(net, 0))]
+    # The tails run from the last feature back. Features further back than the earliest old-tail feature that is
+    # still there were in the tree before: a removal shifts them into the window, they were not added (6.45.0rc8
+    # through MCP: deleting one sketch reported "Lights and Cameras" as added).
+    anchor = next((new_tail.index(name) for name in reversed(old_tail) if name in new_names), len(new_tail))
+    added = [name for index, name in enumerate(new_tail) if index < anchor and name not in old_names]
+    removed = [name for name in window if name not in new_names]
+    result = {}
+    if added:
+        result['features_added'] = added[:24]
+        more = net + len(removed) - len(added)
+        if len(added) >= len(new_tail) and more > 0:
+            result['features_added_more'] = more
+    if removed:
+        result['features_removed'] = removed[:24]
+    unnamed = len(added) - net - len(removed)
+    if unnamed > 0:
+        result['features_removed_unnamed'] = unnamed
+    return result
+
+
+BOX_NOISE_MM = 0.002   # Body boxes are read to 0.001 mm; a smaller move is round-off of a regenerated body.
+
+
+def _tree_health(before, after=None):
+    """feature_health summary after a script that changed the feature count of its document (A4) or rebuilt it (R6)."""
+    after = after if after is not None else _tree_state()
+    if not _health_due(before, after):
+        return None
+    try:
+        from .automation.feature_health import feature_health, summary
+        report = feature_health(sw_automation, sw_automation.app.ActiveDoc)
+    except Exception as exc:
+        logger.info('Feature health after execute_python unavailable: %s', exc)
+        return None
+    return {'feature_count': {'before': before[1], 'after': after[1]}, **summary(report)}
+
+
+def _with_checkpoint(result, record):
+    """execute_python answer with its checkpoint; a failure names the restore as the first action."""
+    if record is None or not isinstance(result, dict):
+        return result
+    data = result.setdefault('data', {})
+    data['checkpoint'] = record
+    if not result.get('success'):
+        from .error_actions import expert
+        # The partial edits of the failed script are unsaved, and the checkpoint holds everything
+        # the part had before it (unsaved changes included): restoring drops only the script's work.
+        restore = expert('restore_checkpoint', 'Puts the part back as it was before this script',
+                         checkpoint_id=record['checkpoint_id'], discard_unsaved=True)
+        target = data['error'] if isinstance(data.get('error'), dict) else data
+        target['recommended_actions'] = [restore] + [item for item in target.get('recommended_actions') or []
+                                                     if item != restore]
+    return result
+
+
+def _publish_script_output(event):
+    """B1: the last lines and the counter of a running script into the progress of its operation."""
+    event = dict(event)
+    sw_automation._runtime.record_progress(event.pop('stage', 'execute_python'), **event)
+
+
+RESULT_JSON_LIMIT = 64 * 1024
+
+
+def _result_json(value):
+    """A dict, list or number the script left in result, as JSON (result itself stays
+    str(result), where a dict came with single quotes); None for other values or above 64 KB."""
+    if isinstance(value, bool) or not isinstance(value, (dict, list, tuple, int, float)):
+        return None
+    try:
+        text = json.dumps(value, default=str, allow_nan=False)
+    except (TypeError, ValueError):
+        return None
+    if len(text) > RESULT_JSON_LIMIT:
+        return None
+    return json.loads(text)
+
+
+def _document_brief(doc):
+    """{path, title, type} of the document a script runs on (R4); None without one."""
+    if doc is None:
+        return None
+    try:
+        return {'path': str(sw_automation._get_doc_path(doc) or ''), 'title': str(sw_automation._get_doc_title(doc) or ''),
+                'type': int(com_get(doc, 'GetType', default=0) or 0)}
+    except Exception:
+        return None
+
+
+def _document_key(doc):
+    try:
+        return str(sw_automation._get_doc_path(doc) or sw_automation._get_doc_title(doc)) if doc is not None else None
+    except Exception:
+        return None
+
+
+POST_STEPS = ('changes', 'health', 'colour_rules')
+# Steps a caller asks for; not run by default (the revision of a large curved part can take
+# tens of seconds, 39 ms on 819 features of simple pins).
+POST_OPTIONAL = ('revision',)
+
+
+def _stage(name):
+    """Publish the stage of the running script (P4); telemetry never fails the call."""
+    runtime = getattr(sw_automation, '_runtime', None)
+    if runtime is None:
+        return
+    try:
+        runtime.record_progress(name)
+    except Exception:
+        pass
+
+
+def _execute_python_fixed(code: str = None, ui_guard=None, checkpoint=False, script_path=None, args=None,
+                          namespace='fresh', command_in_progress=True, helpers=None, post=None,
+                          colour_rules='changed', document_path=None) -> Dict:
+    """Execute raw code on the STA owner with an optional UI-only watchdog.
+
+    checkpoint=True copies the active saved part first (create_checkpoint); the answer carries
+    the checkpoint and a failure names restore_checkpoint as the first recommended action.
+    script_path runs a .py file under its own name, args reaches it as ARGS, namespace="session"
+    keeps its global names for the next call, registered helpers run first (B2). The output is
+    visible in RUNNING answers while the script runs; progress(done, total, label) adds a fraction (B1).
+
+    command_in_progress (6.44.0rc6): the helpers and the script run inside one command scope
+    (ISldWorks.CommandInProgress), where a COM call of a large part costs about 0.3 ms instead of 4;
+    the COM objects a fresh namespace kept are released inside it too. Measured on SW2026
+    (outputs/mcp644rc6/probe_scope.py): sketches, bosses, rebuilds, selection by ray, view captures,
+    save, close and open behave the same inside, and undo is not grouped by the scope.
+    """
+    from .automation import python_scripts
+    from .automation.python_output import ScriptOutput
     guard = None
-    captured_stdout, captured_stderr = io.StringIO(), io.StringIO()
+    output = ScriptOutput(publish=_publish_script_output)
+    # Where the time of a call goes, and the stage a RUNNING answer shows.
+    timings = {}
+    started_at = time.perf_counter()
+
+    def timed(name, mark):
+        timings[name] = round((time.perf_counter() - mark) * 1000)
+    captured_stdout, captured_stderr = output.stdout, output.stderr
     stage = 'compile_python'
+    # R6: a failed script reads the tree too, so these exist before anything can fail.
+    tree_before = None
+    post_steps = set()
+    checkpoint_record = None
+    script_info = {}
+    source = code if isinstance(code, str) else None
 
     def close_guard():
         # Consume ownership first: cleanup must never repeat or hide the cause.
@@ -3714,7 +5033,27 @@ def _execute_python_fixed(code: str, ui_guard=None) -> Dict:
         # obj.MaterialPropertyValues = [...] becomes a VT_R8 array write with read-back: a plain
         # list or tuple silently stores garbage on SW2026.
         from .automation.appearance import guard_material_writes
-        compiled, material_writes = guard_material_writes(code)
+        if not isinstance(command_in_progress, bool):
+            from .shape_program import ProgramError
+            raise ProgramError('INVALID_ARGUMENT', 'command_in_progress is true (the default) or false')
+        source, filename = python_scripts.resolve_source(code, script_path)
+        if filename != python_scripts.DEFAULT_FILENAME:
+            script_info['script_path'] = filename
+        extra_helpers = python_scripts.call_helpers(helpers)
+        from .automation.colour_rules import COLOUR_MODES
+        if colour_rules not in COLOUR_MODES:
+            from .shape_program import ProgramError
+            raise ProgramError('INVALID_ARGUMENT', 'colour_rules is ' + ', '.join(COLOUR_MODES))
+        colour_mode = colour_rules
+        if post is None:
+            post_steps = set(POST_STEPS)
+        elif isinstance(post, list) and all(step in POST_STEPS + POST_OPTIONAL for step in post):
+            post_steps = set(post)
+        else:
+            from .shape_program import ProgramError
+            raise ProgramError('INVALID_ARGUMENT', 'post is a list of ' + ', '.join(POST_STEPS + POST_OPTIONAL) +
+                               ' ([] for none: a reading script needs no tree check)')
+        compiled, material_writes = guard_material_writes(source, filename)
         stage = 'preflight'
         if ui_guard and ui_guard.get('enabled', True):
             guard = StaWatchdog(cad_executor.current_operation(), ui_guard, cad_executor.abandon)
@@ -3727,66 +5066,220 @@ def _execute_python_fixed(code: str, ui_guard=None) -> Dict:
             if not r["success"]:
                 return r
 
-        exec_globals = _build_exec_context(
-            sw_automation.app,
-            sw_automation.app.ActiveDoc if sw_automation.app else None)
+        if document_path is not None:
+            # The script runs on the part it names (it ran on whatever was active: after an
+            # edit of the wheel the next script changed the wheel, and 74 of 105 car body scripts checked the title).
+            from .automation.shape_observation import activate_target, canonical_path
+            from .shape_program import ProgramError
+            stage = 'activate_document'
+            if not isinstance(document_path, str) or not Path(document_path).is_absolute():
+                raise ProgramError('INVALID_PATH', 'document_path must be an absolute saved part path')
+            activate_target(sw_automation, document_path)
+            active = sw_automation.app.ActiveDoc if sw_automation.app else None
+            if active is None or canonical_path(sw_automation._get_doc_path(active) or '') != canonical_path(document_path):
+                raise ProgramError('DOCUMENT_MISMATCH', 'The part did not become the active document: '
+                                   + str(sw_automation._get_doc_path(active) if active is not None else None))
+        if checkpoint:
+            stage = 'checkpoint'
+            # P3/P4: a RUNNING answer names the stage while the copy of an unsaved part takes its 30-90 s.
+            _stage('checkpoint')
+            mark = time.perf_counter()
+            made = sw_automation.create_checkpoint(label='before execute_python')
+            timed('checkpoint', mark)
+            if not made.get('success'):
+                # The caller asked for a way back; without it the script does not run.
+                made['message'] = 'No checkpoint, the script did not run: ' + str(made.get('message'))
+                return made
+            checkpoint_record = {key: made['data'][key] for key in
+                                 ('checkpoint_id', 'document', 'method', 'unsaved_changes_included', 'elapsed_ms',
+                                  'reused', 'hint') if key in made['data']}
+            _stage('execute_python')
 
-        if guard:
-            exec_globals['com_get'] = guard.wrap_com_get(exec_globals['com_get'])
-        old_stdout, old_stderr = sys.stdout, sys.stderr
+        active_doc = sw_automation.app.ActiveDoc if sw_automation.app else None
+        document_info = _document_brief(active_doc)
+        from .automation.com_utils import read_scope
+        exec_globals = None
+        with (read_scope(sw_automation) if command_in_progress else contextlib.nullcontext()):
+            try:
+                exec_globals = _build_exec_context(sw_automation.app, active_doc)
+                exec_globals['progress'] = output.progress
 
-        try:
-            sys.stdout, sys.stderr = captured_stdout, captured_stderr
-            stage = 'execute_python'
-            exec(compiled, exec_globals)
-        finally:
-            sys.stdout, sys.stderr = old_stdout, old_stderr
+                if guard:
+                    exec_globals['com_get'] = guard.wrap_com_get(exec_globals['com_get'])
+                stage = 'namespace'
+                exec_globals, namespace_info, helpers_to_run = python_scripts.prepare_namespace(
+                    exec_globals, namespace or 'fresh', _document_key(active_doc),
+                    id(sw_automation.app) if sw_automation.app is not None else None, args, extra_helpers,
+                    document_named=document_path is not None)
+                if (namespace == 'session' or namespace_info.get('helpers') or namespace_info.get('call_helpers')
+                        or args is not None):
+                    script_info.update(namespace_info)
+                mark = time.perf_counter()
+                tree_before = _tree_state() if post_steps else None
+                if tree_before is not None and 'health' in post_steps:
+                    # R6: the problems of the part before the script, read once per part, so the health after it
+                    # names only what the script brought.
+                    _seed_health()
+                timed('tree_before', mark)
+                old_stdout, old_stderr = sys.stdout, sys.stderr
 
-        stdout_text = captured_stdout.getvalue()
-        stderr_text = captured_stderr.getvalue()
+                try:
+                    sys.stdout, sys.stderr = captured_stdout, captured_stderr
+                    stage = 'helpers'
+                    mark = time.perf_counter()
+                    if helpers_to_run:
+                        _stage('helpers')
+                    for record in helpers_to_run:
+                        exec(record['code'], exec_globals)
+                    if namespace == 'session':
+                        python_scripts.helpers_ran([record for record in helpers_to_run
+                                                    if record not in extra_helpers])
+                    timed('helpers', mark)
+                    stage = 'execute_python'
+                    _stage('execute_python')
+                    mark = time.perf_counter()
+                    exec(compiled, exec_globals)
+                    timed('script', mark)
+                finally:
+                    sys.stdout, sys.stderr = old_stdout, old_stderr
+                result_val = exec_globals.get('result')
+                result_text = str(result_val) if result_val is not None else None
+                result_json = _result_json(result_val)
+                result_val = None
+            finally:
+                if exec_globals is not None and namespace != 'session':
+                    # The COM objects the script kept are released here, inside the scope: outside it
+                    # every release is a cross-process call as well.
+                    exec_globals.clear()
+        output.close()
+
+        from .automation.python_diagnostics import clip_output
+        stdout_text, stdout_path = clip_output(captured_stdout.getvalue(), 'stdout')
+        stderr_text, stderr_path = clip_output(captured_stderr.getvalue(), 'stderr')
         watchdog_result = close_guard()
         if watchdog_result and watchdog_result.get('cleanup_error'):
             from .automation.python_diagnostics import execution_failure
             from .shape_program import ProgramError
-            return execution_failure(ProgramError('WATCHDOG_CLEANUP_FAILED',
+            return _with_checkpoint(execution_failure(ProgramError('WATCHDOG_CLEANUP_FAILED',
                 watchdog_result['cleanup_error']), 'post_execution', '',
-                stdout_text, stderr_text, watchdog_result)
-        result_val = exec_globals.get('result')
+                stdout_text, stderr_text, watchdog_result), checkpoint_record)
 
+        # E2: the output travels once, in data.stdout; the message says how much there is.
         message_parts = []
         if stdout_text:
-            message_parts.append(f"=== Output ===\n{stdout_text.rstrip()}")
+            lines_out = stdout_text.rstrip('\n').count('\n') + 1
+            message_parts.append(f"Script finished: {lines_out} line(s) of output in data.stdout" +
+                                 (f" (clipped; the whole text: {stdout_path})" if stdout_path else ''))
         if stderr_text:
             message_parts.append(f"=== Stderr ===\n{stderr_text.rstrip()}")
-        if result_val is not None:
-            message_parts.append(f"=== Result ===\n{result_val}")
+        if result_text is not None:
+            message_parts.append(f"=== Result ===\n{result_text}")
         if not message_parts:
             message_parts.append("Code executed successfully (no output)")
 
-        return {
+        # P4: the server's own work after the script has stages of its own (no NO_PROGRESS_OBSERVED there) and
+        # times in the answer; post=[...] leaves out what a reading script does not need.
+        tree_after = changes = health = colours = None
+        if post_steps:
+            _stage('post:tree_state')
+            mark = time.perf_counter()
+            tree_after = _tree_state()
+            timed('tree_after', mark)
+        if 'changes' in post_steps:
+            changes = _tree_changes(tree_before, tree_after)
+        if 'health' in post_steps and _health_due(tree_before, tree_after):
+            _stage('post:health')
+            mark = time.perf_counter()
+            health = _tree_health(tree_before, tree_after)
+            timed('health', mark)
+        if 'health' in post_steps and changes:
+            mark = time.perf_counter()
+            _attach_kernel_faults(changes, health)
+            timed('kernel', mark)
+        if 'colour_rules' in post_steps:
+            _stage('post:colour_rules')
+            mark = time.perf_counter()
+            colours = _colour_rules_after(tree_before, tree_after, colour_mode,
+                                          changes if 'changes' in post_steps else None)
+            timed('colour_rules', mark)
+        revision = None
+        if 'revision' in post_steps:
+            mark = time.perf_counter()
+            revision = _script_revision()
+            timed('revision', mark)
+        memory = _memory_brief()
+        timings['total'] = round((time.perf_counter() - started_at) * 1000)
+        if memory and memory.get('warning'):
+            message_parts.append(f"=== Memory ===\nSolidWorks holds {memory['solidworks_private_gb']} GB "
+                                 f"({memory['warning']}): {memory.get('action', '')}")
+        if changes and any(key in changes for key in ASSEMBLY_CHANGE_KEYS):
+            from .automation.assembly_reading import changes_text
+            message_parts.append('=== Components ===\n' + changes_text(changes))
+        if changes and any(key in changes for key, _ in BODY_LINES):
+            message_parts.append('=== Bodies ===\n' + '; '.join(
+                f"{label}: {', '.join(_body_item_text(item) for item in changes[key][:8])}"
+                for key, label in BODY_LINES if changes.get(key)))
+        if health and not health['healthy']:
+            from .automation.feature_health import describe_new
+            lines = []
+            if health['error_count']:
+                lines.append(f"{health['error_count']} feature(s) with errors: " +
+                             ', '.join(f"{item['feature']} ({item.get('code_name', item['code'])})"
+                                       for item in health.get('errors', [])[:6]))
+            novel = describe_new(health)
+            if novel:
+                lines.append(novel)
+            message_parts.append("=== Feature tree ===\n" + '\n'.join(lines or ['not healthy']))
+        if changes and changes.get('kernel_faults'):
+            message_parts.append('=== Kernel faults ===\n' + _kernel_text(changes['kernel_faults']))
+        if changes and (changes.get('features_added') or changes.get('features_removed')):
+            message_parts.append('=== Features ===\n' + '; '.join(
+                f"{label}: {', '.join(changes[key][:8])}" for key, label in (
+                    ('features_added', 'added'), ('features_removed', 'removed')) if changes.get(key)))
+        return _with_checkpoint({
             "success": True,
             "message": "\n\n".join(message_parts),
             "error_code": 0, "error_name": "swSuccess",
             "data": {"stdout": stdout_text, "stderr": stderr_text,
-                     "result": str(result_val) if result_val is not None else None,
+                     **({"stdout_path": stdout_path} if stdout_path else {}),
+                     **({"stderr_path": stderr_path} if stderr_path else {}),
+                     "result": result_text,
+                     **({"result_json": result_json} if result_json is not None else {}),
                      "watchdog": watchdog_result,
-                     **({"material_writes_guarded": material_writes} if material_writes else {})}
-        }
+                     **({"script": script_info} if script_info else {}),
+                     **({"changes": changes} if changes else {}),
+                     **({"feature_health": health} if health else {}),
+                     **({"colour_rules": colours} if colours else {}),
+                     **({"memory": memory} if memory else {}),
+                     **({"material_writes_guarded": material_writes} if material_writes else {}),
+                     **({"post": sorted(post_steps)} if post is not None else {}),
+                     **({"document": document_info} if document_info else {}),
+                     **({"revision": revision} if revision else {}),
+                     "timings_ms": timings}
+        }, checkpoint_record)
 
     except (Exception, SystemExit, KeyboardInterrupt) as e:
         tb = traceback.format_exc()
+        output.close()
         from .automation.python_diagnostics import execution_failure
         watchdog_result = close_guard()
-        return execution_failure(e, stage, tb, captured_stdout.getvalue(),
-                                 captured_stderr.getvalue(), watchdog_result)
+        location = python_scripts.failure_location(e, source, [script_info.get('script_path')] +
+                                                   python_scripts.helper_paths() + list(helpers or []))
+        failed = execution_failure(e, stage, tb, captured_stdout.getvalue(), captured_stderr.getvalue(),
+                                   watchdog_result, location=location)
+        if script_info:
+            failed.setdefault('data', {})['script'] = script_info
+        _post_after_failure(failed, e, stage, post_steps, tree_before)
+        return _with_checkpoint(failed, checkpoint_record)
 
     finally:
+        output.close()
         close_guard()
 
 
-def _execute_python_async(code: str, ui_guard=None, budget=None) -> Dict:
+def _execute_python_async(code: str, ui_guard=None, budget=None, checkpoint=False) -> Dict:
     """Compatibility entry point: submit to the same owner, never a second COM thread."""
-    arguments = {'code': code, 'ui_guard': ui_guard, 'budget': budget}
+    arguments = {'code': code, 'ui_guard': ui_guard, 'budget': budget, 'checkpoint': checkpoint}
     op = cad_executor.submit('execute_python_async', arguments,
         lambda: _execute_cad_request('execute_python', arguments),
         min(1800., float((budget or {}).get('max_elapsed_sec', 1800))), detached=True)
@@ -3836,30 +5329,18 @@ def _get_job_result(job_id: str, timeout: float = 0) -> Dict:
 def _list_features_fixed() -> Dict:
     """
     List all features in the active document.
-    Property access for SW 2025/2026 (FirstFeature, GetNextFeature,
-    GetTypeName2). callable() must NOT be used on COM objects.
+    One walk inside a command scope (feature_index.tree_entries) that also
+    reads IFeature.IsSuppressed of every feature.
     """
     try:
         doc, err = sw_automation.get_active_doc()
         if err:
             return err
 
-        features = []
-        feat = com_get(doc, "FirstFeature", default=None)
-
-        while feat is not None:
-            try:
-                name = com_get(feat, "Name", default="<unknown>")
-                feat_type = com_get(feat, "GetTypeName2", default=None)
-                if feat_type is None:
-                    feat_type = com_get(feat, "GetTypeName", default="<unknown>")
-                suppressed = bool(com_get(feat, "IsSuppressed", default=False))
-                features.append({"name": name, "type": feat_type,
-                                 "suppressed": suppressed})
-            except Exception as e:
-                features.append({"name": "<error>", "type": str(e),
-                                 "suppressed": False})
-            feat = com_get(feat, "GetNextFeature", default=None)
+        from .automation.feature_index import tree_entries
+        features = [{"name": entry.name, "type": entry.type or "<unknown>",
+                     "suppressed": bool(entry.values["IsSuppressed"])}
+                    for entry in tree_entries(sw_automation, doc, include_sub=False, members=("IsSuppressed",))]
 
         return {
             "success": True, "message": f"{len(features)} features found",
@@ -3930,20 +5411,14 @@ def _get_sketch_status_handler() -> Dict:
         except Exception:
             pass
 
-        feat = com_get(doc, "FirstFeature", default=None)
-        while feat is not None:
-            try:
-                feat_type = com_get(feat, "GetTypeName2", default=None)
-                info["feature_count"] += 1
-                if feat_type == "ProfileFeature":
-                    info["sketch_count"] += 1
-                    info["sketch_names"].append(com_get(feat, "Name",
-                                                        default="?"))
-                elif feat_type == "Extrusion":
-                    info["extrusion_count"] += 1
-            except Exception:
-                pass
-            feat = com_get(feat, "GetNextFeature", default=None)
+        from .automation.feature_index import tree_entries
+        for entry in tree_entries(sw_automation, doc, include_sub=False):
+            info["feature_count"] += 1
+            if entry.type == "ProfileFeature":
+                info["sketch_count"] += 1
+                info["sketch_names"].append(entry.name)
+            elif entry.type == "Extrusion":
+                info["extrusion_count"] += 1
 
         status = "OPEN" if info["has_active_sketch"] else "CLOSED"
         msg = (f"Sketch status: {status}. "
@@ -4031,6 +5506,12 @@ async def main():
         importlib.import_module(dependency)
     logger.info("Starting SolidworksMCP v%s...", __version__)
     logger.info(f"Log file: {LOG_FILE}")
+    # R9: only the server's own process keeps the helper list of execute_python on disk.
+    from .automation import python_scripts
+    python_scripts.enable_persistence()
+    # R10: SOLIDWORKS_MCP_TRACEMALLOC=1 lets server_memory name the lines that allocated the server's memory.
+    from .automation.server_memory import start_tracing_from_environment
+    start_tracing_from_environment()
 
     async with stdio_server() as (read_stream, write_stream):
         await server.run(read_stream, write_stream,

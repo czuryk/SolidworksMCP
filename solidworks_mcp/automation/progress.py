@@ -11,6 +11,10 @@ def update_progress(previous, event, now=None):
     changed = phase != previous.get('phase') or event.get('reset', False)
     event = {key: value for key, value in event.items() if key != 'reset'}
     base = {} if changed else previous
+    if changed:
+        # The last lines a script printed stay through the stages after it (P4: post:*), so a RUNNING answer
+        # and the finished operation still show them.
+        base = {key: previous[key] for key in ('stdout_tail', 'stdout_lines') if key in previous}
     completed = event.get('completed', event.get('facet', base.get('completed')))
     if not isinstance(completed, (int, float)) or not math.isfinite(completed):
         completed = None
@@ -42,7 +46,14 @@ def progress_snapshot(progress, now=None):
         # A native rebuild advances no counter but keeps SolidWorks busy: only both standing still is a stall.
         result['seconds_without_cpu'] = round(max(0, now - result['last_cpu_advance_at']), 3)
         quiet = min(quiet, result['seconds_without_cpu'])
-    if quiet >= 60:
+    elif result.get('cpu_baseline_at') is not None:
+        # R1 (live 13.12.2026): a SolidWorks that used no CPU since the first sample has stood still since then. The
+        # stall warning keeps to the progress alone here: a late first sample says nothing about the time before it.
+        result['seconds_without_cpu'] = round(max(0, now - result['cpu_baseline_at']), 3)
+    # A checkpoint and the server's work after a script (post:*) are the server's own
+    # stages; their quiet time is no stall of SolidWorks.
+    phase = str(result.get('phase') or '')
+    if quiet >= 60 and not (phase == 'checkpoint' or phase.startswith('post:')):
         result['warning'] = 'NO_PROGRESS_OBSERVED'
     expected, started = result.get('expected_total_sec'), result.get('operation_started_at')
     if isinstance(expected, (int, float)) and isinstance(started, (int, float)):

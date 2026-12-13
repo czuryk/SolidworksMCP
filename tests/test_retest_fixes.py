@@ -178,7 +178,7 @@ class RebuildDiagnosticsTests(unittest.TestCase):
             return SimpleNamespace(Name=name, GetTypeName2=kind, GetErrorCode2=lambda: (code, False))
         self.features = [feature('TorsoCore', 'Blend', 0), feature('LegTubeL', 'Sweep', 1),
                          feature('LegL', 'CombineBodies', 1), feature('LegR', 'MirrorSolid', 1)]
-        self.automation = SimpleNamespace(_walk_features=lambda doc: self.features)
+        self.automation = SimpleNamespace(_walk_features=lambda doc, include_sub=True: self.features)
         self.ownership = {'LegTubeL': {'features': ['LegTubeL'], 'support': ['LegTubeL_Path1', 'LegTubeL_Section']},
                           'LegL': {'features': ['LegL'], 'support': []}, 'LegR': {'features': ['LegR'], 'support': []}}
 

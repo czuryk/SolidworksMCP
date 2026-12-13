@@ -57,6 +57,11 @@ def program_actions(code, arguments, details):
     return []
 
 
+# Read-only tools that take expected_revision="current" (P1): their STALE_REVISION is repeated with the new revision.
+REVISION_READERS = {'observe_model', 'inspect_model', 'probe_model', 'compare_mesh', 'section_reference',
+                    'probe_reference', 'compare_reference'}
+
+
 def recovery_actions(code, tool=None, arguments=None, details=None):
     """Ordered actions for one error code; an empty list when there is no specific advice."""
     arguments, details = arguments or {}, details or {}
@@ -97,13 +102,46 @@ def recovery_actions(code, tool=None, arguments=None, details=None):
         return [action('get_executor_status', 'Read process identity and quarantine state before any further CAD call'),
                 expert('restart_solidworks', 'After the operation has returned, save recoverable work and restart '
                        'SolidWorks if its RPC connection is unavailable; never retry the failed mutation automatically')]
+    if (code == 'INVALID_ARGUMENT' and tool == 'export_model' and details.get('argument') == 'expected_revision'
+            and details.get('refused') == 'current'):
+        return [action('get_model_context', 'A delivery is bound to an exact revision: read data.revision and repeat '
+                       'export_model with it', detail='revision', **({'document_path': document} if document else {}))]
+    if code == 'INVALID_BODY_SET' and tool == 'export_model':
+        bodies, limit = details.get('bodies'), details.get('max_bodies')
+        if (details.get('unique_names') and isinstance(bodies, int) and isinstance(limit, int)
+                and limit < bodies <= 1000):
+            return [action('export_model', f'The part has {bodies} uniquely named bodies: max_bodies={bodies} '
+                           'checks and delivers them all', **{**arguments, 'max_bodies': bodies})]
+        return []
+    if code == 'MESH_IMPORT_NOT_SUPPORTED' and details.get('path'):
+        return [action('probe_reference', 'Measure the mesh itself without SolidWorks; compare_mesh compares a '
+                       'built part with it', reference_mesh=details['path'], mode='render')]
     if code == 'STALE_REVISION':
-        actions = [action('get_model_context', 'Read data.revision and repeat this call with it as expected_revision')]
+        # The error carries the revision the part has now; a read-only call is repeated with
+        # it at once, and get_model_context reads the part the call named, not the active one.
+        current = details.get('current_revision')
+        actions = []
+        if current and not details.get('document_dirty') and tool in REVISION_READERS:
+            actions.append(action(tool, 'The part is at this revision now: repeat the call with it',
+                                  **{**arguments, 'expected_revision': current}))
+        actions.append(action('get_model_context', 'Read data.revision and repeat this call with it as expected_revision',
+                              **({'document_path': document} if document else {})))
         if details.get('document_dirty') and document:
             # Keep the unsaved changes first; the revision read afterwards describes the saved part.
             actions.insert(0, expert('save_document', 'The document also has unsaved changes: save them first '
                                      '(or close it without saving to drop them)', filepath=document))
         return actions
+    if code == 'UNSAVED_DOCUMENTS' and tool == 'restart_solidworks':
+        unsaved = [item for item in details.get('unsaved_documents') or [] if isinstance(item, dict)]
+        if any(item.get('path') for item in unsaved):
+            untitled = [item.get('title') for item in unsaved if not item.get('path')]
+            why = 'Saves the unsaved documents that have a file, in place, then restarts'
+            if untitled:
+                why += ('; ' + ', '.join(str(t) for t in untitled[:5]) + ' never saved: save it with save_document '
+                        'and a filepath first, or close it')
+            return [expert('restart_solidworks', why, save_unsaved=True,
+                           **({'reopen': arguments['reopen']} if isinstance(arguments.get('reopen'), bool) else {}))]
+        return []
     if code == 'DOCUMENT_DIRTY':
         target = document or details.get('document')
         return ([expert('save_document', 'Keeps the unsaved changes in the part', filepath=target)] if target else []) + [
@@ -117,6 +155,33 @@ def recovery_actions(code, tool=None, arguments=None, details=None):
         if document:
             actions.append(expert('open_document', 'Opens or activates the part explicitly', filepath=document))
         return actions
+    if code == 'MATE_FAILED' and tool == 'execute_model_code':
+        # The failing mate is deleted again; a create left no file, an edit stopped.
+        mate = details.get('mate') or 'the mate'
+        answer = details.get('answer') if isinstance(details.get('answer'), dict) else {}
+        why = (f"{mate} was deleted again ({answer.get('cause') or 'failed'}"
+               + (f", error {answer.get('error_code')}" if answer.get('error_code') else '') +
+               '): change or remove it in the program (a contradicting mate, an entity of the wrong side, a value '
+               'the placements cannot meet); analyze measures every mate on the placements first')
+        if details.get('history') and document:
+            return [action('execute_model_code', 'The edit stopped at this mate: revert puts the assembly back as it '
+                           'was before the edit', mode='revert', document_path=document),
+                    action('execute_model_code', why + ' (analyze with document_path and patch)', mode='analyze',
+                           document_path=document)]
+        return [action('model_api_lookup', why + ' (mode=analyze with the corrected code; create may use the same '
+                       'output_path: the failed create left no file)', topic='assembly')]
+    if code in ('PART_BUILD_FAILED', 'PART_EDIT_FAILED') and tool == 'execute_model_code':
+        # The shape program of a part of an assembly program failed; the assembly and the
+        # other parts are as they were.
+        part = details.get('component') or 'a part'
+        why = (f"The shape program of {part} failed ({details.get('part_error') or 'see message'}): fix it and "
+               'analyze it on its own with the same parameters, then repeat the assembly call')
+        source = details.get('code_path')
+        return [action('execute_model_code', why, mode='analyze', **({'code_path': source} if source else {}))]
+    if code == 'PART_EXISTS' and tool == 'execute_model_code':
+        return [action('execute_model_code', 'The output file of a part program holds another shape program or other '
+                       'values: give asm.part_from_program another output_path or remove the file; analyze answers '
+                       'parts with the action create or edit takes for each', mode='analyze')]
     if code == 'OUTPUT_EXISTS':
         if tool == 'export_model':
             return [action('export_model', 'replace=true republishes over an earlier export_model delivery; '
@@ -126,11 +191,45 @@ def recovery_actions(code, tool=None, arguments=None, details=None):
         return [action('execute_model_code', 'create needs an output_path that does not exist yet; '
                        'to change the existing part use mode=edit with its document_path')]
     if code == 'MODAL_DIALOG_BLOCKING':
-        return [expert('get_environment_status', 'modal_dialog.window_details lists the blocking dialog and its buttons'),
-                expert('recover_environment', 'Resolves a recognised dialog; an unknown dialog must be closed in SolidWorks')]
+        ui = details.get('ui') if isinstance(details.get('ui'), dict) else {}
+        windows = [item for item in ui.get('window_details') or [] if isinstance(item, dict) and item.get('blocking')]
+        if windows and all(item.get('classification') == 'rebuild_error' for item in windows):
+            return [expert('recover_environment', "Closes the What's Wrong dialog with its Close button and reads the "
+                           'feature errors it listed (feature_health)', dialog_policy={'rebuild_error': 'close'}),
+                    expert('get_environment_status', 'modal_dialog.window_details lists the dialog and its buttons')]
+        return [expert('get_environment_status', 'modal_dialog.window_details lists the blocking dialog and its '
+                       "buttons. A person answers it in SolidWorks, then the call is repeated; the server closes only "
+                       "What's Wrong (recover_environment with dialog_policy rebuild_error=close)")]
     if code == 'CAD_SESSION_BUSY' and operation:
-        return [action('wait_operation', 'Another operation is running; collect it, then repeat this call',
-                       operation_id=operation)]
+        stage = str(details.get('stage') or '')
+        if stage.startswith('post:') or stage == 'checkpoint':
+            why = (f'The operation in the way is finishing (stage {stage}): its script is done and the server '
+                   'checks the part; collect it, then repeat this call')
+        else:
+            why = 'Another operation is running; collect it, then repeat this call'
+        actions = [action('wait_operation', why, operation_id=operation)]
+        progress = details.get('progress') if isinstance(details.get('progress'), dict) else {}
+        quiet = progress.get('seconds_without_progress')
+        if (isinstance(details.get('elapsed_sec'), (int, float)) and details['elapsed_sec'] >= 300 and
+                isinstance(quiet, (int, float)) and quiet >= 300):
+            # R1: a call that has shown no progress for minutes may hang; the forced restart checks the window.
+            actions.append(expert('restart_solidworks', f'{details.get("tool")} has shown no progress for '
+                                  f'{round(quiet)} s: if SolidWorks hangs, this ends it by PID outside the queue and '
+                                  'opens the saved documents again (unsaved changes are lost; NOT_STUCK otherwise)',
+                                  force=True))
+        return actions
+    if code == 'INVALID_VIEWS':
+        # E4: observe_model refused its views or cameras.
+        return [action(tool or 'observe_model', 'views is a list of one to six of front, back, right, left, top, '
+                       'bottom (or [] beside cameras); a camera frames box_mm or fit, not both',
+                       **({'document_path': document} if document else {}), views=['front', 'right'])]
+    if code == 'HELPER_NOT_FOUND':
+        return [expert('register_helpers', 'A registered helper file is gone: register the list again without it '
+                       '(or clear=true empties it), then repeat the script', clear=True)]
+    if code == 'INTERNAL_ERROR':
+        return [action('get_executor_status', 'The server raised an exception no handler expected (details name its '
+                       'type and the log file); the session itself is not quarantined. Repeat the call once; if it '
+                       'fails the same way, report the log lines to the user')]
     if code in {'SESSION_QUARANTINED', 'OUTCOME_UNKNOWN'}:
         actions = [action('get_executor_status', 'journal.operation_id and cause identify the unresolved operation')]
         if details.get('cause') == 'MCP_OWNER_PROCESS_EXITED' or details.get('restart_required'):

@@ -70,8 +70,12 @@ class RecoveryActionTests(unittest.TestCase):
         self.assertIs(export['arguments']['replace'], True)
         self.assertEqual(export['arguments']['directory'], ARGUMENTS['directory'])
         self.assertEqual(recovery_actions('OUTPUT_EXISTS', 'execute_model_code')[0]['tool'], 'execute_model_code')
+        # recover_environment closes only What's Wrong (6.36): an unknown dialog is left to a person.
         modal = recovery_actions('MODAL_DIALOG_BLOCKING')
-        self.assertEqual([a['arguments']['name'] for a in modal], ['get_environment_status', 'recover_environment'])
+        self.assertEqual([a['arguments']['name'] for a in modal], ['get_environment_status'])
+        rebuild = recovery_actions('MODAL_DIALOG_BLOCKING', details={'ui': {'window_details': [
+            {'blocking': True, 'classification': 'rebuild_error'}]}})
+        self.assertEqual([a['arguments']['name'] for a in rebuild], ['recover_environment', 'get_environment_status'])
         opened = recovery_actions('DOCUMENT_MISMATCH', 'inspect_model', ARGUMENTS)
         self.assertEqual(opened[1]['arguments']['arguments'], {'filepath': ARGUMENTS['document_path']})
         consumed = recovery_actions('COMPONENT_CONSUMED', details=CODES['COMPONENT_CONSUMED'])[0]

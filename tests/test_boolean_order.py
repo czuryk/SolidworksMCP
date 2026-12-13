@@ -65,7 +65,8 @@ class UnionOrderTests(unittest.TestCase):
         feature=SimpleNamespace(Name='')
         manager=SimpleNamespace(InsertCombineFeature=Mock(side_effect=[None,feature]))
         doc=SimpleNamespace(ClearSelection2=Mock(),FeatureManager=manager,GetFeatureCount=lambda:3)
-        automation=SimpleNamespace(_find_body=lambda doc,name:self.bodies[name],_walk_features=lambda doc:[])
+        automation=SimpleNamespace(_find_body=lambda doc,name:self.bodies[name],
+                                   _walk_features=lambda doc,include_sub=True:[])
         compiler=ParametricCompiler(automation,doc);compiler.component='Frame'
         compiler.components={n:{'bodies':[n]} for n in self.bodies}
         compiler.body_names=lambda:set(self.bodies)

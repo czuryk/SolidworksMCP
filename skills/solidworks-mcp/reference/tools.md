@@ -18,7 +18,11 @@ For example, change an existing body colour through the available tool:
 {"action":"call","name":"set_body_color","arguments":{"name":"Body","rgb":[200,200,205]}}
 ```
 
-Use the actual body name from `get_model_context`. Calls use the same serial STA, receipts and
+Use the actual body name from `get_model_context`. Nested `arguments` are checked
+against the schema from `describe` (6.35): an undeclared key answers
+`INVALID_ARGUMENT` with `unknown`, `allowed` and `did_you_mean` instead of being
+ignored; `tool` and `args` are accepted for `name` and `arguments`, `path` for
+`filepath` or `document_path`, and listed under `normalized`. Calls use the same serial STA, receipts and
 recovery as direct tools. `SOLIDWORKS_MCP_TOOL_PROFILE=expert` exposes the full
 catalog after server restart; it is unnecessary for ordinary shape modeling.
 Public dimensions generally use user units; raw COM uses metres. Read each
@@ -28,26 +32,35 @@ schema for local/model coordinates, angles and scope.
 
 | Need outside shape constructors | Expert tools / reference |
 |---|---|
-| Open/save/close or assemblies | `open_document`, `save_document`, `close_document`, `create_new_assembly` (shape tools open or activate `document_path` themselves) |
+| Open/save/close or assemblies | `open_document` (silent since 6.45; `external_references`: `skip`, `load`, `ask`), `save_document`, `close_document`, `create_new_assembly` (shape tools open or activate `document_path` themselves); `import_file(path)` (6.46.0rc28) opens a STEP, IGES or Parasolid file as a new part with its bodies, kernel faults and the repair (3D Interconnect off unless `interconnect=true`; meshes are read by `probe_reference`, not imported) |
+| External references of a part (Insert Part and other links) | `list_external_references` (status of each link), `break_external_references` (once, with a checkpoint and proof that no body changed; never `insert_features=true`) |
+| Undo point before an expert or raw edit of a part | `create_checkpoint`, `list_checkpoints`, `restore_checkpoint`; `execute_python(checkpoint=true)`; [transactions-and-safety.md](transactions-and-safety.md#checkpoints-of-a-part) |
+| Errors of the feature tree, broken references | `feature_health` (the What's Wrong list in 0.1 s; `scope`, `rebuild`, `end_refs` (slow: a rollback each), `sketch_relations`). `rebuild` and `end_refs` set the save flag of the part: the answer says so (`document_dirty`, `dirtied_by`), `save_document` clears it |
+| Delete features | `delete_features(names)`: exactly the named ones, dependents listed first (`DELETE_CASCADE_REFUSED` unless `allow_cascade`), `dry_run`, checkpoint and undo; `delete_feature` is the same with one name. Never raw `DeleteSelection2(1)`: 1 deletes the children |
+| Suppress, move or group features; a sketch onto another plane; the rollback bar (6.46.0rc18) | `suppress_features(names, state, dependents)`, `set_sketch_plane(sketch, plane)` (`GEOMETRY_CHANGED` and the sketch put back when a body would change, unless `keep_geometry=false`), `group_features(names, folder)`, `reorder_feature(name, target, where)`, `rollback_to(feature)`: each with a checkpoint, the bodies compared, the health of the tree and an undo call |
+| What's Wrong dialog in the way | Closed by the next call (`closed_dialogs`) or `recover_environment` (without a policy since 6.37; `dialog_policy={"rebuild_error": "close"}` also while `SOLIDWORKS_MCP_REBUILD_DIALOGS=1` keeps it); any other dialog is answered by a person |
 | Session recovery after a lost MCP process | `restart_solidworks`, then `reconcile_session` |
-| Release SolidWorks memory (`SOLIDWORKS_MEMORY_HIGH`) | Save, then `restart_solidworks`; documents are not reopened, the next call with `document_path` opens the part |
+| A call that hangs (`stuck_suspected` in its RUNNING answer) | `restart_solidworks(force=true)`: ends SolidWorks by PID outside the queue once the signs hold (`min_stuck_sec` without progress, and a window that does not answer, a dialog that holds it or no CPU time; `NOT_STUCK` otherwise), opens the documents that were open again; unsaved changes are lost |
+| Memory of the MCP server process | `server_memory` (`start_tracing=true` for the allocating lines) |
+| Release SolidWorks memory (`SOLIDWORKS_MEMORY_HIGH`) | `restart_solidworks(save_unsaved=true)`: saves the documents that have a file, restarts and opens them again (since 6.43 every saved document reopens; `save_unsaved` since 6.44) |
 | Colour / transparency of an existing body | `set_body_color`, `set_body_transparency` |
 | Review of a modeling run | `get_session_report` (calls, failures, answer sizes, slowest operations) |
 | UI state when a call is blocked | `get_environment_status` (never gated by the modal check) |
 | Custom constrained sketch | `create_parametric_sketch`, `add_dimensions_batch` |
 | Partial model-space contour | `sketch_contour`; sketch-local edits: `draw_*` |
-| Extrude/cut with custom end conditions | `advanced_extrude`, `advanced_cut`; explicitly scope multibody cuts |
-| Custom revolve/sweep profiles | `create_revolved_body`, `create_swept_member` |
+| Extrude/cut with custom end conditions | `advanced_extrude`, `advanced_cut`; explicitly scope multibody cuts. In `execute_python`, `extrude_checked` (6.37) adds draft, "up to body" and checks by rays and volume, trying the flag variants until one matches. Before 6.35 `up_to_surface`, `offset_from_surface` and `through_next` sent other end conditions; flags learned then need checking ([patterns.md](patterns.md#7-verified-boss-vs-cut-flag-combinations)) |
+| Custom revolve/sweep profiles | `create_revolved_body`, `create_swept_member`. In `execute_python`, `sweep_checked(kind, path, diameter= \| profile=)` (6.46.0rc18) sweeps or cuts along a path sketch with the same native sweep and checks the result against the path; `revolve_checked(kind, sketch, axis=None, angle=360)` (6.46.0rc21) revolves a boss or a cut and checks it against Pappus; `revolve_boss` takes `cut=true` |
 | Native shell, feature pattern or mirror in a hand-built part | Describe the concrete operation; [patterns.md](patterns.md). In a shape program these are constructors: `model.fillet`, `model.chamfer`, `model.pattern`, `model.mirror` |
-| Planar insert and host pocket in a hand-built part | `create_multibody_insert`. In a shape program start from a template: `model_api_lookup("template:inlay")`, `"template:pin_socket"`, `"template:curved_inlay"` |
+| Planar insert and host pocket in a hand-built part | `create_multibody_insert`. An insert cut out of the host itself (its top the host surface; the floor at a depth, a sheet or a plane) with its pocket and checks: `insert_and_pocket` in `execute_python` (6.46.0rc17). In a shape program start from a template: `model_api_lookup("template:inlay")`, `"template:pin_socket"`, `"template:curved_inlay"` |
 | Actual raster conversion | `image_to_sketch`; [vectorization.md](vectorization.md) |
 | Calibrated geometry comparison | `compare_sketches`, `compare_sketch_to_reference`, `compare_body_silhouette_to_image` (a subset of bodies, line drawings, an explicit affine transform). The ordinary likeness check of a whole model is the main tool `compare_reference(source="native")` |
-| A ray-selected entity | `probe_ray`, `probe_rays`, `select_face_by_ray`; visible bodies only |
+| A ray-selected entity | `probe_ray`, `probe_rays`, `select_face_by_ray`; visible bodies only. Since 6.37 `probe_rays` for faces and bodies is one `RayIntersections` call with normals and face ids; thousands of rays or a height map: `ray_cast` and `height_map` in `execute_python` |
 | Live focus / internal view | `zoom_to`, `section_screenshot`; [working-view.md](working-view.md) |
 | Turntable of the model for a screen recording | `present_model`: `prepare`, `start`, `stop` (COM-free, also while turning), `restore` |
 | Additional export formats / selected bodies | `export_file`, `export_bundle` |
 | Bounded expert operation sequence or DAG | `run_transaction`, `execute_cad_plan`, `sync_model_graph` |
-| Unsupported native API / failure diagnosis | `execute_python`; a long run answers `RUNNING` and `wait_operation` collects it. [transactions-and-safety.md](transactions-and-safety.md) |
+| Unsupported native API / failure diagnosis | `execute_python`; a long run answers `RUNNING` with the last lines of its output and `wait_operation` collects it. [transactions-and-safety.md](transactions-and-safety.md) |
+| Script files and shared helpers | `execute_python(script_path, args, document_path, namespace="session")`, `register_helpers(paths)` (`clear=true` empties the list; Kiro drops `paths=[]`), `reset_namespace` (6.37, COM-free); the helpers in mm: `model_api_lookup("python")` and [patterns.md](patterns.md#16-traps-in-execute_python-and-their-helpers); the script runs inside `CommandInProgress` (6.44.0rc6, `command_in_progress=false` outside) |
 
 Do not wrap a shape call in another transaction. Zero faces on a consumed or
 reference feature is not by itself a defect. Inspection and geometry validation
