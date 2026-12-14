@@ -23,6 +23,9 @@ import time
 from ..constants import SwDeleteSelectionOptions
 from ..shape_program import ProgramError
 from .com_utils import com_get, read_scope, typed
+from .feature_folders import FOLDER_TYPE, is_end_tag
+from .feature_folders import members as folder_members
+from .feature_folders import spans as folder_spans
 from .feature_health import body_names, feature_health, limited, native, summary, whats_wrong, wrap
 from .feature_index import tree_entries
 
@@ -93,6 +96,7 @@ def plan_deletion(automation, doc, names, delete_absorbed=True):
             found[name] = feature
     if missing:
         raise ProgramError('FEATURE_NOT_FOUND', 'No feature named ' + ', '.join(missing), missing=missing)
+    folders = plan_folders(automation, doc, found)
     selected = dict(found)
     absorbed, shared = [], []
     owned = {name: [sub_name for sub_name, _ in sub_features(feature)] for name, feature in found.items()}
@@ -122,13 +126,39 @@ def plan_deletion(automation, doc, names, delete_absorbed=True):
                            'depends_on': parent})
             queue.append((child_name, child))
     return {'requested': list(names), 'features': selected, 'absorbed': absorbed, 'subs': subs | set(absorbed),
-            'kept_shared_sketches': shared, 'would_break': broken}
+            'kept_shared_sketches': shared, 'would_break': broken, 'folders': folders}
+
+
+def plan_folders(automation, doc, found):
+    """{folder: {'end_tag', 'members'}} of the requested feature folders (6.46.0rc55). SolidWorks deletes a folder
+    with its end tag and keeps its features; an end tag asked for on its own is refused before anything changes."""
+    names = [name for name, feature in found.items()
+             if str(com_get(feature, 'GetTypeName2', default='') or '') == FOLDER_TYPE]
+    if not names:
+        return {}
+    found_spans = folder_spans(tree_entries(automation, doc, include_sub=False))
+    closes = {span['end_tag']: folder for folder, span in found_spans.items()}
+    tags = [name for name in names if is_end_tag(name)]
+    if tags:
+        owners = [closes[tag] for tag in tags if closes.get(tag)]
+        raise ProgramError('FOLDER_END_TAG', ', '.join(tags) + ' only marks where a folder ends' +
+                           (' (folder ' + ', '.join(owners) + ')' if owners else '') +
+                           ': name the folder to delete it, its features stay; nothing was changed',
+                           end_tags=tags, folders=owners)
+    return {name: {'end_tag': (found_spans.get(name) or {}).get('end_tag'), 'members': folder_members(found[name])}
+            for name in names}
 
 
 def public_plan(plan):
-    return {'requested': plan['requested'], 'absorbed': plan['absorbed'],
-            'kept_shared_sketches': plan['kept_shared_sketches'],
-            'would_break': limited(plan['would_break']), 'would_break_count': len(plan['would_break'])}
+    public = {'requested': plan['requested'], 'absorbed': plan['absorbed'],
+              'kept_shared_sketches': plan['kept_shared_sketches'],
+              'would_break': limited(plan['would_break']), 'would_break_count': len(plan['would_break'])}
+    if plan.get('folders'):
+        selected = set(plan['features'])
+        public['folders'] = [{'folder': name, 'end_tag': item['end_tag'],
+                              'members_kept': [member for member in item['members'] if member not in selected]}
+                             for name, item in plan['folders'].items()]
+    return public
 
 
 def restore_action(checkpoint_id):
@@ -315,8 +345,10 @@ def delete_features(automation, names, dry_run=False, allow_cascade=False, delet
     with read_scope(automation):
         after_names = set(all_names(automation, doc))
     planned = set(plan['features'])
+    # A folder goes with its end tag (6.46.0rc55: the tag read as an unexpected loss and the part was put back).
+    expected = planned | {item['end_tag'] for item in (plan.get('folders') or {}).values() if item.get('end_tag')}
     lost = list(dict.fromkeys(name for name in before_names if name not in after_names))
-    unexpected = [name for name in lost if name not in planned]
+    unexpected = [name for name in lost if name not in expected]
     remaining = [name for name in plan['features'] if name in after_names]
     if unexpected or remaining:
         # All or nothing: a partial deletion is undone as well.
@@ -416,15 +448,20 @@ class FeatureGraphOperations:
                                   names=list(names), allow_cascade=True)]
             return self._error(exc.code, str(exc), details=details or None, document_restored=restored,
                                recommended_actions=actions,
-                               fix='code' if exc.code in {'DELETE_CASCADE_REFUSED', 'FEATURE_NOT_FOUND'} else None)
+                               fix='code' if exc.code in {'DELETE_CASCADE_REFUSED', 'FEATURE_NOT_FOUND',
+                                                          'FOLDER_END_TAG'} else None)
+        folders = '; '.join(f"folder {item['folder']} goes with its end tag, its {len(item['members_kept'])} "
+                            f"feature(s) stay" for item in data.get('folders') or [])
         if data.get('dry_run'):
             text = (f"Dry run: deleting {', '.join(names[:4])} takes {len(data['absorbed'])} sketch(es) along and "
                     f"leaves {data['would_break_count']} dependent feature(s) broken"
-                    + (' (refused without allow_cascade=true)' if data['would_refuse'] else ''))
+                    + (' (refused without allow_cascade=true)' if data['would_refuse'] else '')
+                    + (f"; {folders}" if folders else ''))
         else:
             from .feature_health import describe_new
             novel = describe_new(data.get('health') or {})
-            text = (f"Deleted {len(data['deleted'])} feature(s); {data['broken_count']} other feature(s) now have "
+            text = (f"Deleted {len(data['deleted'])} feature(s)" + (f" ({folders})" if folders else '') +
+                    f"; {data['broken_count']} other feature(s) now have "
                     f"errors" + (f"; {novel}" if novel else '') +
                     "; not saved (save_document keeps it, restore_checkpoint undoes it)")
         return self._result(True, text, data=data)

@@ -14,11 +14,12 @@ MAIN, PID = 1000, 77
 class FakeWindows:
     """Just enough of win32gui/win32process for a deterministic window list."""
 
-    def __init__(self, windows, main_enabled=True):
-        # hwnd -> (class, title, owner, children[, rectangle])
+    def __init__(self, windows, main_enabled=True, children=None):
+        # hwnd -> (class, title, owner, children[, rectangle]); children: child hwnd -> (class, text)
         self.windows = {MAIN: ('AfxFrame', 'SOLIDWORKS Premium 2026 - [Part1]', 0, [])}
         self.windows.update(windows)
         self.main_enabled = main_enabled
+        self.children = children or {}
         self.rects = {hwnd: item[4] for hwnd, item in self.windows.items() if len(item) > 4}
 
     def gui(self):
@@ -26,8 +27,9 @@ class FakeWindows:
         module.EnumWindows = lambda callback, extra: [callback(h, extra) for h in self.windows]
         module.IsWindowVisible = lambda hwnd: True
         module.IsWindow = lambda hwnd: hwnd in self.windows
-        module.GetClassName = lambda hwnd: self.windows.get(hwnd, ('Button',))[0]
-        module.GetWindowText = lambda hwnd: self.windows[hwnd][1] if hwnd in self.windows else 'OK'
+        module.GetClassName = lambda hwnd: self.windows.get(hwnd, self.children.get(hwnd, ('Button',)))[0]
+        module.GetWindowText = lambda hwnd: (self.windows[hwnd][1] if hwnd in self.windows else
+                                             self.children.get(hwnd, ('Button', 'OK'))[1])
         module.IsWindowEnabled = lambda hwnd: self.main_enabled if hwnd == MAIN else True
         module.GetWindowRect = lambda hwnd: self.rects.get(hwnd, (0, 0, 79, 20)) if hwnd != MAIN else (0, 0, 1920, 1080)
         module.GetWindowLong = lambda hwnd, index: 0x80000000
@@ -42,8 +44,8 @@ class FakeWindows:
         return types.SimpleNamespace(GetWindowThreadProcessId=lambda hwnd: (1, PID))
 
 
-def scan(windows, main_enabled=True, fast=False):
-    fake = FakeWindows(windows, main_enabled)
+def scan(windows, main_enabled=True, fast=False, children=None):
+    fake = FakeWindows(windows, main_enabled, children)
     with patch.dict(sys.modules, {'win32gui': fake.gui(), 'win32process': fake.process()}), \
          patch.object(com_utils, '_exe_name_for_pid', return_value='sldworks.exe'), \
          patch.object(com_utils, '_window_owner_chain',
@@ -58,6 +60,10 @@ TOOLTIP = {2000: ('tooltips_class32', '', MAIN, [])}
 SAVE_AS = {3000: ('#32770', 'Save As', MAIN, [3001, 3002])}
 # Measured on SW2026 SP2.1: an untitled notification template parked outside every monitor for a few seconds.
 NOTICE = {4000: ('#32770', '', MAIN, [4001, 4002], (-19615, -20343, -19314, -20250))}
+# Measured on SW2026 SP2.1 (14.12.2026): the save reminder on screen, bottom right, its statics the template.
+REMINDER = {5000: ('#32770', '', MAIN, [5001, 5002, 5003, 5004, 5005], (1726, 998, 2027, 1091))}
+REMINDER_TEXTS = {5001: ('Static', ''), 5002: ('Static', 'Title'), 5003: ('Static', 'Description'),
+                  5004: ('Static', 'Button1'), 5005: ('Static', 'Hyperlink Text 1')}
 
 
 class ModalDetectionTests(unittest.TestCase):
@@ -85,6 +91,24 @@ class ModalDetectionTests(unittest.TestCase):
         self.assertFalse(scan(NOTICE, fast=True)['modal'])
         self.assertTrue(scan({**NOTICE, **SAVE_AS})['modal'])
         self.assertTrue(scan(NOTICE, main_enabled=False)['modal'])
+
+    def test_the_notification_popup_blocks_nothing(self):
+        info = scan(REMINDER, children=REMINDER_TEXTS)
+        self.assertFalse(info['modal'], info)
+        self.assertEqual(info['state'], 'UI_READY')
+        detail = info['window_details'][0]
+        self.assertEqual((detail['blocking'], detail['classification']), (False, 'notification'))
+        self.assertTrue(scan(REMINDER, main_enabled=False, children=REMINDER_TEXTS)['modal'])
+        self.assertTrue(scan({**REMINDER, **SAVE_AS}, children=REMINDER_TEXTS)['modal'])
+        # The fast scan reads no texts; the watchdogs that use it confirm with the full scan before acting.
+        self.assertTrue(scan(REMINDER, fast=True, children=REMINDER_TEXTS)['modal'])
+        template = [{'text': 'Title'}, {'text': 'Description'}, {'text': 'Button1'}]
+        self.assertTrue(window_blocks_ui(True, '#32770', 'Unsaved Document', template), 'a titled dialog blocks')
+        self.assertTrue(window_blocks_ui(True, '#32770', '', [{'text': 'Title'}, {'text': 'OK'}]))
+        automation = server.sw_automation
+        with patch('solidworks_mcp.automation.base.detect_modal_dialog',
+                   return_value=scan(REMINDER, children=REMINDER_TEXTS)):
+            self.assertIsNone(automation.ui_preflight('execute_python', {}, mutating=True))
 
     def test_tooltip_over_enabled_main_window_is_not_modal(self):
         info = scan(TOOLTIP)

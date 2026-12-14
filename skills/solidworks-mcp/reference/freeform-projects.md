@@ -52,6 +52,9 @@ need.
 
 - One detail = a handful of features appended at the end: plane, sketch, cut or boss, separate body, colour. The
   script reads its coordinates from data files, so a base change is a re-run, not a redo.
+- One detail = one folder named after it (`group_features` at the end of its scripts; SKILL.md, "Keep the feature
+  tree readable"). A later fix of the detail gets a folder of its own at the end (`Fog lamp L fix`): moving it up
+  into the old folder rebuilds everything after it and can move other bodies.
 - To change an existing detail, add features at the end (cut the extension, add the new piece, combine) rather than
   editing an upstream sketch. Upstream edits of chains with face references broke 12 features at once (section 6).
 - Right side: build cuts on the main body explicitly from mirrored planes and sketches; mirror only separate bodies.

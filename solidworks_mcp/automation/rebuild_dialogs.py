@@ -55,6 +55,11 @@ def restore(scope, automation=None):
     value is restored in the new instance: the old one wrote ours to the registry on exit."""
     if scope is None:
         return None
+    from .abandoned import is_abandoned
+    if is_abandoned():
+        # 6.46.0rc53: the thread a forced restart left behind restores nothing; its journal is replayed by the next
+        # scope of the live thread (14.12.2026: it tried the ended SolidWorks and the object of another thread).
+        return scope.restore()
     result = None
     try:
         result = scope.restore()

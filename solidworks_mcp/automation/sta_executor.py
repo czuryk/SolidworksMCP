@@ -25,6 +25,7 @@ import uuid
 from concurrent.futures import Future
 from dataclasses import dataclass, field
 
+from . import abandoned
 from .runtime import atomic_json_write
 from .progress import update_progress, progress_snapshot
 from .operation_results import OperationResults
@@ -374,6 +375,9 @@ class StaExecutor:
             op.reset = True
             op.status = 'TERMINATED'
             op.stage = 'terminated'
+            # 6.46.0rc53: the thread is left behind before the next one starts; when its call returns it touches
+            # nothing shared (output streams, SolidWorks options, the journal, the progress of the next operation).
+            abandoned.abandon(self._thread.ident if self._thread is not None else None)
             if op.record:
                 op.record.update(status='TERMINATED', reason=reason, terminated_at=time.time())
                 try:
@@ -470,6 +474,9 @@ class StaExecutor:
 
     def report_stage(self, stage):
         """Publish the current phase of the running operation; safe from any thread."""
+        if abandoned.is_abandoned():
+            # A thread a forced restart left behind reports nothing into the operation that runs now.
+            return
         with self._lock:
             if self._active is not None:
                 event = stage if isinstance(stage, dict) else {'stage': str(stage)}
@@ -482,6 +489,8 @@ class StaExecutor:
 
     def annotate(self, **facts):
         """Add recovery facts of the running operation to the durable journal."""
+        if abandoned.is_abandoned():
+            return False
         with self._lock:
             op = self._active
             if op is None or op.status != 'RUNNING' or not op.record:
@@ -787,6 +796,8 @@ class StaExecutor:
         finally:
             if initialized:
                 self.finalize()
+            # The ident may come back for a new thread.
+            abandoned.release()
 
     def close(self):
         with self._lock:

@@ -19,6 +19,7 @@ from pathlib import Path
 from typing import Any, Dict, Optional
 
 from ..constants import SwErrors
+from . import abandoned
 from .progress import update_progress, progress_snapshot
 from .com_utils import (com_get, detect_modal_dialog,
                         resolve_solidworks_constant)
@@ -253,6 +254,9 @@ class RuntimeState:
             return token
 
     def finish_tool(self, token, success: bool, snapshot=None):
+        if abandoned.is_abandoned():
+            # 6.46.0rc53: a thread a forced restart left behind does not close the tool that runs now.
+            return 0.0
         elapsed = max(0.0, time.perf_counter() - token["started_at"])
         with self._lock:
             stats = self.per_tool.setdefault(token["name"], {
@@ -283,13 +287,20 @@ class RuntimeState:
         return elapsed
 
     def increment(self, name: str, amount=1):
+        if abandoned.is_abandoned():
+            return
         with self._lock:
             self.metrics[name] = self.metrics.get(name, 0) + amount
             self.last_progress_at = time.time()
 
     def _sample_cpu(self, now):
         """CPU time of SolidWorks into the progress, at most every 2 s: a busy rebuild is not a stall."""
-        if not self.progress or now - getattr(self, '_cpu_sampled_at', 0.) < 2.:
+        if not self.progress:
+            return
+        # 6.46.0rc53: the first sample of an operation (its baseline) is taken at once. The throttle had put it off when
+        # the call before had sampled less than 2 s earlier, to the first RUNNING answer, and an idle SolidWorks then
+        # read as idle that much less (live, 14.12.2026: 29 s at the 34th second, NOT_STUCK under 30).
+        if self.progress.get('cpu_seconds') is not None and now - getattr(self, '_cpu_sampled_at', 0.) < 2.:
             return
         self._cpu_sampled_at = now
         try:
@@ -331,6 +342,8 @@ class RuntimeState:
 
     def record_progress(self, stage: str, **details):
         """Publish bounded stage telemetry for one long-running operation."""
+        if abandoned.is_abandoned():
+            return {}
         with self._lock:
             now = time.time()
             expectation = getattr(self, 'operation_expectation', None)
@@ -356,10 +369,14 @@ class RuntimeState:
 
     def begin_com_read(self, member, index=None):
         """Track a reader call without invoking COM from status threads."""
+        if abandoned.is_abandoned():
+            return
         with self._lock:
             self.current_com_call = {'method': member, 'index': index, 'started_at': time.time()}
 
     def end_com_read(self, elapsed_sec, hresult=None):
+        if abandoned.is_abandoned():
+            return
         with self._lock:
             self.last_com_call = {**(self.current_com_call or {}), 'finished_at': time.time(),
                                   'elapsed_sec': elapsed_sec, 'com_hresult': hresult}

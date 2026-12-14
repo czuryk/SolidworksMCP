@@ -505,7 +505,8 @@ class JobManager:
         job.started_at = time.time()
         job.last_progress_at = job.started_at
 
-        old_stdout, old_stderr = sys.stdout, sys.stderr
+        # 6.46.0rc53: the job's output is captured for its thread only (output_router), never by swapping the
+        # streams of the process.
         cap_out, cap_err = io.StringIO(), io.StringIO()
         com_ready = False
         lease = None
@@ -534,10 +535,9 @@ class JobManager:
 
                 exec_globals["com_get"] = observed_com_get
 
-            sys.stdout, sys.stderr = cap_out, cap_err
-            exec(job.code, exec_globals)
-
-            sys.stdout, sys.stderr = old_stdout, old_stderr
+            from .output_router import capture
+            with capture(cap_out, cap_err):
+                exec(job.code, exec_globals)
             job.stdout = cap_out.getvalue()
             job.stderr = cap_err.getvalue()
             rv = exec_globals.get("result")
@@ -545,7 +545,6 @@ class JobManager:
             if job.status == "running":
                 job.status = "done"
         except Exception as e:
-            sys.stdout, sys.stderr = old_stdout, old_stderr
             job.stdout = cap_out.getvalue()
             job.stderr = cap_err.getvalue()
             job.error = f"{type(e).__name__}: {e}\n{traceback.format_exc()}"
@@ -553,7 +552,6 @@ class JobManager:
                 job.status = "error"
             logger.error(f"Job {job.id} failed: {e}")
         finally:
-            sys.stdout, sys.stderr = old_stdout, old_stderr
             if lease is not None:
                 lease.close()
             if com_ready:

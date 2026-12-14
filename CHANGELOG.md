@@ -2,6 +2,37 @@
 
 [Project overview](README.md) · [Current tool reference](docs/tools.md)
 
+## 6.46.0rc53–rc55: folders in the feature tree, a safe forced restart, shorter help
+
+- Feature tree folders are folders: `get_feature_status` answers `kind: folder` with its
+  members (the end tag as `folder_end_tag`) instead of a dead feature;
+  `delete_features` deletes a folder with its end tag and keeps its features (`folders`
+  in the answer and the dry run; an end tag named alone is `FOLDER_END_TAG`);
+  `suppress_features` lists what a suppressed folder holds as `in_folders`.
+- The SOLIDWORKS save reminder, an untitled notification at the bottom right of the
+  screen, no longer counts as a blocking dialog (`MODAL_DIALOG_BLOCKING`); a real
+  dialog, or any window while the main frame is disabled, still blocks.
+- A thread that `restart_solidworks(force=true)` leaves behind touches nothing when its
+  call returns: script output is captured per thread instead of swapping the process
+  streams, so a late script can no longer print into the MCP stdio stream (which made
+  the client restart the server), and the thread restores no SOLIDWORKS option, view
+  state or `CommandInProgress`; options it had changed are restored by the next call.
+  The idle time of the stuck detection starts at once, so an idle SOLIDWORKS is
+  suspected on time.
+- Help texts: the `workflow` topic, the hint of the `index` topic and the
+  `model_api_lookup` description send agents to `cheatsheet` (3 KB) and `pitfalls`
+  first instead of `topic='all'` (about 135 KB). The `workflow` topic repeats the print
+  rules: FDM with a 0.4 mm nozzle unless told otherwise, every piece in its print
+  orientation and within the bed, support for faces looking down more than 45° and
+  for long bridges.
+- Companion skill: a new section "Keep the feature tree readable" (names by area,
+  scripts that add three or more features end with a folder for their detail, no
+  manual folders in parts made by a shape program, assemblies) with "Folders: one per
+  detail" in `reference/patterns.md`; a new section "Functional and printed parts";
+  `cheatsheet` and `pitfalls` first; which words mark a requirement and which only
+  advice; the draft order; surfaces from few curves; a narrower rule on editing
+  upstream sketches; version marks removed from the guidance.
+
 ## 6.46.0rc52: an automatic restart limit that follows the machine
 
 - The memory guard restarts SOLIDWORKS before a build when it holds more than a limit

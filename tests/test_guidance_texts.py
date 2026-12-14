@@ -26,6 +26,22 @@ class InstructionsTests(unittest.TestCase):
         self.assertNotIn('topic="all"', SHAPE_INSTRUCTIONS)
         self.assertLessEqual(len(SHAPE_INSTRUCTIONS), 1500)
 
+    def test_the_reference_sends_to_cheatsheet_and_pitfalls_not_to_all(self):
+        # 6.46.0rc54: 18 calls of topic='all' in 14 sessions followed the
+        # advice of the workflow topic; the whole reference is about 135 KB.
+        workflow = API['workflow']
+        self.assertNotIn("model_api_lookup('all')", workflow)
+        self.assertIn("(2) model_api_lookup('cheatsheet') and 'pitfalls'; single topics when needed.", workflow)
+        # R2: the print orientation, also for a client that reads no skill.
+        self.assertIn('assume FDM with a 0.4 mm nozzle', workflow)
+        hint = server.sw_automation.model_api_lookup('index')['data']['hint']
+        self.assertLess(hint.index("'pitfalls'"), hint.index("topic='all'"))
+        self.assertIn('about 135 KB', hint)
+        description = tools()['model_api_lookup'].description
+        self.assertIn("Read 'cheatsheet' (3 KB) and 'pitfalls' first, then single topics", description)
+        self.assertNotIn('in one call', description)
+        self.assertLessEqual(len(description), 1024)
+
     def test_python_topic_names_the_failure_answers_and_the_raw_calls(self):
         # T3: five failed runs and 13 reads of the helper sources in one session were about these answers.
         text = API['python']

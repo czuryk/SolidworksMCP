@@ -4924,6 +4924,13 @@ def _with_checkpoint(result, record):
     return result
 
 
+def _abandoned_answer(stage):
+    """R1 (6.46.0rc53): what the thread of an operation a forced restart answered returns; the executor drops it."""
+    return {'success': False, 'error_code': -1, 'error_name': 'SOLIDWORKS_TERMINATED',
+            'message': 'SolidWorks was ended while this operation ran; its late result is dropped',
+            'data': {'stage': stage, 'abandoned': True}}
+
+
 def _publish_script_output(event):
     """B1: the last lines and the counter of a running script into the progress of its operation."""
     event = dict(event)
@@ -4999,7 +5006,7 @@ def _execute_python_fixed(code: str = None, ui_guard=None, checkpoint=False, scr
     (outputs/mcp644rc6/probe_scope.py): sketches, bosses, rebuilds, selection by ray, view captures,
     save, close and open behave the same inside, and undo is not grouped by the scope.
     """
-    from .automation import python_scripts
+    from .automation import abandoned, output_router, python_scripts
     from .automation.python_output import ScriptOutput
     guard = None
     output = ScriptOutput(publish=_publish_script_output)
@@ -5121,10 +5128,10 @@ def _execute_python_fixed(code: str = None, ui_guard=None, checkpoint=False, scr
                     # names only what the script brought.
                     _seed_health()
                 timed('tree_before', mark)
-                old_stdout, old_stderr = sys.stdout, sys.stderr
-
-                try:
-                    sys.stdout, sys.stderr = captured_stdout, captured_stderr
+                # 6.46.0rc53: the output of this thread only is captured (output_router); the streams of the process
+                # are never swapped, so a thread a forced restart left behind cannot put them back under the next
+                # script (14.12.2026: that script's print reached the MCP stdio stream and the client restarted).
+                with output_router.capture(captured_stdout, captured_stderr):
                     stage = 'helpers'
                     mark = time.perf_counter()
                     if helpers_to_run:
@@ -5140,17 +5147,21 @@ def _execute_python_fixed(code: str = None, ui_guard=None, checkpoint=False, scr
                     mark = time.perf_counter()
                     exec(compiled, exec_globals)
                     timed('script', mark)
-                finally:
-                    sys.stdout, sys.stderr = old_stdout, old_stderr
                 result_val = exec_globals.get('result')
                 result_text = str(result_val) if result_val is not None else None
                 result_json = _result_json(result_val)
                 result_val = None
             finally:
-                if exec_globals is not None and namespace != 'session':
+                if exec_globals is not None and namespace != 'session' and not abandoned.is_abandoned():
                     # The COM objects the script kept are released here, inside the scope: outside it
                     # every release is a cross-process call as well.
                     exec_globals.clear()
+        if abandoned.is_abandoned():
+            # R1: a forced restart answered this operation while the script ran; its result is dropped, and the server's
+            # work after the script (COM reads, colour rules, progress) would touch shared state. The UI watchdog is
+            # its own process and closes.
+            close_guard()
+            return _abandoned_answer(stage)
         output.close()
 
         from .automation.python_diagnostics import clip_output
@@ -5259,6 +5270,9 @@ def _execute_python_fixed(code: str = None, ui_guard=None, checkpoint=False, scr
         }, checkpoint_record)
 
     except (Exception, SystemExit, KeyboardInterrupt) as e:
+        if abandoned.is_abandoned():
+            close_guard()
+            return _abandoned_answer(stage)
         tb = traceback.format_exc()
         output.close()
         from .automation.python_diagnostics import execution_failure
@@ -5513,6 +5527,9 @@ async def main():
     from .automation.server_memory import start_tracing_from_environment
     start_tracing_from_environment()
 
+    # 6.46.0rc53: stdout carries the protocol; whatever the process prints outside a script's capture goes to stderr.
+    from .automation import output_router
+    output_router.install(protocol=True)
     async with stdio_server() as (read_stream, write_stream):
         await server.run(read_stream, write_stream,
                          server.create_initialization_options())

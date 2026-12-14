@@ -33,6 +33,8 @@ import pythoncom
 import win32com.client
 from win32com.client import VARIANT, gencache
 
+from . import abandoned
+
 logger = logging.getLogger(__name__)
 
 RPC_DISCONNECT_HRESULTS = {-2147023174, -2147023170, -2147417848, -2147220995}
@@ -96,12 +98,15 @@ def command_scope(app):
         raise
     finally:
         _scope_state.depth = 0
-        try:
-            native.CommandInProgress = False
-        except Exception:
-            if not failed:
-                raise
-            logger.warning('Command scope restoration failed after the original operation error', exc_info=True)
+        # 6.46.0rc53: a thread a forced restart left behind writes nothing: its SolidWorks was ended, and the
+        # application object of the new one belongs to another thread.
+        if not abandoned.is_abandoned():
+            try:
+                native.CommandInProgress = False
+            except Exception:
+                if not failed:
+                    raise
+                logger.warning('Command scope restoration failed after the original operation error', exc_info=True)
 
 
 def release_command_in_progress(app, limit=256):
@@ -168,15 +173,16 @@ def build_scope(doc):
             pass
         yield
     finally:
-        for target, name, previous in reversed(restore):
+        if not abandoned.is_abandoned():
+            for target, name, previous in reversed(restore):
+                try:
+                    setattr(target, name, previous)
+                except Exception:
+                    pass
             try:
-                setattr(target, name, previous)
+                doc.GraphicsRedraw2()
             except Exception:
                 pass
-        try:
-            doc.GraphicsRedraw2()
-        except Exception:
-            pass
 
 
 @contextmanager
@@ -651,6 +657,10 @@ def _classify_dialog(detail):
         return "rebuild_error", 0.95
     if "rebuild" in combined and ("error" in combined or "warning" in combined):
         return "rebuild_error", 0.85
+    # 6.46.0rc55: the notification popup (the save reminder); notification_popup says it blocks nothing.
+    if (detail.get("class") == "#32770" and title in ("", "<untitled dialog>") and
+            NOTIFICATION_TEMPLATE_TEXTS <= {str(c.get("text") or "") for c in detail.get("controls", [])}):
+        return "notification", 0.9
     return "unknown", 0.25
 
 
@@ -727,19 +737,42 @@ def offscreen(bounds, screen=None):
     return right <= screen[0] or left >= screen[2] or bottom <= screen[1] or top >= screen[3]
 
 
+# The static texts of the SolidWorks notification popup (the template keeps them while the popup shows).
+NOTIFICATION_TEMPLATE_TEXTS = frozenset({"Title", "Description", "Button1"})
+
+
+def notification_popup(cls, title, controls):
+    """Whether a window is the notification popup of SolidWorks, which blocks nothing.
+
+    Measured on SW2026 SP2.1 (14.12.2026): the save reminder (System Options, Backup/Recover: "Show reminder if
+    document has not been saved for 20 minutes", "Automatically dismiss after 5 seconds") shows an untitled #32770 at
+    the bottom right of the screen, about 300 x 90 px, owned by the main frame, which stays enabled; its static
+    texts keep the template ("Title", "Description", "Button1", "Hyperlink Text 1"). SolidWorks shows it on a
+    20-minute timer while a changed document last saved more than 20 minutes before is open (about 11:44:48,
+    12:04:48 and 12:24:48) for 5-8 s, and every call was refused with MODAL_DIALOG_BLOCKING until it closed. API
+    calls work while it shows (tests/live_save_reminder.py: a COM read in 28 ms, a script through the server).
+    """
+    if cls != "#32770" or title:
+        return False
+    texts = {str(control.get("text") or "") for control in controls or []}
+    return NOTIFICATION_TEMPLATE_TEXTS <= texts
+
+
 def window_blocks_ui(main_enabled, cls, title, controls, bounds=None, screen=None):
     """Whether one visible SolidWorks-owned window stops API work.
 
     With the main frame disabled anything meaningful counts. With it enabled
     only a real dialog blocks: the dialog class, or a titled window that has
-    child controls. Tooltips, shadows, bare untitled popups and windows parked
-    outside every monitor do not.
+    child controls. Tooltips, shadows, bare untitled popups, windows parked
+    outside every monitor and the notification popup (6.46.0rc55) do not.
     """
     if not main_enabled:
         return True
     if cls in NON_INTERACTIVE_WINDOW_CLASSES:
         return False
     if bounds is not None and offscreen(bounds, screen):
+        return False
+    if notification_popup(cls, title, controls):
         return False
     if cls == "#32770":
         return True

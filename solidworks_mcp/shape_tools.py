@@ -54,7 +54,7 @@ SHAPE_TOOLS = [
              "check_edit_compatibility":{"type":"boolean","default":False,
                  "description":"Native feature walk for unmanaged changes; does not certify every definition"}})),
     Tool(name="model_api_lookup",
-         description="Look up shape constructor signatures, topics and examples; COM-free. topic='all' returns the whole reference in one call; 'index' lists constructors and topics; also 'workflow', 'pitfalls', 'cheatsheet', 'examples' (one snippet per constructor), 'templates' (vetted joints: peg and socket, inlay, hinge, collar), 'template:<name>' as code and 'python' (the helpers and traps of expert execute_python). An unknown topic answers did_you_mean.",
+         description="Look up shape constructor signatures, topics and examples; COM-free. Read 'cheatsheet' (3 KB) and 'pitfalls' first, then single topics; topic='all' returns the whole reference (about 135 KB). 'index' lists constructors and topics; also 'workflow', 'examples' (one snippet per constructor), 'templates' (vetted joints: peg and socket, inlay, hinge, collar), 'template:<name>' as code and 'python' (the helpers and traps of expert execute_python). An unknown topic answers did_you_mean.",
          inputSchema=schema({"topic": {"type": "string", "default": "index"}})),
     Tool(name="execute_model_code",
          description=(

@@ -13,21 +13,25 @@ A model is a short Python shape program plus the native solids it compiles to.
 Coordinates are mm: Y up, X width, Z depth. The compiler owns sketches,
 selections, native equations, checkpoints and saving.
 
+Lines with never, always, must or required guard the session, the part, the
+user's files or a decision that is the user's; the rest is advice. When a case
+calls for another way, take it and say why in one line.
+
 ## Tools
 
 | Tool | Use |
 |---|---|
-| `get_model_context` | Start here: active document, revision, parameters, bodies with exact extents. `document_path` describes that part instead and leaves the active one active (6.43). `components=[names]` or `detail="full"` adds component records, `include_source=true` the embedded program. While another CAD operation runs it answers from its last live answer (`data.cache`) |
-| `model_api_lookup` | Constructors, topics, examples; `model_api_lookup("cheatsheet")` is a 3 KB summary, `topic="all"` the whole reference in one call; `"templates"` and `"template:<name>"` for vetted joints |
+| `get_model_context` | Start here: active document, revision, parameters, bodies with exact extents. `document_path` describes that part instead and leaves the active one active. `components=[names]` or `detail="full"` adds component records, `include_source=true` the embedded program. While another CAD operation runs it answers from its last live answer (`data.cache`) |
+| `model_api_lookup` | Constructors, topics, examples: `"cheatsheet"` (3 KB) and `"pitfalls"` first, then single topics; `"templates"` and `"template:<name>"` for vetted joints |
 | `execute_model_code` | `mode`: `analyze` (draft, no SolidWorks), `create`, `edit`, `revert`, `preview` |
 | `compare_reference` | Model silhouette against a reference image or mesh, per orthographic view: draft before the build, `source="native"` before delivery |
-| `probe_reference` | The reference mesh itself, COM-free, one numeric answer per call: `render` (shaded views, custom cameras, zone close-ups, the model beside it), `sections` (creases, slopes, crossings per station), `height_map` (relief, recesses and bumps with size and depth; in a `frame` of your own with `box`, as `probe_model`), `feature_lines`, `fit` (plane, sphere, cylinder, cone, torus), `components`, `symmetry`. `meshes=[{path, label, transform}]` adds parts of the reference (one reference for every mode); `outermost_part_map` says which labelled part is outermost in every cell and gives the lines between parts on the surface (the colour boundaries, 6.43) |
+| `probe_reference` | The reference mesh itself, COM-free, one numeric answer per call: `render` (shaded views, custom cameras, zone close-ups, the model beside it), `sections` (creases, slopes, crossings per station), `height_map` (relief, recesses and bumps with size and depth; in a `frame` of your own with `box`, as `probe_model`), `feature_lines`, `fit` (plane, sphere, cylinder, cone, torus), `components`, `symmetry`. `meshes=[{path, label, transform}]` adds parts of the reference (one reference for every mode); `outermost_part_map` says which labelled part is outermost in every cell and gives the lines between parts on the surface (the colour boundaries) |
 | `compare_mesh` | Built bodies against a reference 3D mesh (STL/OBJ/PLY) in 3D: distances both ways and clusters, plus what distances hide: turned faces (`ORIENTATION`), moved or missing edges (`CREASE_SHIFT`, `CREASE_MISSING`), faces uniformly off below the tolerance (`SUBTOL_SYSTEMATIC`), each with the program components there; `accept` for intended differences, `baseline="last"` for what changed |
-| `section_reference` | One plane section of the built bodies and the reference mesh: distances and an overlay; `zone=[[min],[max]]` keeps both sections inside that box and frames the overlay on it (6.43) |
+| `section_reference` | One plane section of the built bodies and the reference mesh: distances and an overlay; `zone=[[min],[max]]` keeps both sections inside that box and frames the overlay on it |
 | `measure_reference` | Extents of single elements in a reference image; `color=[r,g,b]` for an element inside the figure |
 | `inspect_model` | Numbers from the built bodies: only the checks you ask for — fits (`body_pairs`, with `fit_check`, `zone`, `local_minima`), every pair at once (`interference`), a body sliding into its host (`insertion`), sections, `printability={}`, `precision="tessellation"` (STL defects before export); `bodies=[names]` adds body facts |
-| `probe_model` | The built part (or `source="draft"`: its program, COM-free) in a frame of your own (6.42): `rays` (hits with the component that made the face), `height_map` (depths, RECESS/BUMP, npz), `sections` (polylines per body), `diff_reference` (height maps of the model and a reference mesh: difference regions) |
-| `observe_model` | Native views, close-ups (`components`, or `bodies=[names]` on any part, also above 64 bodies), `cameras` for custom views (`box_mm` or `fit` frames a camera on its own region), `fit="content"`, `color_by="body"`, `highlight=[components]`; every frame has `mapping` from model mm to its pixels (6.43); `display` shaded or shaded_edges, a camera's own `width` (6.44.0rc7) |
+| `probe_model` | The built part (or `source="draft"`: its program, COM-free) in a frame of your own: `rays` (hits with the component that made the face), `height_map` (depths, RECESS/BUMP, npz), `sections` (polylines per body), `diff_reference` (height maps of the model and a reference mesh: difference regions) |
+| `observe_model` | Native views, close-ups (`components`, or `bodies=[names]` on any part, also above 64 bodies), `cameras` for custom views (`box_mm` or `fit` frames a camera on its own region), `fit="content"`, `color_by="body"`, `highlight=[components]`; every frame has `mapping` from model mm to its pixels; `display` shaded or shaded_edges, a camera's own `width` |
 | `export_model` | Checked SLDPRT, STEP, one STL per body, manifest; `appearance=true` adds colours (STEP AP214, 3MF with body names) |
 | `wait_operation` | Collect an operation that answered `RUNNING` |
 | `get_executor_status` | COM-free: busy or quarantined, server version, SolidWorks memory, the MCP client and its wait limit |
@@ -37,49 +41,52 @@ selections, native equations, checkpoints and saving.
 
 Tools that take `document_path` activate that part or open it when it is closed.
 Read-only tools then make the document that was active before active again
-(`active_restored`, 6.43), and so do `execute_model_code` edit and revert (6.46.0rc21);
+(`active_restored`), and so do `execute_model_code` edit and revert;
 create keeps its new part active.
 The revision describes the content (program, parameters, features, solids), not the
 spelling of the path, the view or the display.
 
 Views travel as thumbnails of at most 256 px beside their files (`images[].path`):
-`return_images="inline"` sends them full size, `"paths"` none (6.43;
-`SOLIDWORKS_MCP_RETURN_IMAGES` sets the default). Look at a file when a detail matters;
+`return_images="inline"` sends them full size, `"paths"` none
+(`SOLIDWORKS_MCP_RETURN_IMAGES` sets the default). Look at a file when a detail matters;
 `wait_operation` delivers views as the original call asked.
 
 ## Draft first, build once
 
 A native build takes minutes, a draft about a second.
 
-1. `get_model_context`, then `model_api_lookup(topic="all")` once. Its `pitfalls`
-   topic lists behaviour that otherwise costs a probe part. `*` marks keyword-only
-   arguments. Helpers and loops work with the injected `model`; no imports.
+1. `get_model_context`, then `model_api_lookup("cheatsheet")` and `model_api_lookup("pitfalls")`;
+   read one topic when the part needs it (`freeform`, `surfaces`, `recipes`, `regions`,
+   `templates`; `python` for scripts, `assembly` for assemblies). `topic="all"` is about
+   130 KB: avoid it. `pitfalls` lists behaviour that otherwise costs a probe part. `*`
+   marks keyword-only arguments. Helpers and loops work with the injected `model`; no imports.
 2. Read the references as volumes and write the whole program with a few named
-   parameters. For a typical joint start from a template: `model_api_lookup("templates")`
+   parameters; settle the main volumes in the draft before details, and details
+   before rounds, zones and colours: a detail cut into a wrong base is built twice.
+   For a typical joint start from a template: `model_api_lookup("templates")`
    lists them, `"template:hinge"` returns code that builds as written. Repeat a
    body with `model.pattern`, not a loop. Panels, recesses and panel outlines on a
    cylinder or sphere are one line each with `model.surface_panel`. A profile with
    arcs or splines on any plane, a drafted pocket, a boss up to a body or a recess
-   under a curved face is `model.plane` + `model.outline` + `model.extrude` (6.38;
-   `cut`/`join` act on an explicit `scope`), a groove line on the real surface
+   under a curved face is `model.plane` + `model.outline` + `model.extrude`
+   (`cut`/`join` act on an explicit `scope`), a groove line on the real surface
    `model.surface_curve`: see [shape-programs.md](reference/shape-programs.md),
    topic `freeform`. A freeform skin through curves is `model.boundary_surface` or
    `model.loft_surface`, closed with `model.planar_surface` caps and `model.knit`
    into a solid; `model.thicken` and `model.cut_with_surface` make shells and
-   curved cuts (6.39, topic `surfaces`). A coloured zone on a face (lens, lamp,
+   curved cuts (topic `surfaces`). A coloured zone on a face (lens, lamp,
    label) is `model.split_region` + `model.appearance(region, rgb)`, a window in a
-   sheet `model.trim_sheet` (6.40, topic `regions`). A lamp niche with drafted
+   sheet `model.trim_sheet` (topic `regions`). A lamp niche with drafted
    walls, glass in a pocket, a trim strip, a flat facet and a panel gap are one
    line each: `model.recess`, `model.inlay`, `model.raised_strip`, `model.facet`,
-   `model.groove` (6.41, topic `recipes`). These are no longer `execute_python`
-   work: a whole body-class part (skin, chin, niche, glass in a frame, door gap,
-   coloured band) is one program of about 90 lines that builds in 20-30 s
-   (car-body-lite, 6.43; [shape-programs.md](reference/shape-programs.md), "A whole
-   body as one program").
+   `model.groove` (topic `recipes`). A whole part of the car-body class (skin, chin,
+   niche, glass in a frame, door gap, coloured band) is one program of about 90 lines
+   that builds in 20-30 s ([shape-programs.md](reference/shape-programs.md), "A whole
+   body as one program"), not `execute_python` work.
 3. `execute_model_code(mode="analyze", code=..., draft_views=["front", "right"])`
    returns the predicted extents of every body, silhouette images and `warnings`.
    The draft evaluates every combine, mirror, pattern and placement on meshes: bodies
-   with cuts have the extents of the built part (about 0.05 mm; since 6.42 a smooth
+   with cuts have the extents of the built part (about 0.05 mm; a smooth
    `sectioned_solid` bulges between its sections as the native loft does); only bodies built on
    native faces (`surface_patch`, `anchored_extrude`, extrudes ending at a body or face,
    `thicken`, `cut_with_surface`, `groove`) are listed in `estimated`. Surfaces (sheets) are listed
@@ -88,9 +95,7 @@ A native build takes minutes, a draft about a second.
    placements and Booleans; a `surface_panel` is one of them, a frame outline too.
    Check `component_count`, `max_components` and
    `remaining_components`; `model_api_lookup(topic="limits")` gives active limits.
-   The 6.30.0rc1 fixture matrix passed on SOLIDWORKS 2026 SP2.1: 128/256/512 nodes
-   across straight, curved, loft and lattice lifecycles. This covers the tested
-   fixtures; inspect each new native model and heed memory warnings. Nested patterns
+   Inspect each new native model and heed memory warnings. Nested patterns
    also have an expanded-complexity warning and a
    separate draft point budget; shared arrays count once, transformed copies separately.
 4. With reference images call `compare_reference(image_path, view, code=...,
@@ -121,40 +126,43 @@ scripts. The tools that read still work on it (`observe_model`, `inspect_model` 
    through a SaveAs copy (up to a minute and a half on a large part).
 3. Use the helpers before raw COM: `model_api_lookup("python")` lists them with their
    failure answers and the raw calls that worked, `model_api_lookup("python_build")` the
-   build layer (6.45): `feature`/`exists` (no tree walk), `bodies`, `volume`, `bbox`,
+   build layer: `feature`/`exists` (no tree walk), `bodies`, `volume`, `bbox`,
    `plane`, `curve`, `outline`, `skin`, `knit`, `thicken`, `cut_with_surface`,
    `delete_face`, `edges`, `fillet`, `chamfer`, `copy_body`, `move_body`, `suppress`,
-   `hide`; sheets and faces edited (6.45.0rc11): `trim_surface` (one piece per call, the
-   piece by a point on it; a list of tools trims in turn, 6.46.0rc26; `trim_mutual` trims
-   sheets with each other, 6.46.0rc51), `extend_surface`
+   `hide`; sheets and faces edited: `trim_surface` (one piece per call, the
+   piece by a point on it; a list of tools trims in turn; `trim_mutual` trims
+   sheets with each other), `extend_surface`
    (`up_to`, `up_to_point`), `fill_surface` (`tangent_to`, `curvature_to` with the
-   continuity measured, also merged, 6.46.0rc40; `merge`, `solid`), `replace_face`, `move_face` (`rotate={'about':
+   continuity measured, also merged; `merge`, `solid`), `replace_face`, `move_face` (`rotate={'about':
    edge or axis, 'angle'}`); a result that fails its check is
-   deleted again (`deleted: true`). Print inserts (6.46.0rc17): `insert_and_pocket(host,
+   deleted again (`deleted: true`). Print inserts: `insert_and_pocket(host,
    outline, plane, floor, clearance=0.10)` cuts an insert out of a copy of the host down
    to a floor (a depth under the plane, a sheet, a plane, or `{'offset': d}` under the host
-   surface, 6.46.0rc25; the outline also as segments with arcs and splines) and its pocket with the
+   surface; the outline also as segments with arcs and splines) and its pocket with the
    clearance at the walls, checks the insertion path, gaps, thickness, overlap and faults,
    and rolls back a refused step or a failed check; `insert_fit` checks any pair. `host` may be
-   a list of the bodies the pocket runs through (6.46.0rc32: one insert joined from a piece
+   a list of the bodies the pocket runs through (one insert joined from a piece
    of each, a pocket in each).
    `extrude_checked` for every cut and boss (it tries
    the variants, checks volume and rays, ends at a sheet with `{"type": "up_to_face",
    "sheet": name}` or a plane with `"plane": name`, and explains a variant that never
    builds: `diagnosis`; `merge=<body>` joins that body only, and its guard rejects a
-   variant that changes another body or adds bodies, 6.46.0rc18), `sweep_checked(kind,
-   path, diameter= | profile=)` for every sweep and sweep cut (6.46.0rc18: the path sketch
+   variant that changes another body or adds bodies), `sweep_checked(kind,
+   path, diameter= | profile=)` for every sweep and sweep cut (the path sketch
    selected as a feature, the result checked against path length x profile area and by
    rays; `NO_FEATURE` names the tightest bend and the pieces that do not build),
    `revolve_checked(kind, sketch, axis=None, angle=360)` for every revolve and revolved cut
-   (6.46.0rc21: the result checked against area x centroid distance x angle; the command
+   (the result checked against area x centroid distance x angle; the command
    `revolve_boss` takes `cut=true`), `loft_checked(kind, profiles)` for every loft and loft
-   cut (6.46.0rc31: a new body checked against the frustum of the sections from below, a twisted
+   cut (a new body checked against the frustum of the sections from below, a twisted
    loft named;
    `sweep_checked` also takes a helix or a curve through points as its path), `combine`,
-   `rename_body`, `ray_cast`, `feature_index`, `insert_at`. Add features at the end of
-   the tree; never edit a sketch upstream of a named body. These helpers are new in 6.45:
-   report a refusal that looks wrong instead of working around it with raw COM.
+   `rename_body`, `ray_cast`, `feature_index`, `insert_at`. Prefer new features at the
+   end of the tree: a mid-tree change rebuilds everything after it. Never edit a sketch
+   upstream of delete face, converted edges, split lines or up-to-face features: their
+   face references broke whole chains. Elsewhere an upstream edit can be the cleaner fix:
+   checkpoint first, then read `feature_health` and `changes.name_lost`. These helpers are
+   young: report a refusal that looks wrong instead of working around it with raw COM.
 4. Give every body you refer to a name of its own right after it is made. A Combine
    consumes the names of its inputs for good: the result is called after the Combine
    feature and the old names stay reserved; `combine(..., keep_name=True)` frees the name
@@ -162,19 +170,19 @@ scripts. The tools that read still work on it (`observe_model`, `inspect_model` 
 5. The answer of a script has `changes` (bodies added, removed, renamed and changed, sheets
    apart in `sheets_*`, a body that changed kind in `became_sheet` or `became_solid`; the
    features added and removed among the last 24 of the tree; `kernel_faults` of the solid
-   bodies it changed) and `feature_health` when the feature count changed or the part rebuilt (6.45).
+   bodies it changed) and `feature_health` when the feature count changed or the part rebuilt.
    A failed script carries them too while SolidWorks answers (`post_state: read`); after
    `post_state: unavailable` call `feature_health`. `healthy` is false while a warning is new
    to this server (`new_warnings`, the first report of a part counts all): read them by name.
 6. Give every script its part: `execute_python(document_path=...)` activates it (opening it
    silently when closed) and refuses with `DOCUMENT_MISMATCH` before the script when another
-   document stays active (6.45); without it the script runs on the ACTIVE document. Every
+   document stays active; without it the script runs on the ACTIVE document. Every
    answer names its document (`data.document`). A `namespace="session"` call on another
    active part without `document_path` is refused (`DOCUMENT_CHANGED`).
 7. Kept colour rules (`set_face_colors(keep=true)`) are painted again after each tree change
-   on the bodies the change touched (`colour_rules="changed"`, the default since 6.45;
+   on the bodies the change touched (`colour_rules="changed"`, the default;
    `"all"` repaints every face, `"defer"` nothing until `save_document`); an `inside_outline`
-   rule also decides again the bodies under its outline that a change uncovered (6.46.0rc45).
+   rule also decides again the bodies under its outline that a change uncovered.
    `set_face_colors` reads only the bodies its rules can colour (a `body`, `feature`, `bbox` or
    outline; a rule with none of them reads every face). A reading script
    takes `post=[]`: no tree check, no health, no colours; `timings_ms` in every answer says
@@ -190,9 +198,32 @@ scripts. The tools that read still work on it (`observe_model`, `inspect_model` 
    "revision")` gives the revision without the extents of every body; a `STALE_REVISION`
    carries `current_revision`. `export_model` still needs the exact revision.
 
+## Keep the feature tree readable
+
+A person opens the part after you and has to find each detail in its feature tree: folders by detail and names
+that say what each feature is.
+
+- Part without a shape program: name features and bodies area first, in plain words: `FogLampL_Niche`,
+  `FogLampL_Lens`, not `Cut-Extrude41` or `BOSS_FOG_L`. A script that adds three or more features must end by
+  putting all it made into the folder of its detail: `group_features(made, "Fog lamp L")` (`made`:
+  reference/patterns.md, section 17). They follow one another at the end of the tree, so nothing moves and no body
+  changes (about 6 s on a 1500-feature part, no rebuild); the next script of the same detail adds to that folder
+  while it ends the tree. A later fix of a detail gets a folder of its own at the end (`Fog lamp L fix`): never
+  move features up into an older folder.
+- Part with a shape program: never add folders to it, rename or reorder its features by hand. A folder changes
+  the feature inventory, and the next edit that adds or removes a component fails with `EXTERNAL_FEATURE_CHANGE`;
+  `revert` and a new `create` drop it anyway. The program is the structure: keep the nodes of one area together,
+  combines and mirrors at the end of their area (joins of several areas at the end of the program), and name
+  nodes area first (`Head_Visor`, `ArmL_Upper`).
+- Assembly: name every mate (`name=`), declare the components of one unit together, and make a unit with parts
+  of its own a subassembly.
+- A part of under about 20 features needs no folders. When `group_features` refuses (`NO_FOLDER`,
+  `NOT_ALL_GROUPED`), go on and say so in the report: geometry checks come first.
+- A tree you did not build: do not regroup, rename or reorder it unless the user asks; how to tidy it then:
+  reference/patterns.md, section 17.
+
 ## Assemblies
 
-The server got assemblies stage by stage; 6.46.0rc11 completed them.
 Read `model_api_lookup("assembly")` before working on one.
 
 - Prefer an assembly program to raw scripts: `execute_model_code` with `asm = assembly(name)`,
@@ -202,7 +233,7 @@ Read `model_api_lookup("assembly")` before working on one.
   `output_path=<.SLDASM>` (one call, checks measured), `edit` with a `patch` (only what changed is touched;
   `analyze` with `document_path` and `patch` shows the plan), `revert`. Paths are relative to the assembly folder.
 
-- Mates (6.46.0rc6): place by matrix what does not move, mate what moves (a wheel on an axle) or what states the
+- Mates: place by matrix what does not move, mate what moves (a wheel on an axle) or what states the
   intent of a placement (a lid on its housing). Mate only named reference geometry: give parts ports in their shape
   program, `model.port(name, origin, axis, x_axis=None)` (the coordinate system `<name>`, its Z axis `<name>_Axis`
   and the plane `<name>_Plane`; `add_port` does the same in a script on a part without a program), name planes with
@@ -216,13 +247,13 @@ Read `model_api_lookup("assembly")` before working on one.
   solver will move). Every mate is checked (error code, solve state, measured intent, the mates before it) and
   rolled back when it fails: `create` answers `MATE_FAILED` (`cause`, `error_code`) and leaves no file, so fix the
   program and create again; `edit` answers it with the history for `revert`. The answer lists `mates.items`
-  (`holds`) and `free_components`. 6.46.0rc48: `c.point(name)` (a reference point the part gets from
+  (`holds`) and `free_components`. `c.point(name)` (a reference point the part gets from
   `add_point(name, at=[x, y, z])` in a script) is coincident with a plane, an axis or a point, or at a `distance` from
   a plane; `distance(a, b, mm, min=, max=)` and `angle(..., min=, max=)` are limit mates (solved at the value);
   `asm.mate.width((c.plane('l'), c.plane('r')), (d.plane('l'), d.plane('r')))` centres `d` between two planes of
   `c`. Mechanical mates (gear, screw, cam, hinge, slot) are not made: the checks measure placements, not coupled
   motion.
-- Subassemblies, patterns and motion (6.46.0rc8): an assembly made by a program can be a component of another
+- Subassemblies, patterns and motion: an assembly made by a program can be a component of another
   (`asm.define('wheel', 'wheel/wheel.SLDASM')`); it moves as one rigid body, give it a port of its own with
   `asm.port(name, origin, axis)` in its program and mate or turn it by `sub.port(name)`. Its parts are named
   `sub-1/part-1`; checks and motion take their bodies. `asm.pattern(seeds, count, step=(x, y, z) | axis=((point),
@@ -234,10 +265,10 @@ Read `model_api_lookup("assembly")` before working on one.
   by bisection and the pair), `contacts` (runs of positions in contact and the worst of each pair); `analyze`
   predicts the same on the draft solids, so check the motion there before `create`. In a script:
   `motion(component, (component, 'hub'), angles=range(0, 360, 15))` answers every position too, and `children(c)`.
-  On any open assembly without a program (6.46.0rc15): `inspect_model(motion={"moving": ["wheel-1"], "axis":
+  On any open assembly without a program: `inspect_model(motion={"moving": ["wheel-1"], "axis":
   {"component": "wheel-1", "feature": "hub"}, "angles": [0, 15, ..., 345]})` (or `travel` in mm, `{point,
   direction}` for the axis) answers the same summary; `verbose=true` every position.
-- Top down (6.46.0rc11): let the assembly program drive its parts. `d = asm.parameter('axle_d', 4.0)` declares a
+- Top down: let the assembly program drive its parts. `d = asm.parameter('axle_d', 4.0)` declares a
   parameter (a number), `asm.part_from_program('axle', 'axle.py', 'parts/axle.SLDPRT', parameters={'d': d})` places
   a part its shape program builds (`code=` for the program text); pass the assembly parameters into the
   `model.parameter` names of each part program, e.g. `parameters={'bore': d + fit}`. `analyze` drafts the parts
@@ -246,11 +277,11 @@ Read `model_api_lookup("assembly")` before working on one.
   whose program or values changed are rebuilt (`plan.parts_rebuild`, `parts`), the checks are measured again and
   `baseline` names what changed since the last run (`clearance_mm` before and after, `new_overlaps`); `revert`
   puts back the assembly and the part files together. A part can be edited and reverted by its own program while its
-  assembly is open (6.46.0rc13); then an `edit` of the assembly with nothing changed measures again
+  assembly is open; then an `edit` of the assembly with nothing changed measures again
   (`PART_CHANGED_OUTSIDE` for a part program). In-context editing is
   a raw script path only: `with edit_component(c) as edit:` makes features through `edit.part` and always leaves
   the part again; `edit.result` names external references it made. Prefer part programs: they make none.
-- A master part with the skeleton (6.46.0rc16): keep the shared parameters, planes and ports in a shape program with
+- A master part with the skeleton: keep the shared parameters, planes and ports in a shape program with
   no solid, `m = asm.master('skeleton', 'skeleton.py', 'parts/skeleton.SLDPRT')` (fixed at the origin); read values
   with `m.parameter('axle_d')`, place on its points with `at=m.point('hub')`, mate to it with `m.port('hub')`;
   `parameters={...}` of an edit sets its parameters. A change rebuilds the skeleton and the parts that follow and
@@ -274,11 +305,11 @@ Read `model_api_lookup("assembly")` before working on one.
   one; components are fixed unless `fixed=False`; the answer reads the placement back (`placed`). `rotate` turns
   about the assembly axes through the component origin, in the order given. `set_transform(c, at=, rotate=)`
   moves one, `fix(c, state)`, `transform_of(c)`, `set_flexible(sub, flexible=True)` lets the parts of a
-  subassembly move against each other in this assembly (6.46.0rc33; the revision and `export_model` follow it,
-  6.46.0rc38). Turned rigid again, an instance that no mate ties and that is not fixed reads "no solution" in
+  subassembly move against each other in this assembly (the revision and `export_model` follow it).
+  Turned rigid again, an instance that no mate ties and that is not fixed reads "no solution" in
   SolidWorks until it is solved again in place: `set_flexible` does that (`solved_again`) and names the state
   (`constrained`); `NO_SOLUTION` lists what stays unsolved and gives the call back, and `feature_health` names the
-  mates with errors (6.46.0rc41). SolidWorks names a component after its file (`block-1`,
+  mates with errors. SolidWorks names a component after its file (`block-1`,
   `block-2`): a name of your own does not survive reopening, so keep your own map.
 - Numbers before pictures: `inspect_model` of an assembly takes `interference` (every pair of components) and
   `body_pairs` with endpoints `{"component": name}` and `min_clearance_mm`/`max_clearance_mm` (fits of printed
@@ -290,7 +321,7 @@ Read `model_api_lookup("assembly")` before working on one.
   `components_moved`, `components_fixed`, `mates_added`, `mates_failing`.
 - `observe_model` shows an assembly (`components=[names]` for a close-up; no `color_by`); `export_model` writes
   the STEP, one STL per part in the coordinates of that part (for printing), a 3MF with `appearance=true`, and a
-  manifest with the parts and their instances; subassemblies too (6.46.0rc33: every part once, the instances by
+  manifest with the parts and their instances; subassemblies too (every part once, the instances by
   their nested names). Save the assembly first.
 - `feature_health` has an `assembly` section (missing files, over-defined components, mates with errors and the
   components they tie). A contradicting mate made by a raw `CreateMate` stays in the tree with error 47 and leaves
@@ -330,8 +361,8 @@ Go on only after the user decides, and do not stop again for a gap they have alr
 decided on. In an unattended run do not stop: go on with the workaround and append the
 gap, with its cost, to a `MCP_GAPS.md` next to the project notes. A part that already
 exists without a shape program is not such a gap: follow "Part without a shape program"
-above. A new part of the car body class starts as one program today (step 2 above); the
-car body itself took ~400 scripts and a week before those constructors existed
+above. A new part of the car-body class starts as one program (step 2 above); a car body
+built by scripts took ~400 scripts and a week
 ([freeform-projects.md](reference/freeform-projects.md)).
 
 ## Warnings in analyze, create and edit answers
@@ -346,7 +377,7 @@ car body itself took ~400 scripts and a week before those constructors existed
 | `FILLET_EXCEEDS_GEOMETRY` | A fillet or chamfer is at least half the thinnest extent of its body (every edge) or the whole extent (a loop): it cannot build | Use `largest_suggested_mm` or round fewer edges |
 | `FILLET_ROOM_TIGHT` | A face of the drafted body is narrower than twice the fillet; often still builds | `mode="preview"` with `components=[name]` decides in seconds |
 | `EXTRUDE_END_UNCOVERED` | SolidWorks makes nothing of this extrude: a boss up to a body that covers only part of the outline, a boss up to next with no single body ahead covering it, a cut up to next whose first covering body is out of scope (`target_component`, `first_bodies`) | Move the outline, end it at a depth or with `up_to_face`, or add the body to scope |
-| `BOUNDARY_DIR2_RIPPLE_RISK` | dir2 curves across more than two dir1 curves ripple the boundary surface between them (car body) | Use the dir1 curves alone, or patches of two dir1 curves |
+| `BOUNDARY_DIR2_RIPPLE_RISK` | dir2 curves across more than two dir1 curves ripple the boundary surface between them (seen on a car body) | Use the dir1 curves alone, or patches of two dir1 curves |
 | `KNIT_T_JUNCTION` | A corner of one sheet lies inside an open edge of another (`sheets`, `at`): the knit tears the edge there | Give each patch side its own curve, ending at the corner |
 | `PLANAR_SURFACE_NOT_PLANAR` | The loop a cap closes is not planar (`deviation_mm`): SolidWorks makes no planar surface | Cap a planar loop or close it with a boundary surface |
 | `SPLIT_OUTSIDE_FACES` | The outline of a split region or trim meets no face of its host or sheet: no split line | Move the outline over the faces or give `direction` |
@@ -370,15 +401,14 @@ with the line. Errors of the document state carry `fix: "state"`. Follow
 `recommended_actions`.
 
 Every tool, nested `expert_tools` arguments included, refuses an argument it does
-not declare: `INVALID_ARGUMENT` with `unknown`, `allowed` and `did_you_mean`
-(6.35; older and expert tools used to ignore it, so `save_document(path=...)` saved
-in place). A few aliases are renamed when the declared name is free (`path`,
+not declare: `INVALID_ARGUMENT` with `unknown`, `allowed` and `did_you_mean`.
+A few aliases are renamed when the declared name is free (`path`,
 `file_path` → `filepath` or `document_path`, `revision` → `expected_revision`; `tool`,
 `args` → `name`, `arguments` of `expert_tools`); the answer lists them in `normalized`.
 The MCP bridge of the Claude desktop app drops undeclared top-level arguments before they
 reach the server (no `INVALID_ARGUMENT`: check the names against the schema) and fills in
 every declared default, nested ones too; the server treats a filled-in default as not given
-(6.43, `get_executor_status`: `client.transport.arguments`). So there a misspelt argument of a
+(`get_executor_status`: `client.transport.arguments`). So there a misspelt argument of a
 main tool (`zone` for `box`, `view` for `views`) is ignored and the call runs without it —
 measured with `probe_model(zone=...)`. Nested objects (`plane`, `cameras`, the `arguments` of
 `expert_tools`) do reach the server and are refused with the allowed names.
@@ -424,7 +454,7 @@ the views: they and the camera framing cost 30-60 s on a large part; call
   `intersection`. Programs may use `while`, `sorted`, `any`, `all`, `set`,
   `isinstance`, `sin`, `cos`, `sqrt`, `tan`, `hypot`, `radians`, `degrees` (these
   follow parameters and give plain numbers for numbers, so a helper can compare
-  them; `sin`, `cos`, `sqrt` since 6.44) and `atan2`, `asin`, `acos`, `floor`,
+  them) and `atan2`, `asin`, `acos`, `floor`,
   `ceil` (numbers only).
 
 ## Check
@@ -433,7 +463,7 @@ the views: they and the camera framing cost 30-60 s on a large part; call
 returns only the checks asked for (`bodies=[names]` adds body facts);
 `body_pairs` (up to 32 per call) checks a fit without helper sketches, e.g.
 `{"id":"neck","a":{"body":"Torso"},"b":{"body":"Head"},"min_clearance_mm":0.2}`.
-`interference` (6.45) checks every pair of bodies at once: pairs whose boxes lie
+`interference` checks every pair of bodies at once: pairs whose boxes lie
 farther apart than `min_clearance_mm` are skipped, the others answer `overlaps`,
 `too_close`, `unknown` and `passed`; `insertion` casts rays from a body back along its
 way into the host (`blocked_share`, `blocked_at`).
@@ -449,17 +479,17 @@ limit inside that band gives `passed: null` — decide such a fit with `fit_chec
 `precision="tessellation"` checks the STL of every body as the export writes it
 and names the defect places.
 
-`probe_model` answers "what is there" in a frame of your own, read-only (6.42, topic
+`probe_model` answers "what is there" in a frame of your own, read-only (topic
 `probe_model`): `frame={"origin": [0, 30, 0], "u": [1, 0, 0], "v": [0, 0, 1]}` (w = u × v =
 -Y: looking down; keep the plane in front of the surfaces), `box=[a0, a1, b0, b1]`, `step_mm`.
 `height_map` lists RECESS/BUMP regions with extent and depth from the base plane and writes an
 npz (one native ray per node, about 2500 rays/s, at most 250,000). Over a face curved within the
-box the plane's regions follow the curvature; `base="quadratic"` (6.44.0rc8, also in
+box the plane's regions follow the curvature; `base="quadratic"` (also in
 `probe_reference`) measures from a quadratic instead and gives its radii (`base_surface`): a 3 mm
 niche in a cylinder r 20 under a 27 mm box reads 3.01 mm, not 0.6. A region with `at_box_edge`
 reaches the box edge (a sliver there is where the face leaves the quadratic). `diff_reference`
 with `reference_mesh` gives model height minus reference height along w (`difference_mm`) and
-the distance along the surface normal (`normal_mm`, 6.42.0rc2): the tolerance (`tolerance_mm`,
+the distance along the surface normal (`normal_mm`): the tolerance (`tolerance_mm`,
 default 0.1) and the MODEL_ABOVE / MODEL_BELOW regions use the normal distance, so walls and
 silhouettes seen at a grazing angle do not flood the list; MODEL_ONLY / REFERENCE_ONLY show
 outlines that differ — the niche or lip a mean distance hides. `source="draft"` gives the same
@@ -471,14 +501,14 @@ every body; `thin_spots` gives place, thickness and area, `sharp_edge_area_mm2`
 the wedges at edges (never a failure). Options: `contact_tolerance_mm` counts
 bodies within that gap of the plate (a print clearance, edge contact);
 `accept: [{body | component | bbox, min_mm}]` moves intended thin relief at least
-`min_mm` thick to `accepted_spots`. `overhangs` (6.46.0rc23) lists per body the
+`min_mm` thick to `accepted_spots`. `overhangs` lists per body the
 down-facing surface that needs support printed with `up` up (`overhang_deg`, 45 from the
 vertical by default): spots with place, height and `support_on` (`plate`, or `part`: an
 undercut whose support stands on the part, `undercut_area_mm2`). A body standing on another body
 of the model (an insert on its pocket floor) rests on it (`resting_on_bodies_mm2`), a support
 ray that meets another body names it (`support_body`), and `contact_tolerance_mm` counts for
-the overhangs too (6.46.0rc37). `smoothness={bodies, grid}`
-(6.46.0rc24) gives per curved face its curvature range and ripples and per edge how its faces meet
+the overhangs too. `smoothness={bodies, grid}`
+gives per curved face its curvature range and ripples and per edge how its faces meet
 (corner, kink, tangent, smooth); in a script `curvature(face, point)` reads the principal
 curvatures at a point and `smoothness(body)` the same as the check. `precision="delivery"` adds kernel and feature
 health; it is cached per revision and reused by `export_model`.
@@ -504,9 +534,24 @@ margins, `color_by="body"` and `highlight=[components]` add images coloured from
 the tessellation (the part is not changed), `flat=true` gives predictable file
 paths. The compiler frames completed components by itself. Frames show the view
 as the user left it unless `display="shaded"` (colour checks: no edge lines) or
-`"shaded_edges"` (6.44.0rc7; the user's mode comes back, the answer names the
+`"shaded_edges"` (the user's mode comes back, the answer names the
 mode in `display`); a camera's own `width` makes a close-up larger than the
 overview.
+
+## Functional and printed parts
+
+- A part from a description (a mount, a case, a toy) is judged by its fits and its printing. List the fixed inputs
+  (bought parts, connectors, free space), the sizes you had to assume and what must come apart; when the concept
+  leaves real choices, propose it in a few lines before the native build unless the user said to go ahead.
+- Unless told otherwise assume FDM with a 0.4 mm nozzle. Design every piece in its print orientation and within
+  the printer bed: faces looking down more than 45° from vertical and long bridges need support, so chamfer them,
+  bring them into one plane, split the piece or move the feature. `inspect_model(printability={"up": "Y"})` (the
+  print direction: X, Y or Z) lists the overhangs of every body: run it before showing a design.
+- Split what cannot print flat or in one colour into pieces: pins of one size printed apart, inlays in pockets
+  (`model.inlay`, template `inlay`; `insert_and_pocket` in scripts), glued pieces with a locating pin.
+- Keep clearances as absolute parameters (templates: 0.25-0.3 mm a side). A hold that must survive ±0.1-0.2 mm of
+  print error needs a flexing tab or a split pin, not a tighter gap; print snap arms and pins lying along their
+  length. Offer a test print of a snap or a fit before the big pieces.
 
 ## Reference mesh (reverse engineering from STL)
 
@@ -550,12 +595,14 @@ overview.
   `sample_spacing_mm`, `crease_step_mm` and the probe defaults unset unless a
   result asks for it.
 - `section_reference(plane={axis, offset_mm})` checks one cross-section exactly.
-- Hidden bodies (6.44): `compare_mesh`, `section_reference`, `probe_model`,
+- Hidden bodies: `compare_mesh`, `section_reference`, `probe_model`,
   `probe_reference(document_path=...)` and `compare_reference(source="native")`
   measure the visible bodies, like the native views; a hidden body named in
   `bodies` (all but the last have it) is measured. `hidden_bodies_left_out`
   lists what was left out.
 - About 20-40 s for a 300-component part against a 500k-triangle mesh.
+- Build skins from a few clean curves (4-8 points per spline, lines and arcs for outlines) and let the surface
+  interpolate; fitting dense sections of a scan gave wavy, inflated bodies that were rejected three times.
 - A large freeform rebuild (a car body: hundreds of features, mostly `execute_python`)
   has its own guidelines and a case review: read
   [freeform-projects.md](reference/freeform-projects.md) before planning it.
@@ -565,7 +612,7 @@ overview.
 `export_model` to a **new directory**, or with `replace=true` over its own
 earlier delivery. Bodies are written as `stl/<BodyName>.stl`. It checks
 native/STEP/STL structure and preserves the source. Likeness, parameter cycling,
-clearances and print readiness need the checks above. Since 6.34 SolidWorks
+clearances and print readiness need the checks above. SolidWorks
 writes the meshes itself: one silent SaveAs of the whole part to 3MF gives every
 body (matched by exact extents and volume), the STL of all faces of a body is the
 fallback. Strict STL validation is the default; a body that fails is written again
@@ -586,17 +633,17 @@ and `save_document`.
   consumed) after every create and edit; later calls win; mirrored bodies copy the
   colour of the mirror-image face. Colours rebuild nothing. A zone inside an outline
   on a face (a lens, a lamp, a label) is `model.split_region`, coloured with
-  `model.appearance(region, rgb)` (6.40): it keeps its colour through edits.
+  `model.appearance(region, rgb)`: it keeps its colour through edits.
 - On any open part: `expert_tools` → `set_face_colors(rules=[{rgb, component |
   body | feature, surface_kind, bbox}])` in one call, or `set_body_color` with
   `colors={"Torso": [46,48,52], ...}` for whole bodies (their faces too: a face
   colour wins over a body colour in SolidWorks). Then `save_document`.
 - A mirror or pattern instance takes the colours of its seed faces again at every rebuild
-  (`PropagateVisualProperty`, on by default; a mirrored headlight lost its colour).
+  (`PropagateVisualProperty`, on by default: a mirrored headlight lost its colour that way).
   `set_face_colors` names such instances (`instance_colours`); colour the seed, or pass
   `keep_instance_colours=true` to switch the propagation off so the instance keeps its own
-  colour (6.46.0rc22).
-- Rules that hold on a part without a program (6.43): `set_face_colors(rules, keep=true)` keeps
+  colour.
+- Rules that hold on a part without a program: `set_face_colors(rules, keep=true)` keeps
   them in the part (custom properties, saved with it; a `label` replaces its earlier rule), and
   `execute_python` that changes the tree, `delete_features`, shape edits and
   `apply_colour_rules` colour the faces a cut, split line or rebuild made new; the answers carry
@@ -633,10 +680,10 @@ A RUNNING answer of a script names its stage (`checkpoint`, `helpers`, `execute_
 `NO_PROGRESS_OBSERVED`, and the CPU time of SolidWorks is read for every RUNNING answer.
 A RUNNING answer with an estimate says `suggested_wait_calls`; `get_executor_status`
 between waits adds nothing.
-A RUNNING answer also has `solidworks` (6.45): a dialog that holds the call (title and
+A RUNNING answer also has `solidworks`: a dialog that holds the call (title and
 buttons: a person answers it in SolidWorks) and whether the main window answers
 (`responding`). With `stuck_suspected: true` (5 minutes without progress and without CPU
-time or an answer of the window, or with a dialog nobody answered; since 6.46.0rc50 an idle
+time or an answer of the window, or with a dialog nobody answered; an idle
 SolidWorks and a dialog count) `expert_tools` → `restart_solidworks(force=true)` ends
 SolidWorks by PID outside the queue, frees the queue and opens the documents that were open
 again; it refuses with `NOT_STUCK` and the numbers while the call still works. Unsaved
@@ -649,11 +696,10 @@ only after it returns. A script whose last printed line is already final can sti
 for a minute or two: the server then reads the tree, its health and paints the kept
 colour rules; wait for the result before the next CAD call.
 
-Typical on a 297-component, four-body part (6.31.0rc1): edit with
+Typical on a 300-component, four-body part: edit with
 `observe=false` 26-36 s (rebuild 18 s), revert seconds, `inspect_model` with three
 pairs and printability 28 s, delivery precision 7 s, native silhouette 1 s,
-`compare_mesh` 20-30 s, analyze 2-6 s. Export (6.34.0rc1, SolidWorks writes the
-meshes), the part open and read before: 46-body figure 28 s, 29-body car 16.5 s,
+`compare_mesh` 20-30 s, analyze 2-6 s. Export, the part open and read before: 46-body figure 28 s, 29-body car 16.5 s,
 a 185,000-facet tower 24 s. The first reading of a part in a new server process
 (`get_model_context` or the export preflight) adds 10-14 s.
 
@@ -681,24 +727,24 @@ starting revision and payload unless `idempotency_key` is given.
   unknown outcome: resolve it with `reconcile_session(operation_id)` before
   another mutation; do not bypass it with a new request key. With
   `owner_alive: false` first run `expert_tools` → `restart_solidworks`.
-- `restart_solidworks` refuses while unsaved documents are open; `save_unsaved=true` (6.44)
+- `restart_solidworks` refuses while unsaved documents are open; `save_unsaved=true`
   saves those that have a file first (`saved_before_restart`; a failed save stops it, a
   document never saved still needs `discard_unsaved`). Afterwards it opens the documents
   that have a file again in the same order, silently, makes the active one active and lists
-  them with their revisions (6.43; `reopen=false` leaves SolidWorks empty). For a call that
+  them with their revisions (`reopen=false` leaves SolidWorks empty). For a call that
   hangs use `force=true` (see Long operations).
 - `server.code_changed_since_start: true` means the MCP process is older than
   the code on disk: ask the user to reconnect the MCP server.
 - Failed calls carry `recommended_actions` with the exact tool and arguments to
   run next. Unknown modal dialogs are not auto-confirmed. What's Wrong is the
-  exception (6.36): the server keeps it from opening during its calls and closes
+  exception: the server keeps it from opening during its calls and closes
   one that is open anyway when it is the only window in the way (`closed_dialogs`
   in the answer, with the feature errors).
-- Every opening is silent (6.45): `open_document`, `restore_checkpoint`, restarts and the
-  tools that open a closed part for `document_path` no longer wait for "Open External
+- Every opening is silent: `open_document`, `restore_checkpoint`, restarts and the
+  tools that open a closed part for `document_path` do not wait for "Open External
   Referenced documents" or "Rebuild". `open_document(external_references=...)`: `skip`
-  (the default: referenced documents stay closed), `load` (loaded in memory) or `ask` (the
-  dialogs as before); `open_warnings` names what SolidWorks reported. A script opens a part
+  (the default: referenced documents stay closed), `load` (loaded in memory) or `ask`
+  (SolidWorks shows its dialogs); `open_warnings` names what SolidWorks reported. A script opens a part
   silently with `typed(sw, "ISldWorks").OpenDoc6(path, 1, 1, "", 0, 0)`. `expert_tools` →
   `list_external_references` shows the links of a part and their status;
   `break_external_references` breaks them once (a checkpoint first, then proof that no body
@@ -713,13 +759,13 @@ starting revision and payload unless `idempotency_key` is given.
 - Several sessions may use one SolidWorks through one MCP server: they share its queue,
   its registered helpers and the `namespace="session"` names. Before a long unattended
   run take the lease: `expert_tools` → `session_lease(action="acquire", label=...)` gives
-  a token (6.45); renew it before `expires_in_sec` runs out and release it at the end.
+  a token; renew it before `expires_in_sec` runs out and release it at the end.
   While another session holds it, `get_executor_status` shows `session_owner`,
   `restart_solidworks` refuses (`SESSION_LEASED`) and no automatic restart happens; other
   calls are not refused, so check `session_owner` first and pass `document_path` to
   every script.
 - Open documents hold SolidWorks memory too (about 0.6 GB each for small parts on
-  SW2026). Since 6.45 the memory state counts them (`open_documents`) and does not take
+  SW2026). The memory state counts them (`open_documents`) and does not take
   them for growth; the warning names them: close the documents you do not need before
   restarting SolidWorks for memory. `expert_tools` → `server_memory` shows the memory of
   the MCP server process itself.
@@ -779,34 +825,35 @@ transparency is `set_body_transparency`; see the
 editing and after its extent changes.
 
 Before an expert or raw edit of a part that is hard to undo (redefining features, a
-feature-changing `execute_python`) make a checkpoint (6.35):
+feature-changing `execute_python`) make a checkpoint:
 `create_checkpoint(label, document_path)` copies a saved part in about a second; one with
 unsaved changes goes through a silent SaveAs copy (up to a minute and a half on a part of
 1500 features: `save_document` first); `execute_python(..., checkpoint=true)` makes one before the script
 runs and a failed script names `restore_checkpoint(checkpoint_id,
 discard_unsaved=true)` first in `recommended_actions`. A second checkpoint of an unsaved part
 that did not change since the first (same update stamp, features, bodies, no colour written)
-reuses it (`reused: true`, 6.45). `list_checkpoints` shows the
+reuses it (`reused: true`). `list_checkpoints` shows the
 last 10 of the part; a restore takes about a second and keeps the state it replaces
 as a checkpoint of its own. Shape edits have `mode="revert"` instead.
 
-The feature tree (6.36, category `features`):
+The feature tree (category `features`):
 
 - `feature_health` lists every feature with an error or a warning in one call, 0.1 s on
   860 features. `healthy` is false with errors, missing references or a warning this server
-  has not reported before (`new_warnings`; the first report of a part counts all, 6.45);
+  has not reported before (`new_warnings`; the first report of a part counts all);
   `warning_count` counts all (a sketch that lost its plane is a warning). `bodies=true` adds
   the kernel check of every solid body (`kernel_faults`; `get_model_context` names faulty
-  bodies too, 6.46.0rc21). A script that changes the tree
+  bodies too). A script that changes the tree
   gets the summary in its answer, a failed one too while SolidWorks answers; `save_document`
   says `SAVED_WITH_NEW_PROBLEMS` when the part gained problems.
-- `delete_features(names)` deletes exactly the named features. Their dependents are listed
-  first and refuse the call (`DELETE_CASCADE_REFUSED`) unless `allow_cascade=true`; a
-  checkpoint and an `undo` call come with it. Kept colour rules repaint only the bodies
-  the deletion changed (`colour_rules`, as for `execute_python`).
-- Never delete with raw `DeleteSelection2(1)`: 1 is `swDelete_Children`, and that cost the
-  car body session its glass mirrors.
-- Tree commands (6.46.0rc18), each with a checkpoint, the bodies compared (volume within
+- `delete_features(names)` deletes exactly the named features (a folder goes with its end
+  tag, its features stay). Their dependents are listed first and refuse the call
+  (`DELETE_CASCADE_REFUSED`) unless `allow_cascade=true`; a checkpoint and an `undo` call
+  come with it. Kept colour rules repaint only the bodies the deletion changed
+  (`colour_rules`, as for `execute_python`).
+- Never delete with raw `DeleteSelection2(1)`: 1 is `swDelete_Children`, and that cost a
+  car-body session its glass mirrors.
+- Tree commands, each with a checkpoint, the bodies compared (volume within
   1e-5, faces, box), the health of the tree and an undo call: `suppress_features(names,
   state, dependents)` (a suppressed feature takes its dependents along; a body that comes
   back gets its own name again), `set_sketch_plane(sketch, plane)` (the repair of a sketch
@@ -819,32 +866,32 @@ The feature tree (6.36, category `features`):
 A script stands in for a missing tool: the same kind of script a second time is a gap
 to report ("When the tools fall short" above).
 
-`execute_python` scripts (6.37; `model_api_lookup("python")` lists every helper):
+`execute_python` scripts (`model_api_lookup("python")` lists every helper):
 
 - `script_path` runs a .py file under its own name, so a failure names the file and the line
   (`details.script_location`); `args` reaches it as `ARGS`. `namespace="session"` keeps its
   global names while the same part stays active; `register_helpers(paths)` runs helper files
   first in every call (`clear=true` empties the list: Kiro drops an empty `paths` list),
   `reset_namespace` drops the session. The server keeps the registered list on disk for a day
-  and brings it back after its restart (`script.helpers_restored` in the first answer, 6.45);
+  and brings it back after its restart (`script.helpers_restored` in the first answer);
   `helpers=[paths]` runs helper files for one call only, after the registered ones. A
   `NameError` names the registered helpers, or says that none are registered.
 - `print` shows in a `RUNNING` answer (the last 5 lines; `get_executor_status` the last 30) and
   `progress(done, total, label)` adds a fraction. The output comes back once, in `data.stdout`
-  (6.45; more than 8 KB: its head and tail, the whole text in the file `data.stdout_path`); a
+  (more than 8 KB: its head and tail, the whole text in the file `data.stdout_path`); a
   failure is headed by its own code (`PYTHON_EXECUTION_ERROR`, not 999) and its traceback shows
   the script and helper frames only. The answer lists `changes`: bodies added,
   removed, renamed and changed (`bodies_changed_detail`: faces and how far the box moved; a move
   below 0.002 mm is round-off, not a change), and the feature count; `memory` gives the SolidWorks private GB and the
-  warning once it is high (6.43).
-- The tree of a large part (6.43): `feature_index()` reads names, types, positions and ids of
+  warning once it is high.
+- The tree of a large part: `feature_index()` reads names, types, positions and ids of
   every top-level feature in one walk (kept while the feature count stays);
   `with insert_at(before=name) as made:` rolls back before that feature, runs the block, rolls
   forward (also after an error) and names the new features in `made.names`. The server's own
-  walks read the tree the same way (6.44.0rc5): `list_features` of 819 features takes 1 s, not 34.
-- The script runs inside `ISldWorks.CommandInProgress` (6.44.0rc6), as builds do: a COM call of a
+  walks read the tree the same way: `list_features` of 819 features takes 1 s, not 34.
+- The script runs inside `ISldWorks.CommandInProgress`, as builds do: a COM call of a
   large part costs about 0.3 ms instead of 4 (a walk of 819 features with ordinary reads: 1.1 s
-  instead of 19). `command_in_progress=false` runs it outside, as before. The SolidWorks window
+  instead of 19). `command_in_progress=false` runs it outside. The SolidWorks window
   stays live in the scope: it answers, draws new features and takes the user's zoom.
 - Helpers in mm: sketch points in model coordinates, `feature_data`, `select`, `combine`
   (refuses `NO_OVERLAP` before anything changes), `rename_body` (says when SolidWorks keeps the
@@ -855,25 +902,25 @@ to report ("When the tools fall short" above).
   tries the direction, draft and offset sides, the one along `toward` first, and keeps the first
   variant whose rays, volume change and body count match `expect`; the others are deleted again
   and the answer lists every attempt.
-- A sweep by hand: `sweep_checked(kind, path, diameter= | profile=, scope=, merge=, name=)`
-  (6.46.0rc18). Never set `ISweepFeatureData.Path` alone: SolidWorks ignores it and sweeps along
-  whatever sketch is selected (a tube along the axis of its hole, 6.7 mm3 instead of 114).
+- A sweep by hand: `sweep_checked(kind, path, diameter= | profile=, scope=, merge=, name=)`.
+  Never set `ISweepFeatureData.Path` alone: SolidWorks ignores it and sweeps along
+  whatever sketch is selected (a tube along the axis of its hole: 6.7 mm3 instead of 114).
 - A loft by hand: `loft_checked(kind, profiles, guides=None, scope=, merge=, name=,
-  volume_tolerance=0.05)` (6.46.0rc31). Between profiles on parallel planes a new lofted body holds
+  volume_tolerance=0.05)`. Between profiles on parallel planes a new lofted body holds
   at least the frustum of their areas (exactly it between similar sections, more between dissimilar
   ones: a rectangle 40 x 10 to a square 10 x 10 reads 1.07); a square lofted to itself turned 45
   degrees reads 0.90 of it and is refused as twisted (`VOLUME_OFF_SECTIONS`) unless
   `volume_tolerance` accepts it. A cut or a merged boss is not checked against the frustum. A 3D
-  sketch of one closed contour is a profile too (6.46.0rc35, no estimate).
+  sketch of one closed contour is a profile too (no estimate).
 - `name=` of `extrude_checked`, `sweep_checked`, `revolve_checked` and `loft_checked` gives the new
   body of an unmerged boss that name as its own (`result_body`): later cuts keep it. When
   SolidWorks refuses the name the answer has `body_rename` and `result_body` is the name the body
-  has (6.46.0rc35).
-- A revolve by hand: `revolve_checked(kind, sketch, axis=None, angle=360, scope=, merge=, name=)`
-  (6.46.0rc21). Raw, a revolved cut needs `Merge=True` in `FeatureRevolve2` and the scope bodies
+  has.
+- A revolve by hand: `revolve_checked(kind, sketch, axis=None, angle=360, scope=, merge=, name=)`.
+  Raw, a revolved cut needs `Merge=True` in `FeatureRevolve2` and the scope bodies
   take mark 1; the axis is the centerline of the profile or a reference axis, never a line of
   another sketch. Nested contours revolve by the odd-even rule (two concentric circles give a
-  ring, `hole_regions`), and Pappus counts it so (6.46.0rc36).
+  ring, `hole_regions`), and Pappus counts it so.
 - A body without a name of its own is called after the last feature that changed it, and
   SolidWorks refuses a name a body carries elsewhere in the history (a consumed body, or this
   body at an earlier feature). `rename_body` reads the name back and goes through a temporary

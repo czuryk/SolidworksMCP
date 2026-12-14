@@ -416,8 +416,7 @@ def delete_bodies(targets, doc=None):
 
 MOVE_LOCATIONS = {'end': 1, 'before': 2, 'after': 3, 'top': 4, 'folder': 5}     # swMoveLocation_e
 FOLDER_CONTAINING = 2                       # swFeatureTreeFolderType_e.swFeatureTreeFolder_Containing
-FOLDER_TYPE = 'FtrFolder'
-END_TAG = '___EndTag___'
+from .feature_folders import END_TAG, FOLDER_TYPE  # noqa: E402,F401  (one definition for every reader)
 STANDARD_PLANES = {'front': 'Front', 'top': 'Top', 'right': 'Right'}
 # Bodies a suppression took away in this server process, per document: {document: {body name: state}}.
 _GONE_WITH_SUPPRESSION = {}
@@ -478,12 +477,30 @@ def _suppression(automation, doc):
             for entry in _tree(automation, doc, members=('IsSuppressed',))}
 
 
+def _held_by_folders(automation, doc, labels, names):
+    """(held, features) (6.46.0rc55): held are the names among names that a folder among labels holds, or that are
+    feature folders or end tags themselves (EditSuppress2 of a folder suppresses its members, their sketches and its
+    end tag); features are those of them the folders list, without absorbed sketches and end tags."""
+    from .feature_folders import is_end_tag, spans
+    entries = _tree(automation, doc, include_sub=True)
+    absorbed = {entry.name for entry in entries if entry.parent is not None}
+    kinds = {entry.name: entry.type for entry in entries if entry.parent is None}
+    inside = set()
+    for folder, span in spans(entries).items():
+        if folder in labels:
+            inside.update(span['contents'])
+            inside.add(span['end_tag'])
+    held = [name for name in names if name in inside or kinds.get(name) == FOLDER_TYPE]
+    return held, [name for name in held if name not in absorbed and not is_end_tag(name, kinds.get(name))]
+
+
 def suppress(targets, state=True, doc=None, dependents=False):
     """Suppress (state=True) or unsuppress features by name or object, all in one call: EditSuppress2 (the
     dependents of a suppressed feature go with it), EditUnsuppress2 or with dependents=True EditUnsuppressDependent2
     (what was suppressed with them comes back too). Bodies get their names back (a body comes back from a
-    suppression under its default name). {ok, state, changed, unchanged, also_changed, not_found, failed, bodies,
-    names_kept, part_changed}."""
+    suppression under its default name). A folder takes what it holds along: in_folders (its features, their sketches,
+    its end tag) and folder_features (its features), apart from also_changed (dependents). {ok, state, changed,
+    unchanged, also_changed, in_folders, folder_features, not_found, failed, bodies, names_kept, part_changed}."""
     automation, doc = _context(doc)
     names = targets if isinstance(targets, (list, tuple)) else [targets]
     items, missing = [], []
@@ -516,6 +533,10 @@ def suppress(targets, state=True, doc=None, dependents=False):
     changed = [label for label in selected if after.get(label) == bool(state)]
     failed += [label for label in selected if label not in changed]
     also = [name for name, value in after.items() if name not in labels and before.get(name, value) != value]
+    in_folders, folder_features = _held_by_folders(automation, doc, labels, also) if also else ([], [])
+    if in_folders:
+        # 6.46.0rc55: what a suppressed folder holds (its features, their sketches, its end tag) is no dependent.
+        also = [name for name in also if name not in set(in_folders)]
     states_after = _body_states(automation, doc) if selected else states_before
     key = _document_key(automation, doc)
     from .body_guard import brief, compare
@@ -533,6 +554,9 @@ def suppress(targets, state=True, doc=None, dependents=False):
                   part_changed=bool(changed or also))
     if also:
         answer['also_changed'] = also[:24]
+    if in_folders:
+        answer['in_folders'] = in_folders[:48]
+        answer['folder_features'] = folder_features[:48]
     if brief(bodies):
         answer['bodies'] = brief(bodies)
     if kept:

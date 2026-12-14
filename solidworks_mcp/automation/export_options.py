@@ -17,13 +17,16 @@ import os
 import re
 import shutil
 import tempfile
+import threading
 import time
 import uuid
+import weakref
 import zipfile
 from contextlib import contextmanager
 from pathlib import Path
 
 from ..shape_program import ProgramError
+from . import abandoned
 from .com_utils import resolve_solidworks_constant, typed
 from .runtime import atomic_json_write
 
@@ -180,7 +183,10 @@ def replay_preference_journals(app):
         if not isinstance(data, dict) or data.get('schema') != JOURNAL_SCHEMA:
             continue
         owner = data.get('owner') or {}
-        if _own_journal(owner) or process_alive(owner.get('pid'), owner.get('created_at')):
+        # 6.46.0rc53: the journal of a thread a forced restart left behind is replayed here, by the live thread, as
+        # one of an exited process: that thread restores nothing itself.
+        if not data.get('abandoned') and (_own_journal(owner) or
+                                          process_alive(owner.get('pid'), owner.get('created_at'))):
             continue
         native = native or typed(app, 'ISldWorks') or app
         entries = [entry for entry in data.get('entries') or [] if isinstance(entry, dict)]
@@ -219,13 +225,18 @@ class PreferenceScope:
         self.derived = {}
         self.path = None
         self.created_at = time.time()
+        self.abandoned = False
+        self.thread = threading.get_ident()
         self.recovered = replay_preference_journals(app)
+        with _scopes_lock:
+            _scopes.setdefault(self.thread, weakref.WeakSet()).add(self)
 
     def _journal(self):
         if self.path is None:
             self.path = journal_directory() / f'{os.getpid()}-{uuid.uuid4().hex[:12]}.json'
         atomic_json_write(self.path, {'schema': JOURNAL_SCHEMA, 'owner': _owner(), 'purpose': self.purpose,
-                                      'created_at': self.created_at, 'entries': self.entries})
+                                      'created_at': self.created_at, 'entries': self.entries,
+                                      **({'abandoned': True} if self.abandoned else {})})
 
     def holds(self, name, value):
         """Whether the option was last set to value or read back as value (no COM call)."""
@@ -310,6 +321,10 @@ class PreferenceScope:
 
     def restore(self):
         """Put the originals back; the journal goes once nothing is left to restore."""
+        if self.abandoned or abandoned.is_abandoned():
+            # 6.46.0rc53: a forced restart left the thread of this scope behind; its journal says so, and the next
+            # scope of the live thread replays it (no COM from here: its SolidWorks was ended).
+            return {'restored': [], 'kept_user_change': [], 'failed': [], 'abandoned': True}
         if not self.entries:
             return {'restored': [], 'kept_user_change': [], 'failed': []}
         restored, kept, failed = _restore_entries(self.native, self.entries)
@@ -323,6 +338,27 @@ class PreferenceScope:
             logger.warning('Preference journal %s could not be updated: %s', self.path, exc)
         self.applied = {}
         return {'restored': restored, 'kept_user_change': kept, 'failed': failed}
+
+
+_scopes = {}                    # thread ident -> the PreferenceScopes it opened (weak)
+_scopes_lock = threading.Lock()
+
+
+def _abandon_scopes(ident):
+    """A forced restart left the thread ident behind (6.46.0rc53): the options its scopes changed are journaled as
+    abandoned, so the next scope, on the live thread, replays them; only the journal file is written here."""
+    with _scopes_lock:
+        scopes = list(_scopes.pop(ident, ()))
+    for scope in scopes:
+        scope.abandoned = True
+        if scope.entries:
+            try:
+                scope._journal()
+            except OSError as exc:
+                logger.warning('Preference journal %s could not be marked abandoned: %s', scope.path, exc)
+
+
+abandoned.on_abandon(_abandon_scopes)
 
 
 @contextmanager

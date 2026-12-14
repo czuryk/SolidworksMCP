@@ -150,7 +150,8 @@ via `feature_face_count()` and delete dead features (`auto_verify`).
 total face count changed (delta signal).
 
 Some features legitimately have 0 faces and are never "dead": `ProfileFeature`
-(sketches), `RefPlane`, `RefAxis`, origin, folders.
+(sketches), `RefPlane`, `RefAxis`, origin, and folders (`FtrFolder` with its end tag,
+`EqnFolder`, `MaterialFolder`, every `*Folder` type): `get_feature_status` answers `FOLDER`.
 
 ---
 
@@ -493,3 +494,40 @@ Strategy for such projects: [freeform-projects.md](freeform-projects.md).
 | `float()` / `TypeError` on spline or transform data | `ISketchSpline.GetPoints2()` returns `ISketchPoint` objects; a non-active sketch's `ModelToSketchTransform.ArrayData` comes back as `CDispatch` | `spline_points_mm(segment)`, `sketch_to_model(sketch, points)` (6.37, typed `IMathTransform`, also for a sketch that is not active) |
 | `GetErrorCode2()` result compared to 0 never matches | It returns `(code, is_warning)` | `error_code(feature)` → `(code, warning)` |
 | An extrude "up to body" fails with no reason | Part of the profile lies outside the target body or over a cavity | `ray_cast` the profile boundary against the body before the feature (1000 rays per native call) |
+
+### Folders: one per detail
+
+```python
+known = feature_index().ids()                 # first line of the script
+...                                           # the step
+made = [e['name'] for e in feature_index(refresh=True).entries if e['id'] not in known]
+answer = group_features(made, 'Fog lamp L')   # the folder of the detail, made or added to
+```
+
+- A folder holds features that follow one another: SolidWorks makes none around features with others between
+  them, and `group_features` then moves the others in with `ReorderFeature`. `moved` is expected when you add to
+  the folder that ends the tree; anywhere else it means the features did not follow one another (made with
+  `insert_at`): if `changes` lists changed bodies, restore the checkpoint.
+- New features land after a folder that ends the tree, outside it, and every helper names its own feature
+  (measured on SW2026 with `plane`, `curve`, `outline`, `extrude_checked`, `fillet`, an axis, a shell and
+  `insert_and_pocket`). Folders rebuild nothing: on a 1478-feature part each walk for `made` took 1.3-1.7 s, a new
+  folder 3.2 s, adding to it 2.6 s, a folder over 12 features in the middle 4.9 s, and the update stamp stayed.
+- A folder is two tree entries of type `FtrFolder`: the folder and its end tag `<first name>___EndTag___`, which
+  keeps the first name after a rename. Both show in `feature_index()`, `list_features` and `features_added`; skip
+  them when you look for the last feature. Folder names share the feature names (`NAME_TAKEN`, any case).
+  `get_feature_status` answers `FOLDER` with the features a folder holds (for its end tag: the folder it closes),
+  never `DEAD`. `delete_features(["Fog lamp L"])` removes the folder and its end tag and keeps its features (an end
+  tag alone: `FOLDER_END_TAG`); `suppress_features` of a folder takes what it holds along (`in_folders`).
+- SolidWorks refuses to move a feature before one it depends on (`REFUSED`, `NOT_ALL_GROUPED`); a sketch absorbed
+  by a feature moves with it. `MoveToFolder` is for folders of the Solid Bodies folder and answers False for
+  feature folders.
+- Moving older features up into a folder rebuilds everything after it and can change bodies it does not touch:
+  one boss moved 60 features up on that part took 14 s and moved two other bodies by 0.08 and 0.79 mm. Only on the
+  user's request, through `expert_tools` → `group_features` (it puts the checkpoint back on `GEOMETRY_CHANGED`),
+  one detail at a time.
+- Tidying a tree you did not build: save the part, read it once (`feature_index()` in a script with `post=[]`),
+  show the user a map of folders over runs of features that already follow one another, then make them in one
+  script with `checkpoint=true` and stop at the first answer with `moved`.
+- A part with a shape program: a folder made by hand blocks its next topology edit (`EXTERNAL_FEATURE_CHANGE`,
+  added: the folder and its end tag). Undo it at once: the `undo` call of the `expert_tools` answer, or
+  `restore_checkpoint` of the script's checkpoint.

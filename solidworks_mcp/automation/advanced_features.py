@@ -35,6 +35,8 @@ from ..constants import (SwErrors, SwEndConditions, SwStartConditions,
 from .com_utils import (com_get, feature_face_count, select_by_id2,
                         select_by_ray, create_select_data, typed,
                         detect_modal_dialog, transform_point)
+from .feature_folders import FOLDER_TYPE, folder_of_tag, is_end_tag, is_folder_type
+from .feature_folders import members as folder_members
 
 logger = logging.getLogger(__name__)
 
@@ -448,6 +450,9 @@ class AdvancedFeatureOperations:
             face_count = feature_face_count(feat)
             type_name = com_get(feat, "GetTypeName2", default=None)
             suppressed = bool(com_get(feat, "IsSuppressed", default=False))
+            if type_name == FOLDER_TYPE:
+                # 6.46.0rc55: a feature folder and its end tag have no faces by nature (they read DEAD (0 faces)).
+                return self._folder_status(doc, feat, name, suppressed)
 
             # Sketches and reference geometry legitimately have no faces
             no_face_types = ("ProfileFeature", "RefPlane", "RefAxis", "RefPoint", "CoordSys",
@@ -458,28 +463,53 @@ class AdvancedFeatureOperations:
                              "SolidBodyFolder", "SurfaceBodyFolder",
                              "EnvFolder", "AmbientLight", "DirectionLight",
                              "OriginFeature", "3DProfileFeature")
-            geometry_feature = type_name not in no_face_types
+            folder = is_folder_type(type_name)
+            geometry_feature = type_name not in no_face_types and not folder
 
             alive = (face_count > 0) if geometry_feature else True
 
             status = "OK" if alive else "DEAD (0 faces)"
+            if folder:
+                status = "FOLDER (no geometry)"
             if suppressed:
                 status = "SUPPRESSED"
 
+            data = {"name": name,
+                    "type": type_name,
+                    "type_note": "GetTypeName2 unreliable for health checks "
+                                 "(may report ICE for healthy features)",
+                    "suppressed": suppressed,
+                    "face_count": face_count,
+                    "alive": alive}
+            if folder:
+                data.update(kind="folder", geometry=False)
             return self._result(True,
                 f"Feature '{name}': {status}, {face_count} face(s), "
                 f"type={type_name}",
-                SwErrors.swSuccess,
-                {"name": name,
-                 "type": type_name,
-                 "type_note": "GetTypeName2 unreliable for health checks "
-                              "(may report ICE for healthy features)",
-                 "suppressed": suppressed,
-                 "face_count": face_count,
-                 "alive": alive})
+                SwErrors.swSuccess, data)
         except Exception as e:
             logger.error(f"Feature status error: {e}\n{traceback.format_exc()}")
             return self._result(False, f"Error: {e}", SwErrors.swFeatureError)
+
+    def _folder_status(self, doc, feat, name, suppressed):
+        """get_feature_status of a feature folder or of its end tag: what it holds, never dead."""
+        held = folder_members(feat)
+        data = {"name": name, "type": FOLDER_TYPE, "kind": "folder", "geometry": False,
+                "suppressed": suppressed, "face_count": 0, "alive": True,
+                "member_count": len(held), "members": held[:24]}
+        if len(held) > 24:
+            data["members_more"] = len(held) - 24
+        state = ", suppressed" if suppressed else ""
+        if is_end_tag(name):
+            from .feature_index import tree_entries
+            folder = folder_of_tag(tree_entries(self, doc, include_sub=False), name)
+            data.update(kind="folder_end_tag", folder=folder)
+            text = (f"Feature '{name}': the end tag of folder '{folder}' ({len(held)} feature(s){state}), "
+                    f"type={FOLDER_TYPE}; it holds no geometry")
+        else:
+            text = (f"Feature '{name}': FOLDER with {len(held)} feature(s){state}, type={FOLDER_TYPE}; "
+                    f"it holds no geometry")
+        return self._result(True, text, SwErrors.swSuccess, data)
 
     # ========================================================================
     # Advanced extrude / cut (typed IFeatureManager)

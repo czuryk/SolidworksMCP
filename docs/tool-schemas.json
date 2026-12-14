@@ -1,5 +1,5 @@
 {
-  "server_version": "6.46.0rc52",
+  "server_version": "6.46.0rc55",
   "default_profile": [
     "get_model_context",
     "model_api_lookup",
@@ -5959,7 +5959,7 @@
     },
     "model_api_lookup": {
       "name": "model_api_lookup",
-      "description": "Look up shape constructor signatures, topics and examples; COM-free. topic='all' returns the whole reference in one call; 'index' lists constructors and topics; also 'workflow', 'pitfalls', 'cheatsheet', 'examples' (one snippet per constructor), 'templates' (vetted joints: peg and socket, inlay, hinge, collar), 'template:<name>' as code and 'python' (the helpers and traps of expert execute_python). An unknown topic answers did_you_mean. The limits topic gives numerical component, execution and draft budgets.",
+      "description": "Look up shape constructor signatures, topics and examples; COM-free. Read 'cheatsheet' (3 KB) and 'pitfalls' first, then single topics; topic='all' returns the whole reference (about 135 KB). 'index' lists constructors and topics; also 'workflow', 'examples' (one snippet per constructor), 'templates' (vetted joints: peg and socket, inlay, hinge, collar), 'template:<name>' as code and 'python' (the helpers and traps of expert execute_python). An unknown topic answers did_you_mean. The limits topic gives numerical component, execution and draft budgets.",
       "inputSchema": {
         "type": "object",
         "properties": {

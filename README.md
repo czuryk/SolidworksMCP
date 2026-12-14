@@ -50,7 +50,8 @@ checking.
 - **A safer feature tree.** Checkpoints of a part, `feature_health`, `delete_features`
   without a cascade and no What's Wrong dialog in the way; commands that suppress,
   move a sketch to another plane, group, reorder and roll back, each with a checkpoint,
-  a body comparison and an undo call.
+  a body comparison and an undo call. The skill keeps each detail in a folder of the
+  tree and adds guidance for functional and printed parts.
 - **More in shape programs.** Planes, outlines with arcs and splines, curves on a live
   surface and extrudes with end conditions, draft and scope; boundary, loft, planar and
   offset surfaces, knit, thicken and cut with a surface; zones of faces and trimmed

@@ -15,6 +15,8 @@ import math
 import threading
 import time
 
+from . import abandoned
+
 TAIL_LINES = 30
 LINE_LIMIT = 400
 RUNNING_LINES = 5
@@ -71,6 +73,9 @@ class ScriptOutput:
         self._closed = False
         self.stdout = _Stream(self, 'stdout')
         self.stderr = _Stream(self, 'stderr')
+        # The thread of the script: once a forced restart leaves it behind, nothing more is published, also not by the
+        # timer thread of a trailing publish (6.46.0rc53).
+        self.owner = threading.get_ident()
 
     # -- the two streams -------------------------------------------------------------------
 
@@ -149,6 +154,8 @@ class ScriptOutput:
 
     def _emit(self, now):
         # Under the lock: close() waits for a publish in flight, so nothing reaches the next operation.
+        if abandoned.is_abandoned(self.owner):
+            return
         self._published_at = now
         self._pending = False
         event = {'stage': self.phase, 'stdout_tail': self._snapshot(), 'stdout_lines': self.lines}

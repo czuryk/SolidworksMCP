@@ -344,7 +344,9 @@ held SolidWorks for 21 minutes). `expert_tools` →
 call `SOLIDWORKS_TERMINATED` (no quarantine), starts SolidWorks and opens the saved
 documents again with the newest checkpoint of each part; unsaved changes are lost. It
 answers `NOT_STUCK` with the numbers while the call still works: then keep calling
-`wait_operation`.
+`wait_operation`. When the ended call returns later, its thread touches nothing and its
+result is dropped (6.46.0rc53: before, it put the process's stdout back under the next
+script, whose output then broke the MCP stream and restarted the server).
 
 ### "Request timed out", then `OUTCOME_UNKNOWN` / `MCP_OWNER_PROCESS_EXITED`
 → The client cut a long call and restarted the server while an operation ran; the

@@ -4,7 +4,7 @@
 
 ## Current candidate
 
-Current candidate: **6.46.0rc52**. Its changes since 6.30.0rc1 (see the
+Current candidate: **6.46.0rc55**. Its changes since 6.30.0rc1 (see the
 [changelog](../CHANGELOG.md)) passed the unit and regression suite below. Each
 feature added since 6.33.0rc1 was checked live on SOLIDWORKS 2026 SP2.1 with the
 opt-in live tests named below, and again through a restarted MCP server; the full
@@ -72,9 +72,12 @@ constructors and sheet edits (`tests/live_shape_freeform.py`,
 `tests/live_shape_recipes.py`, `tests/live_surface_edits.py`,
 `tests/live_trim_mutual.py`, `tests/live_fillet_split.py`), the feature tree
 (`tests/live_feature_health.py`, `tests/live_delete_features.py`,
-`tests/live_checkpoints.py`), a car-body-style part built from one shape
-program (`tests/live_car_body_lite.py`) and the forced restart of a hung call
-(`tests/live_restart_stuck.py`, which ends SOLIDWORKS twice: run it only with
+`tests/live_checkpoints.py`, `tests/live_folder_status.py`), a car-body-style
+part built from one shape program (`tests/live_car_body_lite.py`), the save
+reminder of SOLIDWORKS (`tests/live_save_reminder.py`) and the forced restart of
+a hung call (`tests/live_left_behind_thread.py` without ending SOLIDWORKS;
+`tests/live_restart_stuck.py`, which ends it twice, and
+`tests/live_restart_woken.py`, which ends it once: run these two only with
 nothing else open). The module docstring of each test gives
 its command line. They need an open, idle SOLIDWORKS session and new output
 paths. Run them one at a time, and not together with the unit suite or a working
@@ -99,8 +102,8 @@ inline images. Neither replaces the final short-prompt reconstruction benchmark.
 
 ## Publication checks
 
-The 6.46.0rc52 snapshot passed all **2,178** unit and regression tests on
-December 13, 2026, with the generated tool reference checked against the server
+The 6.46.0rc55 snapshot passed all **2,209** unit and regression tests on
+December 14, 2026, with the generated tool reference checked against the server
 (commands below).
 
 The 6.33.0rc1 snapshot passed all **884** unit and regression tests on November 17,

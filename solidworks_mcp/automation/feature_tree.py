@@ -217,7 +217,10 @@ class FeatureTreeOperations:
             data = run(self, 'suppress_features', document_path, checkpoint, action,
                        f"before suppress_features {'' if wanted else 'un'}suppress " + ', '.join(names[:3]))
             verb = 'Suppressed' if wanted else 'Unsuppressed'
+            # 6.46.0rc55: what a folder holds is named apart from dependents (in_folders); counted as the folder does.
+            held = data.get('folder_features') or []
             text = (f"{verb} {len(data.get('changed') or [])} feature(s)" +
+                    (f" with the {len(held)} feature(s) of the folder(s)" if held else '') +
                     (f" and {len(data['also_changed'])} dependent(s)" if data.get('also_changed') else '') +
                     (f"; {len(data['unchanged'])} already {data['state']}" if data.get('unchanged') else ''))
             if data.get('not_found'):
