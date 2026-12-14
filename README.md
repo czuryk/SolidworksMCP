@@ -11,70 +11,57 @@ editable SOLIDWORKS models**. The server gives an AI agent a modeling workflow,
 **[a companion agent SKILL](skills/solidworks-mcp/SKILL.md)** and measured checks
 from the first draft to the final delivery.
 
-### 1. Build complete parametric models
+## What it does
 
-Describe the model in a compact Python shape program. Preview its proportions
-before building, then create named solids, native features and equations in
-SOLIDWORKS. Keep dimensions as parameters so the saved model can evolve.
-
-### 2. Edit with confidence
-
-Change parameters or patch just the intended part of the program. Failed edits
-restore the saved model; revert takes you back to an earlier state. Long
-operations report progress, and completed results survive an MCP reconnect.
-
-### 3. Deliver a result you can check
-
-Compare the built model with reference images or a scanned mesh, measure fits
-and inspect native body health. Export SLDPRT, STEP and per-body STL with
-validation results and file hashes. See exactly what passed and what still needs
-checking.
-
-## What's new since 6.33
-
-- **Assemblies.** Read an assembly and place, move, fix and check its components; split
-  a multibody part into part files and an assembly; describe an assembly as a short
-  program with ports, mates, subassemblies, patterns, mirrors and motion checks; drive
-  its parts top down from shared parameters or a master skeleton part; make
-  subassemblies flexible; deliver it as STEP, an STL per part and 3MF.
-- **Scripts for parts without a shape program.** `execute_python` runs script files
-  with arguments in a session namespace, shows its output while it runs and can take a
-  checkpoint first. Helpers build and measure features, bodies, planes, sketches,
-  curves, surfaces, fillets and chamfers, and every answer says what the script
-  changed, also after a failure.
+- **Shape programs, draft first.** A part is a short Python program with named
+  parameters. A draft predicts its extents and silhouettes in about a second,
+  without SOLIDWORKS; one build then creates named solids, native features and
+  equations. An edit patches the program or changes parameters, a failed edit
+  restores the saved model, and revert undoes the last edit.
+- **Scripts for parts without a program.** A part built by hand, imported or grown
+  past its program is changed by `execute_python` scripts: files with arguments, a
+  session namespace, output while they run and a checkpoint first if asked. Scripts
+  run inside one SOLIDWORKS command scope, which makes COM calls more than ten times
+  faster; their helpers build and measure features, bodies, planes, sketches, curves
+  and surfaces, and every answer, after a failure too, says what the script changed.
 - **Checked operations.** `extrude_checked`, `sweep_checked`, `revolve_checked` and
-  `loft_checked` build a feature, check it against what was asked (volume, rays, the
+  `loft_checked` build a feature, compare it with what was asked (volume, rays, the
   bodies it may change), delete a wrong result and say why nothing was built;
   `insert_and_pocket` cuts an insert and its pocket with a clearance for multi-colour
-  3D printing.
-- **A safer feature tree.** Checkpoints of a part, `feature_health`, `delete_features`
-  without a cascade and no What's Wrong dialog in the way; commands that suppress,
-  move a sketch to another plane, group, reorder and roll back, each with a checkpoint,
-  a body comparison and an undo call. The skill keeps each detail in a folder of the
-  tree and adds guidance for functional and printed parts.
-- **More in shape programs.** Planes, outlines with arcs and splines, curves on a live
-  surface and extrudes with end conditions, draft and scope; boundary, loft, planar and
-  offset surfaces, knit, thicken and cut with a surface; zones of faces and trimmed
-  sheets; one-line recipes for a recess, an inlay, a raised strip, a facet and a groove.
-- **Inspection in numbers.** `probe_model` measures the built part or its draft (height
-  maps, sections, rays, the difference to a reference); curvature and smoothness of
-  faces; overhangs and undercuts for printing; interference of every pair of bodies,
-  insertion paths and kernel faults.
+  printing.
+- **Surfaces, edges and fillets.** Boundary, loft, planar, offset and fill surfaces;
+  knit, thicken, trim, extend and cut with a surface; zones of faces and trimmed
+  sheets. `edges()` finds edges by face loop, convexity or tangent chain; a fillet
+  takes a radius at every vertex and is measured, and a fillet or chamfer that
+  cannot be built names the largest size that can.
+- **Feature tree folders.** `group_features` puts the features of a detail into a
+  folder; `get_feature_status`, `delete_features` and `suppress_features` treat a
+  folder as a folder, and deleting one keeps its features. Suppress, reorder, roll
+  back or move a sketch to another plane, each with a checkpoint, a body comparison
+  and an undo call; `delete_features` refuses a cascade.
+- **Assemblies.** Assembly programs declare parts, ports and mates (each checked and
+  rolled back when it fails), subassemblies, patterns, mirrors and motion checks;
+  parts follow shared parameters or a skeleton part top down. Scripts place, move,
+  fix and mate the components of any open assembly. A multibody part splits into
+  part files and an assembly in place, and an assembly is delivered as STEP, one STL
+  per part and 3MF.
+- **Inspection and verification.** `probe_model` measures the part or its draft:
+  rays, height maps, sections and the difference to a reference mesh.
+  `inspect_model` checks body health, fits, the interference of every pair of bodies
+  or components, printability (overhangs, undercuts, thin walls), curvature and
+  smoothness. `compare_reference` and `compare_mesh` measure the model against
+  reference images or a 3D mesh.
 - **Import and export.** STEP, IGES and Parasolid files open as new parts with a
-  diagnosis of their bodies; STL meshes come from the tessellation of SOLIDWORKS
-  itself, so exports run several times faster; parts of more than 64 bodies and whole
-  assemblies are delivered.
-- **Faster on large parts.** Scripts run inside one SOLIDWORKS command scope (COM calls
-  more than ten times faster), the feature tree is read up to 35 times faster, rays against
-  many bodies about 70 times faster, colour rules read and repaint only the bodies
-  concerned, and after a small change only the changed bodies are measured again.
-- **Session reliability.** Documents open silently without the external references
-  dialog, a voluntary session lease keeps restarts away from a long job,
-  `restart_solidworks` can save the unsaved documents first or end a hung SOLIDWORKS
-  outside the queue, and a session journal that cannot be written no longer
-  quarantines the session. The automatic restart before a build follows the machine:
-  half the physical memory (4–24 GB) instead of a fixed 10 GB, so smaller machines
-  restart earlier and larger ones later.
+  diagnosis of their bodies. `export_model` delivers SLDPRT, STEP, STL from the
+  SOLIDWORKS tessellation and 3MF with a manifest of checks and file hashes, also
+  for parts of more than 64 bodies and for assemblies.
+- **Session reliability.** Documents open silently, without the external references
+  dialog. Long calls report progress, and their results survive an MCP reconnect. A
+  session lease keeps restarts away from a long job; `restart_solidworks` saves the
+  unsaved documents first or ends a hung SOLIDWORKS outside the queue, and the call
+  it leaves behind touches nothing. Before a build, SOLIDWORKS is restarted when it
+  holds more than half the physical memory (4–24 GB) and at most one document is
+  open.
 
 [Full release notes](CHANGELOG.md)
 
@@ -86,9 +73,12 @@ agent the workflow and practical SOLIDWORKS knowledge to use them together.
 
 It guides the agent through planning parametric geometry, checking proportions
 in a fast draft, building native solids, making focused edits and verifying the
-result before export. Tool selection, reusable joint patterns, recovery steps
-and known limitations are included, so you can focus your prompt on the model
-you want instead of explaining the CAD process each time.
+result before export. It also covers scripts for parts without a shape program,
+assemblies, a feature tree with one folder per detail, and parts that have to
+fit and print (FDM with a 0.4 mm nozzle unless told otherwise). Tool selection,
+reusable joint patterns, recovery steps and known limitations are included, so
+you can focus your prompt on the model you want instead of explaining the CAD
+process each time.
 
 **Install the skill alongside the server** to give your agent the modeling
 guidance used throughout this project. [Read the skill](skills/solidworks-mcp/SKILL.md)
@@ -139,8 +129,9 @@ Discover and call these operations through [`expert_tools`](docs/tools.md#expert
 - [`circular_pattern`](docs/tools.md#circular_pattern) — Repeat features around an axis at a defined angle.
 - [`reference_plane`](docs/tools.md#reference_plane) — Create a construction plane offset from an existing plane or face.
 - [`feature_health`](docs/tools.md#feature_health) — List every feature with an error or a warning, and the solid bodies, in one call.
-- [`delete_features`](docs/tools.md#delete_features) — Delete exactly the named features; a dependent refuses the call instead of a silent cascade.
+- [`delete_features`](docs/tools.md#delete_features) — Delete exactly the named features, or a folder and keep its features; a dependent refuses the call instead of a silent cascade.
 - [`suppress_features`](docs/tools.md#suppress_features) — Suppress or unsuppress features and report what changed with them.
+- [`group_features`](docs/tools.md#group_features) — Put features into a folder of the feature tree, keeping the geometry.
 - [`reorder_feature`](docs/tools.md#reorder_feature) — Move a feature in the tree, into a folder, to the top or the end.
 - [`rollback_to`](docs/tools.md#rollback_to) — Move the rollback bar before a feature or back to the end.
 - [`set_sketch_plane`](docs/tools.md#set_sketch_plane) — Put a sketch onto another plane, keeping the geometry by default.
@@ -171,19 +162,13 @@ Discover and call these operations through [`expert_tools`](docs/tools.md#expert
 
 </details>
 
-## Built with SolidworksMCP
+## Showcase
 
-![Bender built as native SOLIDWORKS solids](docs/assets/bender/appearance-hero.png)
+![Illustration: a car body, half rendered and half drawn as a surface grid](docs/assets/car-body-showcase.webp)
 
-**Bender, 150 mm.** A compact program builds the visor, convex eyes, curved teeth,
-access door, limbs and hands as native solids. Front and side comparisons measure
-the result against the approved references.
-
-| Detailed character | Glue assembly |
-|---|---|
-| 24 healthy native bodies | Nine separate bodies with locating joints |
-| Every sampled silhouette level within 1.5 mm | Recorded height change preserves the 0.25 mm joint gaps |
-| Native views and comparison overlays | Validated SLDPRT, STEP and nine STL exports |
+*Illustration.* How agents built a freeform car body through SolidworksMCP
+(scripts, surfaces, checks and print preparation) is told in the
+[case review](skills/solidworks-mcp/reference/freeform-projects.md#9-case-review-a-car-body).
 
 ## Start modeling
 
@@ -196,8 +181,8 @@ verification and export.
 a ZIP or clone it normally. For image vectorization, install the
 [optional weights](docs/setup.md#optional-vectorization-models) separately.
 
-Start with `get_model_context` and `model_api_lookup(topic="all")`. A first shape
-program can be as small as:
+Start with `get_model_context`, then read `model_api_lookup("cheatsheet")` and
+`model_api_lookup("pitfalls")`. A first shape program can be as small as:
 
 ```python
 Height = model.parameter("Height", 80)
