@@ -26,7 +26,7 @@ from pathlib import Path
 from .. import __version__
 from ..constants import SwSaveAsOptions
 from ..shape_program import ProgramError
-from .com_utils import com_get, null_dispatch, out_i4, read_scope
+from .com_utils import close_name, com_get, null_dispatch, out_i4, read_scope
 from .runtime import atomic_json_write
 
 logger = logging.getLogger(__name__)
@@ -314,7 +314,7 @@ def put_back(automation, source, stored, expected_sha):
     """Close the part if it is open, copy stored over it and open it; the opened document."""
     doc = open_document_at(automation, source)
     if doc is not None:
-        automation.app.CloseDoc(automation._get_doc_title(doc))
+        automation.app.CloseDoc(close_name(doc))
         if open_document_at(automation, source) is not None:
             raise ProgramError('RESTORE_FAILED', 'SolidWorks kept the part open (an open assembly may use it); '
                                                  'close the documents that reference it and restore again',
@@ -433,7 +433,9 @@ class CheckpointOperations:
             actions = []
             if exc.code == 'DOCUMENT_DIRTY':
                 from ..error_actions import expert
-                actions = [expert('save_document', 'Keeps the unsaved changes; restore again afterwards'),
+                # H-01/the part of the checkpoint, whichever is active.
+                actions = [expert('save_document', 'Keeps the unsaved changes; restore again afterwards',
+                                  **({'document_path': details['document']} if details.get('document') else {})),
                            expert('restore_checkpoint', 'Drops the unsaved changes and restores',
                                   checkpoint_id=checkpoint_id, discard_unsaved=True)]
             return self._error(exc.code, str(exc), details=details or None, document_restored=restored,

@@ -140,6 +140,13 @@ class Mates:
     def lock(self, a, b, name=None):
         return self._program.add_mate('lock', a, b, None, None, name)
 
+    def hinge_angle(self, a, b, value, min, max, about, name=None):
+        """A signed hinge angle: the turn of b's plane from a's plane about
+        the axis about (an axis or port of a or b), value in min..max degrees, a range that may pass 0 or 180 (a
+        stop at 95 degrees of 'flipper to top = 90 - flip'). The server picks a plane of b that keeps the whole range
+        inside one side of an angle mate and makes that limit mate (hinge in the answer names the plane)."""
+        return self._program.add_hinge(a, b, value, min, max, about, name)
+
     def width(self, walls, tab, name=None):
         """A tab centred between two walls (6.46.0rc48): walls = (c.plane(..), c.plane(..)) of one component, tab =
         (d.plane(..), d.plane(..)) of another; ports give their planes."""
@@ -156,14 +163,30 @@ class Checks:
             raise ProgramError('UNKNOWN_COMPONENT', f'No placed component named {name!r}', component=name)
         return name
 
-    def no_interference(self, ignore=(), min_clearance=0.):
+    def _excluded(self, exclude):
+        """Components a check leaves out on purpose (a mesh no check can
+        measure yet); the answer names them. A component the check cannot measure and does not exclude fails it."""
+        if isinstance(exclude, (str, Ref)):
+            exclude = [exclude]
+        if not isinstance(exclude, (list, tuple)):
+            raise ProgramError('INVALID_CHECK', 'exclude is a list of components')
+        return sorted({self._name(item) for item in exclude})
+
+    def no_interference(self, ignore=(), min_clearance=0., exclude=(), internal=False):
+        """internal=True also checks the pairs of bodies inside each
+        multibody component."""
+        if not isinstance(internal, bool):
+            raise ProgramError('INVALID_CHECK', 'internal is True or False')
         pairs = []
         for pair in ignore:
             if not isinstance(pair, (list, tuple)) or len(pair) != 2:
                 raise ProgramError('INVALID_CHECK', 'ignore is a list of (component, component) pairs')
             pairs.append(sorted(self._name(item) for item in pair))
+        excluded = self._excluded(exclude)
         self._program.checks.append({'kind': 'no_interference', 'ignore': pairs,
-                                     'min_clearance_mm': _number(min_clearance, 'min_clearance')})
+                                     'min_clearance_mm': _number(min_clearance, 'min_clearance'),
+                                     **({'exclude': excluded} if excluded else {}),
+                                     **({'internal': True} if internal else {})})
 
     def clearance(self, a, b, min=None, max=None):
         a, b = self._name(a), self._name(b)
@@ -180,7 +203,7 @@ class Checks:
         self._program.checks.append({'kind': 'mass', **({'max_kg': _number(max_kg, 'max_kg')}
                                                          if max_kg is not None else {})})
 
-    def motion(self, joint, angles=None, travel=None, min_clearance=0., ignore=()):
+    def motion(self, joint, angles=None, travel=None, min_clearance=0., ignore=(), exclude=()):
         """AS5: the moving components of a joint measured at every position (angles in degrees for a turn,
         travel in mm for a slide) against the other components; the first position that touches is narrowed down."""
         from .motion_rules import MotionError, positions_of
@@ -200,8 +223,12 @@ class Checks:
             if not isinstance(pair, (list, tuple)) or len(pair) != 2:
                 raise ProgramError('INVALID_CHECK', 'ignore is a list of (component, component) pairs')
             pairs.append(sorted(self._name(item) for item in pair))
+        excluded = self._excluded(exclude)
+        if set(excluded) & set(self._program.joints[name]['moving']):
+            raise ProgramError('INVALID_CHECK', 'motion: exclude names static components, not the moving ones')
         self._program.checks.append({'kind': 'motion', 'joint': name, 'motion': kind, 'positions': positions,
-                                     'min_clearance_mm': _number(min_clearance, 'min_clearance'), 'ignore': pairs})
+                                     'min_clearance_mm': _number(min_clearance, 'min_clearance'), 'ignore': pairs,
+                                     **({'exclude': excluded} if excluded else {})})
 
 
 class MasterRef(Ref):
@@ -451,8 +478,18 @@ class AssemblyProgram:
         self.definitions[name] = ref
         return ref
 
-    def part(self, name, path, at=(0., 0., 0.), rotate=None, fixed=None):
-        return self._place(name, self._path(path), at, rotate, fixed)
+    def part(self, name, path, at=(0., 0., 0.), rotate=None, fixed=None, mesh=None):
+        """mesh: an STL, 3MF, OBJ or PLY file in the coordinates of the part
+        (mm) that the checks measure the component by when its part holds no solid body (a bought part imported as
+        graphics). import_file keeps one beside the part it saves (<part>.mesh.stl), which is used without this."""
+        ref = self._place(name, self._path(path), at, rotate, fixed)
+        if mesh is not None:
+            from .mesh_import import MESH_FORMATS
+            if not isinstance(mesh, str) or Path(mesh).suffix.lower() not in MESH_FORMATS:
+                raise ProgramError('INVALID_COMPONENT', f'{name}: mesh is the path of an .stl, .3mf, .obj or .ply file',
+                                   component=name)
+            self.components[name]['mesh'] = mesh
+        return ref
 
     subassembly = part
 
@@ -630,6 +667,30 @@ class AssemblyProgram:
         if align is not None:
             mate['align'] = align
         self.mates.append(mate)
+        return name
+
+    def add_hinge(self, a, b, value, low, high, about, name):
+        for label, item in (('a', a), ('b', b)):
+            if not isinstance(item, Entity) or item.component not in self.components or \
+                    item.kind not in ('plane', 'port'):
+                raise ProgramError('INVALID_MATE', f'hinge_angle: {label} is a plane or port of a placed component')
+        if not isinstance(about, Entity) or about.kind not in ('axis', 'port') or \
+                about.component not in (a.component, b.component):
+            raise ProgramError('INVALID_MATE', 'hinge_angle: about is an axis or port of a or b')
+        if a.component == b.component:
+            raise ProgramError('INVALID_MATE', 'hinge_angle: a mate ties two different components')
+        numbers = []
+        for label, item in (('value', value), ('min', low), ('max', high)):
+            if isinstance(item, bool) or not isinstance(item, (int, float)) or not -360 < item < 360:
+                raise ProgramError('INVALID_MATE', f'hinge_angle: {label} is a signed angle in degrees')
+            numbers.append(float(item))
+        value, low, high = numbers
+        if not low <= value <= high or high - low >= 178.:
+            raise ProgramError('INVALID_MATE', 'hinge_angle: min <= value <= max, a range under 178 degrees')
+        name = self._mate_name('hinge', a.component, b.component, name)
+        self.mates.append({'name': name, 'kind': 'angle', 'a': a.record(), 'b': b.record(),
+                           'hinge': {'value': value, 'min': low, 'max': high, 'about': about.record(),
+                                     'b': b.record()}})
         return name
 
     def _mate_name(self, kind, first, second, name):
@@ -834,10 +895,117 @@ def resolve(program, folder):
         component['path'] = path
         if not os.path.isfile(path) and os.path.normcase(path) not in built:
             missing.append({'component': component['name'], 'path': path})
+        if component.get('mesh'):
+            # H-08: the mesh the checks measure a graphics component by.
+            component['mesh_path'] = _absolute(component['mesh'], folder, component['name'])
+            if not os.path.isfile(component['mesh_path']):
+                missing.append({'component': component['name'], 'path': component['mesh_path'], 'what': 'mesh'})
     if missing:
         raise ProgramError('COMPONENT_FILE_NOT_FOUND', 'Files of components do not exist: ' +
                            ', '.join(item['component'] for item in missing[:8]), missing=missing[:32])
+    resolve_hinges(program)
     return program
+
+
+def _entity_geometry(entities, side):
+    """(kind, geometry in part mm) of a side record from the entities of a part draft, or None."""
+    name = side['name']
+    if side['entity'] == 'port':
+        plane, axis = entities.get(('plane', name + '_Plane')), entities.get(('axis', name + '_Axis'))
+        return plane, axis
+    if side['entity'] == 'plane':
+        return entities.get(('plane', name)) or entities.get(('plane', name + ' Plane')), None
+    return None, entities.get(('axis', name))
+
+
+def _turned(matrix, vector):
+    a = [float(v) for v in matrix]
+    return [sum(a[j * 3 + i] * float(vector[j]) for j in range(3)) for i in range(3)]
+
+
+def _signed(first, second, axis):
+    """Signed angle (degrees) about axis from vector first to second (both normal to axis)."""
+    cross = [first[1] * second[2] - first[2] * second[1], first[2] * second[0] - first[0] * second[2],
+             first[0] * second[1] - first[1] * second[0]]
+    return math.degrees(math.atan2(sum(c * d for c, d in zip(cross, axis)), sum(x * y for x, y in zip(first, second))))
+
+
+def resolve_hinges(program):
+    """H-12: every hinge_angle becomes an angle limit mate with a plane of b whose angle to a stays on one side of
+    0 and 180 degrees over the whole range (b's own plane, its other default planes or its port planes along the
+    hinge axis: their normals square to it). HINGE_RANGE when no plane of b keeps the range on one side; it names
+    the planes it tried with the range each would measure and the turn of a port plane that would do."""
+    components = {item['name']: item for item in program.get('components') or []}
+    for mate in program.get('mates') or []:
+        hinge = mate.get('hinge')
+        if not hinge or mate.get('resolved_hinge'):
+            continue
+        drafts = {}
+
+        def entities(component):
+            if component not in drafts:
+                found = draft_of(program, components[component])
+                drafts[component] = (found or {}).get('entities') or {
+                    ('plane', 'Front Plane'): {'normal': [0., 0., 1.]}, ('plane', 'Top Plane'): {'normal': [0., 1., 0.]},
+                    ('plane', 'Right Plane'): {'normal': [1., 0., 0.]}}
+            return drafts[component]
+        a, b, about = mate['a'], hinge['b'], hinge['about']
+        matrix = lambda name: components[name].get('matrix') or [1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0]
+        plane_a = _entity_geometry(entities(a['component']), a)[0]
+        axis_geometry = _entity_geometry(entities(about['component']), about)[1]
+        plane_b = _entity_geometry(entities(b['component']), b)[0]
+        if not plane_a or not axis_geometry or not plane_b:
+            raise ProgramError('HINGE_GEOMETRY', f"{mate['name']}: the planes and the axis of the hinge are not known "
+                               'before the build (a part without a program): use mate.angle', mate=mate['name'])
+        axis = _turned(matrix(about['component']), axis_geometry['direction'])
+        size = math.sqrt(sum(v * v for v in axis))
+        axis = [v / size for v in axis]
+        normal_a = _turned(matrix(a['component']), plane_a['normal'])
+        start = _signed(normal_a, _turned(matrix(b['component']), plane_b['normal']), axis)
+        candidates = [(b['name'], b['entity'], plane_b)]
+        for (kind, name), geometry in entities(b['component']).items():
+            if kind == 'plane' and name not in (b['name'], b['name'] + ' Plane', b['name'] + '_Plane'):
+                # A port's plane goes in as the plane <port>_Plane: as a port an angle mate takes its axis
+                # (INVALID_MATE 'angle does not take a plane and a axis', MCP check of 6.46.0rc58).
+                entity, label = 'plane', name
+                if entity == 'plane' and name.endswith(' Plane') and name[:-6] in ('Front', 'Top', 'Right'):
+                    label = name[:-6]          # the default planes as a program names them
+                candidates.append((label, entity, geometry))
+        chosen, tried = None, []
+        for label, entity, geometry in candidates:
+            normal = _turned(matrix(b['component']), geometry['normal'])
+            if abs(sum(x * y for x, y in zip(normal, axis))) > 1e-6:
+                continue                       # not turned by the hinge
+            offset = _signed(normal_a, normal, axis) - start
+            ends = [((t + offset + 180.) % 360.) - 180. for t in (hinge['min'], hinge['max'])]
+            ends = [e if abs(e) > 1e-9 else 0. for e in ends]
+            tried.append({'plane': label, 'offset_deg': round(offset, 3),
+                          'range_deg': [round(hinge['min'] + offset, 3), round(hinge['max'] + offset, 3)]})
+            low, high = min(ends), max(ends)
+            # One side of the mate: the range in (2, 178) or in (-178, -2), without wrapping.
+            wraps = high - low > hinge['max'] - hinge['min'] + 1e-6
+            if not wraps and (2. < low and high < 178. or -178. < low and high < -2.):
+                measured = sorted(abs(e) for e in ends)
+                value = abs(((hinge['value'] + offset + 180.) % 360.) - 180.)
+                chosen = {'b': {'component': b['component'], 'entity': entity, 'name': label}, 'value': value,
+                          'min': measured[0], 'max': measured[1], 'offset_deg': round(offset, 6)}
+                break
+        if chosen is None:
+            # MCP check of 6.46.0rc58: name what was tried and the turn that works (the range centred on 90).
+            turn = 90. - (hinge['min'] + hinge['max']) / 2.
+            seen = '; '.join(f"{item['plane']} {item['range_deg'][0]:g}..{item['range_deg'][1]:g}" for item in tried)
+            fits = hinge['max'] - hinge['min'] < 176.
+            raise ProgramError('HINGE_RANGE', f"{mate['name']}: the range {hinge['min']:g}..{hinge['max']:g} degrees "
+                               f"passes 0 or 180 against every plane of {b['component']} along the hinge axis "
+                               f"({seen or 'none'}); " + (
+                                   f"add a port to {b['component']} whose plane is turned {turn:g} degrees about the "
+                                   f"hinge axis from {b['name']} (its axis, the plane normal, square to the hinge "
+                                   f"axis): the mate then measures {hinge['min'] + turn:g}..{hinge['max'] + turn:g}"
+                                   if fits else 'a range of 176 degrees or more fits no angle mate: split it'),
+                               mate=mate['name'], tried=tried, **({'port_turn_deg': round(turn, 6)} if fits else {}))
+        mate.update(b=chosen['b'], value=round(chosen['value'], 9), min=round(chosen['min'], 9),
+                    max=round(chosen['max'], 9), resolved_hinge={'plane': chosen['b'], 'offset_deg': chosen['offset_deg'],
+                                                                 'signed': [hinge['min'], hinge['max']]})
 
 
 def part_of(program, path):
@@ -940,11 +1108,64 @@ def program_part_draft(part):
 
 
 def draft_of(program, component):
-    """The draft of a component: a part program from its program, any other file from what is beside it."""
+    """The draft of a component: a part program from its program, any other file from what is beside it; H-17: a
+    part without a program by its mesh (asm.part mesh=, the <part>.mesh.stl of import_file, or the tessellation the
+    last create or edit of an assembly kept of it)."""
     part = part_of(program, component.get('path'))
     if part is not None and part.get('text') is not None:
         return program_part_draft(part)
-    return component_draft(component.get('path') or '')
+    found = component_draft(component.get('path') or '')
+    if found is None and component.get('mesh_path'):
+        found = mesh_draft(component['mesh_path'])
+    return found
+
+
+def part_mesh_cache(path):
+    """(stl, json) where create and edit of an assembly keep the tessellation of a part without a program, by the full
+    path of the part."""
+    import hashlib
+    import os
+    folder = Path(os.environ.get('LOCALAPPDATA') or Path.home()) / 'SolidworksMCP' / 'part-meshes'
+    stem = hashlib.sha1(str(Path(path).resolve()).lower().encode('utf-8')).hexdigest()[:20]
+    return folder / f'{stem}.stl', folder / f'{stem}.json'
+
+
+def cached_part_mesh(path):
+    """The kept tessellation of a part while the part file is the one it was made from, else None."""
+    stl, facts = part_mesh_cache(path)
+    try:
+        stat, known = Path(path).stat(), json.loads(facts.read_text(encoding='utf-8'))
+    except (OSError, ValueError):
+        return None
+    if known.get('size') != stat.st_size or known.get('mtime_ns') != stat.st_mtime_ns or not stl.is_file():
+        return None
+    return stl
+
+
+_MESH_DRAFTS = {}
+
+
+def mesh_draft(mesh_path):
+    """{'box', 'entities', 'solid', 'solids', 'mesh'} of a part drawn by a mesh (solid when the mesh closes)."""
+    from .mesh_pairs import part_triangles, solid_of
+    try:
+        stat = Path(mesh_path).stat()
+    except OSError:
+        return None
+    key = (str(mesh_path).lower(), stat.st_size, stat.st_mtime_ns)
+    if key not in _MESH_DRAFTS:
+        try:
+            triangles = part_triangles(mesh_path)
+        except Exception:
+            return None
+        if triangles is None or not len(triangles):
+            return None
+        points = triangles.reshape(-1, 3)
+        _MESH_DRAFTS[key] = {'box': [*points.min(axis=0).tolist(), *points.max(axis=0).tolist()],
+                             'entities': {}, 'solid': solid_of(triangles), 'solids': 1, 'mesh': str(mesh_path)}
+        while len(_MESH_DRAFTS) > 64:
+            _MESH_DRAFTS.pop(next(iter(_MESH_DRAFTS)))
+    return _MESH_DRAFTS[key]
 
 
 def _union(solids):
@@ -961,7 +1182,14 @@ def component_draft(path, depth=0):
     if not isinstance(path, str) or not path:
         return None
     if path.lower().endswith('.sldprt'):
-        return _part_program(path)
+        found = _part_program(path)
+        if found is None:
+            # H-17: a part without a program is drawn by its mesh.
+            from .mesh_import import mesh_sidecar
+            sidecar = mesh_sidecar(path)
+            source = sidecar if sidecar.is_file() else cached_part_mesh(path)
+            found = mesh_draft(source) if source is not None else None
+        return found
     if depth > 8:
         return None
     record = read_assembly_record(path)
@@ -1180,7 +1408,7 @@ def motion_draft(program, check):
             if solid is None:
                 return None
             moving[component['name']] = (solid, component['matrix'])
-        elif solid is not None:
+        elif solid is not None and component['name'] not in set(check.get('exclude') or ()):
             static[component['name']] = solid.transform(affine(component['matrix']))
     margin = check['min_clearance_mm'] + GAP_SEARCH_MM
 
@@ -1215,12 +1443,18 @@ def draft(program):
     """Boxes of the components in assembly coordinates and the checks predicted from them: boxes, and where the
     parts have draft solids (manifold3d), the overlaps, clearances and motions measured on them."""
     from .body_relations import box_distance
-    boxes, warnings = {}, []
+    boxes, warnings, meshes = {}, [], {}
     for component in program['components']:
         found = draft_of(program, component)
+        if found is not None and found.get('mesh'):
+            # H-17: say which components the draft draws by a mesh (MCP check of 6.46.0rc58: the answer named only
+            # 'the part programs').
+            meshes[component['name']] = found['mesh']
         if found is None:
             warnings.append({'code': 'COMPONENT_GEOMETRY_UNKNOWN', 'component': component['name'],
-                             'message': 'The part has no shape program beside it: its box comes with create'})
+                             'message': 'The part has no shape program and no mesh beside it: its box comes with '
+                                        'create (create and edit keep its tessellation for the next analyze; '
+                                        "asm.part(..., mesh='file.stl') binds one now)"})
             continue
         if found.get('partial'):
             warnings.append({'code': 'COMPONENT_GEOMETRY_PARTIAL', 'component': component['name'],
@@ -1236,7 +1470,9 @@ def draft(program):
     for check in program['checks']:
         if check['kind'] == 'no_interference':
             ignored = {tuple(pair) for pair in check['ignore']}
-            touching = [[a, b] for i, a in enumerate(names) for b in names[i + 1:]
+            # H-03: components the check excludes take no part in it.
+            pool = [name for name in names if name not in set(check.get('exclude') or ())]
+            touching = [[a, b] for i, a in enumerate(pool) for b in pool[i + 1:]
                         if tuple(sorted((a, b))) not in ignored and box_distance(boxes[a], boxes[b]) == 0. and
                         all(min(boxes[a][k + 3], boxes[b][k + 3]) - max(boxes[a][k], boxes[b][k]) > 1e-6
                             for k in range(3))]
@@ -1270,7 +1506,8 @@ def draft(program):
             predicted.append({**check, 'method': 'measured by create'})
     answer = {'components': [{'name': c['name'], 'file': os.path.basename(c['path']), 'at': c['at'],
                               'rotate': c['rotate'], 'fixed': c['fixed'], **({'box_mm': boxes[c['name']]}
-                                                                             if c['name'] in boxes else {})}
+                                                                             if c['name'] in boxes else {}),
+                              **({'draft': 'mesh', 'mesh': meshes[c['name']]} if c['name'] in meshes else {})}
                              for c in program['components']],
               'checks': predicted, 'warnings': warnings}
     if program.get('mates'):
@@ -1286,36 +1523,160 @@ def parts_answer(actions):
              if key in item} for item in actions]
 
 
-def native_checks(automation, doc, program, names):
-    """The checks of the program measured on the built assembly; names maps program names to components."""
-    from .build_assembly import _pair_evidence, _placed_copies, component_interference
+def program_name(inverse, native):
+    """The program name of a component, nested ones too: 'sub-1/part-1' answers as '<sub>/part-1'."""
+    head, _, rest = str(native).partition('/')
+    name = inverse.get(head, head)
+    return f'{name}/{rest}' if rest else name
+
+
+def unmeasured_of(unmeasured, inverse, wanted=None):
+    """The entries of unmeasured_components (SolidWorks names) under program names; wanted: the program names of the
+    top-level components a check measures (None: all)."""
+    found = []
+    for item in unmeasured:
+        name = program_name(inverse, item['component'])
+        if wanted is None or name.split('/')[0] in wanted:
+            found.append({**item, 'component': name})
+    return found
+
+
+def program_meshes(program, names):
+    """H-08: {SolidWorks name: mesh file} of the components asm.part(..., mesh=) binds to a mesh."""
+    return {names[item['name']]: item['mesh_path'] for item in program.get('components') or []
+            if item.get('mesh_path') and item['name'] in names}
+
+
+def unmeasured_failure(item, unmeasured):
+    """A check that could not measure a component is not passed (H-08: a
+    graphics component with a mesh is measured by it)."""
+    from .build_assembly import failing_unmeasured, split_unmeasured
+    failing = failing_unmeasured(unmeasured)
+    rest, by_mesh = split_unmeasured(unmeasured)
+    if rest:
+        item['unmeasured'] = rest
+    if by_mesh and not item.get('mesh_components'):
+        item['measured_by_mesh'] = by_mesh
+    if failing:
+        item.update(passed=False, reason='UNMEASURED',
+                    hint='graphics_only: the part holds a mesh imported as graphics; no_bodies: no solid body loaded '
+                         '(missing files of a subassembly); lightweight: resolve it. The check cannot measure such a '
+                         'component: model the interfaces as solids, or leave it out with exclude=[...] and say so')
+    return item
+
+
+CHECKS_BUDGET_SEC = 180.       # H-07: what the checks of an assembly build may take by default
+
+
+def check_label(check):
+    """'clearance A-B', 'motion flip', 'no_interference': a check as progress and not_checked name it."""
+    if check.get('kind') == 'clearance':
+        return f"clearance {check.get('a')}-{check.get('b')}"
+    if check.get('kind') == 'motion':
+        return f"motion {check.get('joint')}"
+    return str(check.get('kind'))
+
+
+def native_checks(automation, doc, program, names, unmeasured=None, budget_sec=None):
+    """The checks of the program measured on the built assembly; names maps program names to components.
+
+    a check that cannot measure a component (a mesh imported as graphics, a
+    component without bodies, a lightweight one) is not passed: passed false, reason UNMEASURED, unmeasured names it.
+    The values it could not measure are no longer null-and-passed."""
+    from .build_assembly import _pair_evidence, _placed_copies, component_interference, unmeasured_components
     from .com_utils import com_get, typed
     inverse = {value: key for key, value in names.items()}
+    meshes = program_meshes(program, names)
+    if unmeasured is None:
+        masters = {names[program['master']]} if program.get('master') in names else set()
+        unmeasured = unmeasured_components(automation, doc, expected_empty=masters, meshes=meshes) \
+            if program['checks'] else []
+    with_mesh = {entry['component']: entry['mesh'] for entry in unmeasured if entry.get('mesh')}
     results = []
-    for check in program['checks']:
+    # Progress per check (and per position of a motion), and a time budget:
+    # a check the budget does not reach is skipped (reason BUDGET), a motion sweep it cuts short is partial.
+    deadline = time.monotonic() + (CHECKS_BUDGET_SEC if budget_sec is None else float(budget_sec))
+    runtime = getattr(automation, '_runtime', None)
+    for index, check in enumerate(program['checks']):
+        excluded = set(check.get('exclude') or ())
+        if time.monotonic() > deadline:
+            results.append({**check, 'passed': False, 'skipped': True, 'reason': 'BUDGET'})
+            continue
+        if runtime is not None:
+            try:
+                runtime.record_progress('checks', completed=index, total=len(program['checks']), unit='checks',
+                                        check=check_label(check))
+            except Exception:
+                pass
         if check['kind'] == 'no_interference':
-            found = component_interference(automation, doc, None, check['min_clearance_mm'], 400)
+            measured = None
+            if excluded:
+                measured = [native for name, native in names.items() if name not in excluded]
+            found = component_interference(automation, doc, measured, check['min_clearance_mm'], 400, meshes=meshes,
+                                           internal=bool(check.get('internal')))
             ignored = {tuple(pair) for pair in check['ignore']}
-            overlaps = [{**item, 'a': inverse.get(item['a'], item['a']), 'b': inverse.get(item['b'], item['b'])}
+            overlaps = [{**item, 'a': program_name(inverse, item['a']), 'b': program_name(inverse, item['b'])}
                         for item in found['overlaps']]
             overlaps = [item for item in overlaps if tuple(sorted((item['a'], item['b']))) not in ignored]
-            close = [{**item, 'a': inverse.get(item['a'], item['a']), 'b': inverse.get(item['b'], item['b'])}
+            close = [{**item, 'a': program_name(inverse, item['a']), 'b': program_name(inverse, item['b'])}
                      for item in found['too_close'] if check['min_clearance_mm'] > 0]
             close = [item for item in close if tuple(sorted((item['a'], item['b']))) not in ignored]
-            results.append({**check, 'overlaps': overlaps, 'too_close': close,
-                            'passed': not overlaps and not close and not found['unknown']})
+            item = {**check, 'overlaps': overlaps, 'too_close': close,
+                    'passed': not overlaps and not close and not found['unknown']}
+            if check.get('internal'):
+                # R-05: the pairs of bodies inside the multibody components, under program names.
+                inside = [{**entry, 'component': program_name(inverse, entry['component'])}
+                          for entry in found.get('internal_overlaps') or []]
+                near = [{**entry, 'component': program_name(inverse, entry['component'])}
+                        for entry in found.get('internal_too_close') or []]
+                item.update(internal_overlaps=inside, internal_too_close=near)
+                item['passed'] = item['passed'] and not inside and not near
+            if found['unknown']:
+                item['unknown'] = [{**entry, 'a': inverse.get(entry['a'], entry['a']),
+                                    'b': inverse.get(entry['b'], entry['b'])} for entry in found['unknown']]
+            results.append(unmeasured_failure(item, unmeasured_of(unmeasured, inverse,
+                                                                  {name for name in names if name not in excluded})))
         elif check['kind'] == 'clearance':
             component = lambda name: typed(typed(doc, 'IAssemblyDoc').GetComponentByName(names[name]), 'IComponent2')
-            volume, distance, points, errors = _pair_evidence(doc, _placed_copies(component(check['a'])),
-                                                              _placed_copies(component(check['b'])), 0.)
+            method = None
+            if names.get(check['a']) in with_mesh or names.get(check['b']) in with_mesh:
+                # H-08: a component imported as graphics is measured by its mesh.
+                from .mesh_pairs import component_item, pair_evidence
+                sides = [component_item(component(name), name, with_mesh.get(names[name]))
+                         for name in (check['a'], check['b'])]
+                volume, distance, points, errors = 0., None, None, []
+                if all(side is not None for side in sides):
+                    evidence = pair_evidence(sides[0], sides[1], check.get('min_mm') or 0.)
+                    volume = float(evidence.get('intersection_volume_mm3') or 0.) \
+                        if evidence['relation'] == 'OVERLAP' else 0.
+                    distance = None if evidence['relation'] == 'UNKNOWN' else evidence.get('clearance_mm')
+                    errors = [item.get('code') for item in evidence['errors']]
+                method = 'mesh'
+            else:
+                volume, distance, points, errors = _pair_evidence(doc, _placed_copies(component(check['a'])),
+                                                                  _placed_copies(component(check['b'])), 0.)
             value = 0. if volume > 0 else distance
-            passed = (None if value is None else volume == 0 and
+            passed = (value is not None and volume == 0 and
                       (check.get('min_mm') is None or value + 1e-3 >= check['min_mm']) and
                       (check.get('max_mm') is None or value - 1e-3 <= check['max_mm']))
-            results.append({**check, 'clearance_mm': None if value is None else round(value, 6),
-                            'overlap_mm3': round(volume, 6), 'passed': passed})
+            item = {**check, 'clearance_mm': None if value is None else round(value, 6),
+                    'overlap_mm3': round(volume, 6), 'passed': passed, **({'method': method} if method else {})}
+            if value is None:
+                # Nothing measured: never a pass (H-03). The components without bodies are named, or the errors of
+                # the measurement when both had bodies.
+                item.update(reason='UNMEASURED', **({'errors': [e for e in errors if e][:3]} if errors else {}))
+                failing = unmeasured_of(unmeasured, inverse, {check['a'], check['b']})
+                item['unmeasured'] = failing or [{'component': f"{check['a']}, {check['b']}",
+                                                  'reason': 'measurement_failed'}]
+            results.append(item)
         elif check['kind'] == 'motion':
-            results.append(check_answer(check, native_motion(automation, doc, program, names, check)))
+            item = check_answer(check, native_motion(automation, doc, program, names, check, deadline=deadline,
+                                                     meshes=meshes))
+            if item.get('passed') is None:
+                # The sweep could not run (no bodies, no axis): not a pass (H-03).
+                item['passed'] = False
+            static = {name for name in names if name not in excluded}
+            results.append(unmeasured_failure(item, unmeasured_of(unmeasured, inverse, static)))
         elif check['kind'] == 'mass':
             mass = typed(com_get(com_get(doc, 'Extension'), 'CreateMassProperty2'), 'IMassProperty2')
             kg = float(com_get(mass, 'Mass'))
@@ -1405,12 +1766,50 @@ def compare_checks(before, after):
                else {})}
 
 
-def native_motion(automation, doc, program, names, check):
+def joint_away(program, joint, names, moving):
+    """[{component, moved_mm, angle_deg}] of the moving components of a joint farther than 0.01 mm or 0.01 degree from
+    the start pose (at, rotate) of the program (H-11)."""
+    from .assembly_reading import transform_array
+    from .assembly_transforms import difference
+    by_name = {item['name']: item for item in program.get('components') or []}
+    away = []
+    for name, item in zip(joint['moving'], moving):
+        start = (by_name.get(name) or {}).get('matrix')
+        if item is None or not start:
+            continue
+        try:
+            change = difference(start, transform_array(item))
+        except Exception:
+            continue
+        if change['moved_mm'] > .01 or change['turned_deg'] > .01:
+            away.append({'component': name, 'moved_mm': round(change['moved_mm'], 4),
+                         'angle_deg': round(change['turned_deg'], 4)})
+    return away
+
+
+def joint_offset(start, current, kind, direction):
+    """Where a moving component stands on its joint, from the start pose of the program: the signed turn about direction
+    (degrees) or the travel along it (mm) from the placement start (ArrayData) to current."""
+    import numpy as np
+    a, b = np.asarray(start, float), np.asarray(current, float)
+    d = np.asarray(direction, float) / np.linalg.norm(direction)
+    if kind == 'slide':
+        return float(np.dot(b[9:12] - a[9:12], d) * 1000.)
+    first, second = a[:9].reshape(3, 3).T, b[:9].reshape(3, 3).T      # columns: the images of the part axes
+    relative = second @ first.T
+    sine = .5 * np.dot([relative[2, 1] - relative[1, 2], relative[0, 2] - relative[2, 0],
+                        relative[1, 0] - relative[0, 1]], d)
+    cosine = (np.trace(relative) - 1.) / 2.
+    return float(np.degrees(np.arctan2(sine, cosine)))
+
+
+def native_motion(automation, doc, program, names, check, deadline=None, meshes=None):
     """A motion check on the built assembly (assembly_motion.native_sweep): the joint axis read from the built
     components, the moving components swept against the others, names answered as the program's."""
     from .assembly_mates import entity_geometry
     from .assembly_motion import native_sweep
     from .build_assembly import find_component
+    from .com_utils import com_get
     from .motion_rules import MotionError, unit
     joint = next(item for item in program.get('joints') or [] if item['name'] == check['joint'])
     inverse = {value: key for key, value in names.items()}
@@ -1426,14 +1825,45 @@ def native_motion(automation, doc, program, names, check):
         else:
             point, direction = joint['point'], unit(joint['direction'])
         moving = [find_component(doc, names[name]) for name in joint['moving']]
+        # The positions are turns from the pose the moving components are
+        # in; one that stands away from the start pose of the program is named (JOINT_NOT_AT_START).
+        away = joint_away(program, joint, names, moving)
+        # H-11: position 0 is the start pose of the program; a component standing elsewhere on its joint starts the
+        # sweep from where it stands (start_position).
+        start_position = 0.
+        start = next((item.get('matrix') for item in program.get('components') or []
+                      if item['name'] == joint['moving'][0]), None)
+        if start and moving and moving[0] is not None:
+            from .assembly_reading import transform_array
+            start_position = joint_offset(start, transform_array(moving[0]), joint['kind'], direction)
+        static = None
+        excluded = {names[name] for name in check.get('exclude') or () if name in names}
+        if excluded:
+            # H-03: components the check excludes are not swept against.
+            from .assembly_reading import components as tree_components
+            skip = excluded | {names[name] for name in joint['moving']}
+            static = [item for item in tree_components(automation, doc)
+                      if str(com_get(item, 'Name2', default='') or '') not in skip]
+        # H-07: progress per position, the budget of the checks, and no sweep from a pose that already overlaps.
         found = native_sweep(automation, doc, moving, point, direction, joint['kind'], check['positions'],
                              check['min_clearance_mm'], [tuple(names.get(name, name) for name in pair)
-                                                         for pair in check['ignore']])
+                                                         for pair in check['ignore']], static=static,
+                             deadline=deadline, label=check_label(check), start_check=True, meshes=meshes,
+                             start_position=start_position)
     except MotionError as exc:
-        return {'passed': None, 'reason': exc.code, 'message': str(exc)}
+        # H-03: a sweep that could not run is not a pass.
+        return {'passed': False, 'reason': exc.code, 'message': str(exc)}
+    if away:
+        found['joint_not_at_start'] = away
+        found['start_angle_measured' if joint['kind'] == 'turn' else 'start_travel_measured'] = round(start_position, 4)
+        found['warning'] = {'code': 'JOINT_NOT_AT_START', 'message': (
+            f"the moving components stand {start_position:.2f} {'degrees' if joint['kind'] == 'turn' else 'mm'} "
+            'from the start pose of the program; the positions are counted from the start pose (0)')}
     rename = lambda pairs: [{**pair, 'a': inverse.get(pair['a'], pair['a']), 'b': inverse.get(pair['b'], pair['b'])}
                             for pair in pairs]
     found.pop('positions', None)            # the program answers the summary (motion_rules.check_answer)
+    # H-03: native_checks names what the sweep could not measure under program names (unmeasured).
+    found.pop('unmeasured_components', None)
     if found.get('first_contact'):
         found['first_contact']['pairs'] = rename(found['first_contact']['pairs'])
     if found.get('closest') and 'a' in found['closest']:
@@ -1442,6 +1872,8 @@ def native_motion(automation, doc, program, names, check):
         found['contacts']['pairs'] = rename(found['contacts']['pairs'])
     found['moving'] = [inverse.get(name, name) for name in found['moving']]
     found['static'] = [inverse.get(name, name) for name in found['static']]
+    if found.get('mesh_components'):
+        found['mesh_components'] = [program_name(inverse, name) for name in found['mesh_components']]
     return found
 
 
@@ -1541,7 +1973,7 @@ def part_actions(program, old=None, mode='create'):
 def plan_edit(old, new, actions=None):
     """The native actions that turn the recorded program old into new: components to remove, add, move, fix or
     release (a component whose file changed is removed and added); with mates on either side also mates_remove
-    (gone, changed or tied to a component removed or added again) and mates_add. AS6: with part programs on either
+    (gone, changed or tied to a component removed, added again or moved) and mates_add. AS6: with part programs on either
     side parts_build and parts_rebuild (from actions, see part_actions, or else from the program texts and
     parameters), and parameters {name: [before, after]} for the assembly parameters that changed."""
     from .assembly_transforms import same_placement
@@ -1585,8 +2017,11 @@ def plan_edit(old, new, actions=None):
     old_mates = {mate['name']: mate for mate in old.get('mates') or []}
     new_mates = {mate['name']: mate for mate in new.get('mates') or []}
     if old_mates or new_mates:
-        changed = set(plan['remove']) | set(plan['add'])
-        touches = lambda mate: mate['a']['component'] in changed or mate['b']['component'] in changed
+        # The mates of a moved component are made again after the move.
+        # A lock kept from before held the old relative pose: the solver put the component back and applied the shift
+        # a second time, in the turned axes of its partner (the AMS 18 mm into the printer).
+        changed = set(plan['remove']) | set(plan['add']) | set(plan['move'])
+        touches = lambda mate: any(side in mate and mate[side]['component'] in changed for side in ('a', 'a2', 'b', 'b2'))
         plan['mates_remove'] = [name for name, mate in old_mates.items()
                                 if name not in new_mates or new_mates[name] != mate or touches(mate)]
         plan['mates_add'] = [name for name in new_mates if name not in old_mates or name in plan['mates_remove']]

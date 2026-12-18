@@ -698,6 +698,40 @@ PYTHON_CHECKPOINT = {"type": "boolean", "default": False,
 # Tool Definitions
 # ============================================================================
 
+# The schema used to add document_path to every mutating tool with "without
+# them (idempotency_key, plan_id) it is not used and the tool works on the active document": agents passed it,
+# and close_document, save_document and export_file then worked on another document (a part saved under the path
+# of an assembly, the wrong part closed). The argument now always works: the server activates the document before
+# the tool runs and refuses the call when it did not become active (_activate_document_path); close_document
+# closes the document of that path without activating it.
+# Tools that make, open or restart documents name no existing target: they take no document_path.
+DOCUMENT_TARGETLESS_TOOLS = {"open_document", "create_new_part", "create_new_assembly", "import_file",
+                             "restart_solidworks", "recover_environment", "restore_checkpoint"}
+# Read-only document tools that take document_path from the server too (they are not in MUTATING_TOOLS).
+SERVER_TARGETED_READS = {"get_document_info"}
+# A receipt of close_document would read the closed document again (and so open it): no idempotency_key.
+UNKEYED_DOCUMENT_TOOLS = {"close_document"}
+# Filled by _all_tools: the tools whose document_path the server serves.
+SERVER_TARGETED_TOOLS = set()
+# Tools addressed by document_path that leave the active document as they found it.
+DOCUMENT_PATH_RESTORES = {"save_document", "export_file", "get_document_info", "export_bundle"}
+DOCUMENT_PATH_GENERIC = ("Absolute path of the saved document the call works on: the server opens or activates it "
+                         "first and refuses the call (DOCUMENT_MISMATCH, nothing done) when it does not become the "
+                         "active document. Omitted: the active document. Required with idempotency_key or plan_id")
+DOCUMENT_PATH_DESCRIPTION = {
+    "close_document": "Absolute path of the open document to close; it is not activated, and the active document "
+                      "stays active unless it is this one. A path that is not open is refused (DOCUMENT_NOT_OPEN, "
+                      "nothing closed). Omitted: the active document",
+    "save_document": "Absolute path of the open document to save in place; the server activates it first and gives "
+                     "the active document back afterwards. With filepath: this document is saved as filepath. "
+                     "Omitted: the active document",
+    "export_file": "Absolute path of the saved document to export; the server opens or activates it first and gives "
+                   "the active document back afterwards. Omitted: the active document",
+    "get_document_info": "Absolute path of the document to describe; the server opens or activates it first and gives "
+                         "the active document back afterwards. Omitted: the active document",
+}
+
+
 def _all_tools() -> list[Tool]:
     """List all available SolidWorks tools"""
     tools = [
@@ -749,18 +783,21 @@ def _all_tools() -> list[Tool]:
         ),
         Tool(
             name="save_document",
-            description='Save the active document, optionally to an explicit path.',
+            description='Save the active document, or the open document of document_path, in place; filepath saves it '
+                        'as a copy (Save As). A filepath with the extension of another document type (a part as '
+                        '.SLDASM) or the file of another open document is refused (INVALID_TARGET, nothing saved). '
+                        'The answer names the document saved.',
             inputSchema={
                 "type": "object",
                 "properties": {
-                    "filepath": {"type": "string", "description": "Path to save (optional for Save As)"}
+                    "filepath": {"type": "string", "description": "Save As path (optional): a copy under this name"}
                 },
                 "required": []
             }
         ),
         Tool(
             name="close_document",
-            description='Close the active document; save=false discards unsaved changes. Reopen the saved file only when an intentional rollback is needed.',
+            description='Close the active document, or the open document of document_path (found by its path, not activated); save=false discards unsaved changes. The answer names the document closed and whether it had unsaved changes (was_dirty). Reopen the saved file only when an intentional rollback is needed.',
             inputSchema={
                 "type": "object",
                 "properties": {
@@ -771,7 +808,7 @@ def _all_tools() -> list[Tool]:
         ),
         Tool(
             name="get_document_info",
-            description='Read the active document title, type, path and feature/body counts. Use get_model_context for shape-program parameters and revision.',
+            description='Read the title, type, path and feature/body counts of the active document (or of document_path). Use get_model_context for shape-program parameters and revision.',
             inputSchema={"type": "object", "properties": {}, "required": []}
         ),
         Tool(
@@ -1214,9 +1251,9 @@ def _all_tools() -> list[Tool]:
         ),
         Tool(
             name="export_file",
-            description="Export the active document by extension: STEP, STL, "
-                        "IGES, Parasolid (x_t, x_b), 3MF, SAT, WRL, PLY and others; "
-                        "a shape model is delivered with export_model (checked SLDPRT, STEP, STL).",
+            description="Export the active document, or the document of document_path, by extension: STEP, STL, "
+                        "IGES, Parasolid (x_t, x_b), 3MF, SAT, WRL, PLY and others; the answer names the document "
+                        "exported. A shape model is delivered with export_model (checked SLDPRT, STEP, STL).",
             inputSchema={
                 "type": "object",
                 "properties": {
@@ -1722,12 +1759,23 @@ def _all_tools() -> list[Tool]:
                 "description":"How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result."}
         if tool.name in IMAGE_TOOLS:
             tool.inputSchema.setdefault("properties", {})["return_images"] = dict(RETURN_IMAGES)
-        if tool.name in MUTATING_TOOLS and tool.name not in {"observe_model", "export_model"}:
+        if tool.name in MUTATING_TOOLS and tool.name not in {"observe_model", "export_model"} | DOCUMENT_TARGETLESS_TOOLS:
             props = tool.inputSchema.setdefault("properties", {})
-            props.setdefault("idempotency_key", {"type":"string", "minLength":1, "maxLength":256,
-                "description":"Durable request identity; shape mutations derive it from document, starting revision and payload when omitted. An identical request is answered from its receipt (request_receipt.replayed) instead of running twice. It runs again when nothing would be duplicated: a create that left no file, or the same edit after mode=revert. An identical edit that FAILED is not run again: pass a new key to repeat it."})
-            props.setdefault("document_path", {"type":"string", "description":"Saved part the request is keyed to: required with idempotency_key or plan_id, which activate it first; without them it is not used and the tool works on the active document"})
-            props.setdefault("expected_revision", {"type":"string", "description":"Starting revision from get_model_context; required with idempotency_key or plan_id"})
+            if tool.name not in UNKEYED_DOCUMENT_TOOLS:
+                props.setdefault("idempotency_key", {"type":"string", "minLength":1, "maxLength":256,
+                    "description":"Durable request identity; shape mutations derive it from document, starting revision and payload (with the text of code_path) when omitted. An identical request is answered from its receipt (request_receipt.replayed) instead of running twice. It runs again when nothing would be duplicated: a create that left no file, or the same edit after mode=revert. An identical edit that FAILED is not run again: pass a new key to repeat it."})
+            if "document_path" not in props:
+                # The server activates this document before the tool runs
+                # (_activate_document_path); the argument always works, with or without idempotency_key.
+                SERVER_TARGETED_TOOLS.add(tool.name)
+                props["document_path"] = {"type":"string", "description":DOCUMENT_PATH_DESCRIPTION.get(tool.name, DOCUMENT_PATH_GENERIC)}
+            if tool.name not in UNKEYED_DOCUMENT_TOOLS:
+                props.setdefault("expected_revision", {"type":"string", "description":"Starting revision from get_model_context; required with idempotency_key or plan_id"})
+        elif tool.name in SERVER_TARGETED_READS:
+            # H-01: read-only document tools take document_path as well; the server activates it, then restores.
+            SERVER_TARGETED_TOOLS.add(tool.name)
+            tool.inputSchema.setdefault("properties", {}).setdefault(
+                "document_path", {"type":"string", "description":DOCUMENT_PATH_DESCRIPTION.get(tool.name, DOCUMENT_PATH_GENERIC)})
     from .tool_lifecycle import annotate_lifecycle
     return sorted(annotate_lifecycle(result), key=lambda tool: tool.name not in SHAPE_TOOL_NAMES)
 
@@ -1986,8 +2034,11 @@ def _is_com_free(name: str, arguments: dict) -> bool:
         # Only a render with the model beside the reference reads native bodies.
         return not (arguments or {}).get('document_path')
     if name == 'probe_model':
-        # The draft of the program is probed without SolidWorks; the built part needs native rays.
-        return (arguments or {}).get('source', 'native') == 'draft'
+        # The draft of the program is probed without SolidWorks; the built part needs native rays (H-23: rays with
+        # source 'draft' and no code are native rays on document_path).
+        arguments = arguments or {}
+        return arguments.get('source', 'native') == 'draft' and not (
+            arguments.get('mode') == 'rays' and arguments.get('code') is None)
     if name == 'present_model':
         # stop only flags the running turn, which holds the STA until it sees the flag.
         return (arguments or {}).get('action') == 'stop'
@@ -3417,6 +3468,41 @@ RESTORE_ACTIVE_TOOLS = {'get_model_context', 'observe_model', 'inspect_model', '
                         'section_reference', 'probe_reference', 'probe_model', 'export_model'}
 
 
+def _server_targeted(name):
+    """Whether the server serves document_path of this tool (H-01): filled when the tool schemas are built."""
+    if not SERVER_TARGETED_TOOLS:
+        _all_tools()
+    return name in SERVER_TARGETED_TOOLS
+
+
+def _activate_document_path(name, arguments):
+    """The document of document_path becomes active before the tool runs.
+
+    None when the call may go on; otherwise a refusal, and nothing was done: an invalid path, a document that cannot
+    be opened, or one that did not become active (DOCUMENT_MISMATCH). Tools that read document_path themselves are
+    not served here; close_document closes the document of its path without activating it.
+    """
+    path = (arguments or {}).get('document_path')
+    if path is None or name == 'close_document' or not _server_targeted(name):
+        return None
+    from .automation.shape_observation import activate_target, canonical_path
+    from .shape_program import ProgramError
+    if not isinstance(path, str) or not path.strip() or not Path(path).is_absolute():
+        return sw_automation._error('INVALID_PATH', 'document_path must be the absolute path of a saved document; '
+                                    'nothing was done', details={'argument': 'document_path', 'document_path': path})
+    try:
+        activate_target(sw_automation, path)
+    except ProgramError as exc:
+        return sw_automation._error(exc.code, f'{exc}; nothing was done',
+                                    details={'document_path': path, **(exc.details or {})})
+    active, _ = sw_automation.get_active_doc()
+    active_path = str(sw_automation._get_doc_path(active) or '') if active is not None else ''
+    if not active_path or canonical_path(active_path) != canonical_path(path):
+        return sw_automation._error('DOCUMENT_MISMATCH', 'document_path did not become the active document; nothing '
+                                    'was done', details={'document_path': path, 'active_document': active_path or None})
+    return None
+
+
 def _restore_previous_active(result):
     from .automation.shape_observation import restore_previous_active
     restored = restore_previous_active(sw_automation)
@@ -3424,6 +3510,62 @@ def _restore_previous_active(result):
         data = result.setdefault('data', {})
         if isinstance(data, dict):
             data.update(restored)
+
+
+_LAST_SEEN = {'state': None}
+FOREIGN_DOCUMENTS_LIMIT = 64
+
+
+def _solidworks_state():
+    """What another client would change between two calls of this server:
+    the SolidWorks process, the open documents and the save time of their files. None when it cannot be read."""
+    app = getattr(sw_automation, '_sw_app', None)
+    if app is None:
+        return None
+    try:
+        from .automation.com_utils import com_get
+        from .automation.session_identity import solidworks_processes
+        pids = sorted(int(item['pid']) for item in solidworks_processes())
+        names = []
+        for doc in list(com_get(app, 'GetDocuments', default=None) or [])[:FOREIGN_DOCUMENTS_LIMIT]:
+            path = str(com_get(doc, 'GetPathName', default='') or '')
+            names.append(path or 'unsaved: ' + str(com_get(doc, 'GetTitle', default='') or ''))
+        stamps = {}
+        for path in names:
+            if not path.startswith('unsaved: '):
+                try:
+                    stamps[path] = os.stat(path).st_mtime_ns
+                except OSError:
+                    pass
+        return {'pids': pids, 'documents': sorted(names), 'stamps': stamps}
+    except Exception:
+        return None
+
+
+def foreign_activity(before, now):
+    """What changed in SolidWorks between the end of the last call of this server and this one: another client or the
+    user (17.12: the last call before the agent worked on another project, 23 documents open; 18.12: SolidWorks was
+    restarted between two calls). None when nothing did, or when either state is unknown."""
+    if not before or not now:
+        return None
+    found = {}
+    if before['pids'] and now['pids'] and before['pids'] != now['pids']:
+        found['solidworks_restarted'] = True
+    opened = sorted(set(now['documents']) - set(before['documents']))
+    closed = sorted(set(before['documents']) - set(now['documents']))
+    saved = sorted(path for path, stamp in now['stamps'].items()
+                   if path in before['stamps'] and before['stamps'][path] != stamp)
+    if opened and not found.get('solidworks_restarted'):
+        found['documents_opened'] = opened[:12]
+    if closed and not found.get('solidworks_restarted'):
+        found['documents_closed'] = closed[:12]
+    if saved:
+        found['files_saved'] = saved[:12]
+    if not found:
+        return None
+    found['advice'] = ('another client or the user changed SolidWorks since the last call of this server: read '
+                       'get_model_context again before an edit; for long work take a session_lease')
+    return found
 
 
 def _execute_cad_request(name, arguments):
@@ -3435,8 +3577,16 @@ def _execute_cad_request(name, arguments):
     # keyed mutations) runs before _call_tool_direct: what it closes is reported with this answer.
     _take_closed_dialogs()
     _note_open_documents()
+    # H-25: changes made in SolidWorks by someone else since the last call of this server.
+    foreign = foreign_activity(_LAST_SEEN['state'], _solidworks_state()) if _LAST_SEEN['state'] else None
     result = execute_request(sw_automation, name, arguments,
                              lambda: _call_tool_direct(name, native_args))
+    running = isinstance(result, dict) and isinstance(result.get('data'), dict) and \
+        result['data'].get('status') == 'RUNNING'
+    # A call still running changes SolidWorks on its own: the next call compares nothing.
+    _LAST_SEEN['state'] = None if running else _solidworks_state()
+    if foreign and isinstance(result, dict) and isinstance(result.get('data'), dict):
+        result['data']['foreign_activity'] = foreign
     activated = getattr(sw_automation, '_target_activated', None)
     if activated is not None and isinstance(result, dict) and isinstance(result.get('data'), dict):
         # Tools addressed by document_path report whether they switched the active document.
@@ -3509,6 +3659,11 @@ def _call_tool_direct(name: str, arguments: dict):
                      sw_automation.ui_preflight(name, arguments, mutating=True))
         if preflight is not None:
             return preflight
+        # The document of document_path is active before anything else
+        # reads the active document (the assembly gate below included); a refusal leaves everything as it was.
+        refused = _activate_document_path(name, arguments)
+        if refused is not None:
+            return refused
         # A tool for the bodies, sketches or features of a part is refused
         # with ASSEMBLY_NOT_SUPPORTED while an assembly is active, before it reads or changes anything.
         refusal = assembly_gate(sw_automation, name, arguments)
@@ -3584,7 +3739,9 @@ def _call_tool_direct(name: str, arguments: dict):
             _warn_new_problems_on_save(result)
 
         elif name == "close_document":
-            result = sw_automation.close_document(arguments.get("save", False))
+            # H-01: the document of document_path, found by its path; the active one without it.
+            result = sw_automation.close_document(arguments.get("save", False),
+                                                  document_path=arguments.get("document_path"))
 
         elif name == "get_document_info":
             result = sw_automation.get_document_info()
@@ -4068,7 +4225,8 @@ def _call_tool_direct(name: str, arguments: dict):
             if snap.get("solid_body_count", 0) > 0:
                 import time as _time
                 sw_automation._runtime.last_saved_body_at = _time.time()
-        if name in RESTORE_ACTIVE_TOOLS:
+        if name in RESTORE_ACTIVE_TOOLS or (name in DOCUMENT_PATH_RESTORES and (arguments or {}).get("document_path")):
+            # H-01: save_document, export_file and get_document_info of another document give the active one back.
             _restore_previous_active(result)
         result = sw_automation.ui_postflight(
             name, result, mutating=mutating)

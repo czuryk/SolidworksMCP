@@ -21,7 +21,7 @@ import time
 from pathlib import Path
 
 from ..shape_program import ProgramError
-from .com_utils import com_get, detect_modal_dialog, is_rpc_disconnect, typed
+from .com_utils import com_get, detect_modal_dialog, is_rpc_disconnect, read_scope, typed
 
 FORMATS = {'.step': 'step', '.stp': 'step', '.igs': 'iges', '.iges': 'iges', '.x_t': 'parasolid', '.x_b': 'parasolid'}
 MESHES = {'.stl', '.obj', '.3mf', '.ply', '.wrl', '.vrml', '.off'}
@@ -169,8 +169,9 @@ def import_neutral(automation, path, interconnect=False, save_as=None):
     source, kind = check_source(path)
     if save_as is not None:
         if not isinstance(save_as, str) or not Path(save_as).is_absolute() or \
-                Path(save_as).suffix.lower() != '.sldprt':
-            raise ProgramError('INVALID_PATH', 'save_as is a new absolute .SLDPRT path')
+                Path(save_as).suffix.lower() not in ('.sldprt', '.sldasm'):
+            raise ProgramError('INVALID_PATH', 'save_as is a new absolute .SLDPRT path (.SLDASM for a STEP that holds an '
+                               'assembly)')
         if Path(save_as).exists():
             raise ProgramError('OUTPUT_EXISTS', 'save_as names an existing file: give a new path', path=save_as)
     if not isinstance(interconnect, bool):
@@ -203,6 +204,10 @@ def import_neutral(automation, path, interconnect=False, save_as=None):
             raise
         title = None
     try:
+        if int(com_get(doc, 'GetType', default=1) or 1) == 2:
+            # A STEP of an assembly opens as an assembly.
+            return _describe_assembly_import(automation, doc, source, kind, seconds, errors, options, restored, watch,
+                                             save_as)
         return _describe_import(automation, doc, source, kind, seconds, errors, interconnect, options, restored, watch,
                                 save_as)
     except ProgramError:
@@ -216,6 +221,95 @@ def import_neutral(automation, path, interconnect=False, save_as=None):
                            f'saving it failed: {type(exc).__name__}: {exc}'[:400], path=str(source),
                            document={'title': title, 'open': True}, stage='describe',
                            hint='the imported part is open: save_document keeps it, close_document drops it') from exc
+
+
+def _describe_assembly_import(automation, doc, source, kind, seconds, errors, options, restored, watch, save_as):
+    """The answer of import_neutral when the file held an assembly (describing
+    it as a part failed with 'Invalid number of parameters'): its components and parts; save_as (.SLDASM) saves the
+    assembly with the parts it references beside it."""
+    from .assembly_reading import components
+    with read_scope(automation):
+        items = components(automation, doc, recursive=True)
+        rows = [{'component': str(com_get(item, 'Name2', default='') or ''),
+                 'file': str(com_get(item, 'GetPathName', default='') or '')} for item in items[:400]]
+    answer = {'document': {'title': str(com_get(doc, 'GetTitle')), 'path': str(com_get(doc, 'GetPathName') or ''),
+                           'type': 'assembly'},
+              'source': str(source), 'format': kind, 'seconds': seconds, 'errors': errors, 'options_set': options,
+              'options_restored': not (restored or {}).get('failed'), 'kind': 'assembly',
+              'components': rows[:200], 'component_count': len(items),
+              'parts': sorted({row['file'] for row in rows if row['file'].lower().endswith('.sldprt')})[:200]}
+    if watch.seen:
+        answer['dialogs_seen'] = watch.seen
+    if watch.closed:
+        answer['dialogs_closed'] = watch.closed
+    if save_as is not None:
+        target = Path(save_as)
+        if target.suffix.lower() != '.sldasm':
+            target = target.with_suffix('.SLDASM')
+            answer['save_as_changed'] = 'the file holds an assembly: saved as .SLDASM'
+        if target.exists():
+            raise ProgramError('OUTPUT_EXISTS', 'save_as names an existing file: give a new path', path=str(target))
+        # SolidWorks makes no folder: a save_as into a new folder failed for the assembly and every part (MCP check
+        # of 6.46.0rc58).
+        target.parent.mkdir(parents=True, exist_ok=True)
+        import win32com.client
+        import win32com.client.dynamic
+        import pythoncom
+        error = win32com.client.VARIANT(pythoncom.VT_BYREF | pythoncom.VT_I4, 0)
+        warning = win32com.client.VARIANT(pythoncom.VT_BYREF | pythoncom.VT_I4, 0)
+        empty = win32com.client.VARIANT(pythoncom.VT_DISPATCH, None)
+        # The parts of an imported assembly are new documents SolidWorks names in its last folder (a live probe put
+        # them in the folder of another project): each is saved beside the assembly first, under its own name, so
+        # the assembly refers to them there. Late bound, as save_document does (the typed SaveAs3 returns its out
+        # arguments instead of taking them).
+        moved, seen = [], set()
+        with read_scope(automation):
+            models = [com_get(item, 'GetModelDoc2', default=None) for item in components(automation, doc,
+                                                                                        recursive=True)]
+        for model in models:
+            if model is None:
+                continue
+            current = str(com_get(model, 'GetPathName', default='') or '')
+            name = Path(current).name if current else str(com_get(model, 'GetTitle', default='') or '')
+            if not name or name.lower() in seen:
+                continue
+            seen.add(name.lower())
+            if not name.lower().endswith(('.sldprt', '.sldasm')):
+                name += '.SLDPRT'
+            place = target.parent / name
+            if place.exists():
+                raise ProgramError('OUTPUT_EXISTS', f'{place} exists: save the import into a new folder',
+                                   path=str(place))
+            part_error = win32com.client.VARIANT(pythoncom.VT_BYREF | pythoncom.VT_I4, 0)
+            part_warning = win32com.client.VARIANT(pythoncom.VT_BYREF | pythoncom.VT_I4, 0)
+            saved_part = win32com.client.dynamic.Dispatch(model._oleobj_).Extension.SaveAs(
+                str(place), 0, 1, empty, part_error, part_warning)
+            moved.append({'from': current, 'path': str(place), 'success': bool(saved_part) and place.is_file()})
+        extension = win32com.client.dynamic.Dispatch(typed(doc, 'IModelDoc2')._oleobj_).Extension
+        done = extension.SaveAs(str(target), 0, 1, empty, error, warning)
+        with read_scope(automation):
+            parts = sorted({str(com_get(item, 'GetPathName', default='') or '')
+                            for item in components(automation, doc, recursive=True)})
+        def number(value):
+            while hasattr(value, 'value'):
+                value = value.value
+            try:
+                return int(value or 0)
+            except (TypeError, ValueError):
+                return None
+        answer['saved'] = {'path': str(target), 'success': bool(done) and target.is_file(), 'parts_saved': moved,
+                           'error': number(error), 'warning': number(warning),
+                           'parts': [{'path': path, 'on_disk': Path(path).is_file()} for path in parts[:200]
+                                     if path.lower().endswith('.sldprt')]}
+        answer['document'] = {'title': str(com_get(doc, 'GetTitle')), 'path': str(com_get(doc, 'GetPathName') or ''),
+                              'type': 'assembly'}
+        answer['parts'] = [item['path'] for item in answer['saved']['parts']]
+        # The components name the files they refer to now, not the names SolidWorks first gave the parts in its last
+        # folder (MCP check of 6.46.0rc58).
+        now = {item['from'].lower(): item['path'] for item in moved if item.get('success') and item.get('from')}
+        for item in answer.get('components') or []:
+            item['file'] = now.get(str(item.get('file') or '').lower(), item.get('file'))
+    return answer
 
 
 def _describe_import(automation, doc, source, kind, seconds, errors, interconnect, options, restored, watch, save_as):
@@ -248,12 +342,30 @@ def _describe_import(automation, doc, source, kind, seconds, errors, interconnec
 class NeutralImportOperations:
     """import_file (expert tool)."""
 
-    def import_file(self, path, interconnect=False, save_as=None):
+    def import_file(self, path, interconnect=False, save_as=None, body=None, units=None):
+        from .mesh_import import MESH_FORMATS, import_mesh
+        mesh = isinstance(path, str) and Path(path).suffix.lower() in MESH_FORMATS
         try:
+            if mesh and interconnect:
+                raise ProgramError('INVALID_ARGUMENT', 'interconnect is for STEP and IGES files, not for a mesh',
+                                   argument='interconnect')
+            if not mesh and (body is not None or units is not None):
+                raise ProgramError('INVALID_ARGUMENT', 'body and units are for a mesh (STL, 3MF, OBJ, PLY)',
+                                   argument='body' if body is not None else 'units')
             if not self.is_connected:
                 connected = self.connect()
                 if not connected.get('success'):
                     return connected
+            if mesh:
+                # A mesh is cleaned and imported silently.
+                data = import_mesh(self, path, body, units, save_as)
+                cleaning = data['cleaning']
+                message = (f"Imported {data['format']} as {data['document']['title']}: "
+                           + ', '.join(f'{count} {label} bod{"y" if count == 1 else "ies"}'
+                                       for label, count in data['bodies'].items())
+                           + f"; {cleaning['facets_out']} facets"
+                           + ('' if cleaning['watertight'] else ', open mesh'))
+                return self._result(True, message, data=data)
             data = import_neutral(self, path, interconnect, save_as)
         except ProgramError as exc:
             return self._error(exc.code, str(exc), details=getattr(exc, 'details', {}) or None)
@@ -261,6 +373,19 @@ class NeutralImportOperations:
             if is_rpc_disconnect(exc):
                 raise
             return self._error('IMPORT_FAILED', f'{type(exc).__name__}: {exc}'[:400])
+        saved = data.get('saved') or {}
+        if saved and not saved.get('success'):
+            # A save_as that failed is no success (MCP check of 6.46.0rc58): the import stays open unsaved and, for
+            # an assembly, its parts carry the names SolidWorks gave them in its last folder.
+            return self._error('SAVE_FAILED', f"Imported {data['format']} as {data['document']['title']}, but saving "
+                               f"it as {saved.get('path')} failed: it stays open unsaved and active; close it with "
+                               'close_document (save=false, no document_path) or save it with save_document(filepath=...)',
+                               details=data)
+        if data.get('kind') == 'assembly':
+            # H-19: an assembly STEP.
+            return self._result(True, f"Imported {data['format']} as the assembly {data['document']['title']}: "
+                                      f"{data['component_count']} component(s), {len(data['parts'])} part file(s)" +
+                                      (f"; saved as {saved['path']}" if saved.get('success') else ''), data=data)
         bodies = len(data['bodies'])
         message = (f"Imported {data['format']} as {data['document']['title']}: {bodies} solid bod"
                    f"{'y' if bodies == 1 else 'ies'}, {len(data['sheets'])} sheet(s)" +

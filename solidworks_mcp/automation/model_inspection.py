@@ -786,7 +786,8 @@ def fault_action(item):
             'A loft or a Boolean with nearly coincident faces is the usual cause; revert or change the program')
 
 
-PRINTABILITY_KEYS = {'min_wall_mm', 'up', 'contact_tolerance_mm', 'accept', 'scale', 'overhang_deg'}
+PRINTABILITY_KEYS = {'min_wall_mm', 'up', 'up_direction', 'up_by_body', 'contact_tolerance_mm', 'accept', 'scale',
+                     'overhang_deg', 'bridge_max_mm'}
 
 
 def _scale(value, what):
@@ -922,17 +923,40 @@ def printability_options(value):
     options = {} if value is True else value
     if not isinstance(options, dict) or set(options) - PRINTABILITY_KEYS:
         raise ProgramError('INVALID_ARGUMENT',
-                           'printability is true or {min_wall_mm, up, contact_tolerance_mm, accept, scale, '
-                           'overhang_deg}')
+                           'printability is true or {min_wall_mm, up, up_direction, up_by_body, contact_tolerance_mm, '
+                           'accept, scale, overhang_deg, bridge_max_mm}')
     from ..mesh_checks import DEFAULT_MIN_WALL_MM, OVERHANG_DEG, validate_accept
     scale = _scale(options.get('scale'), 'printability')
     overhang = options.get('overhang_deg', OVERHANG_DEG)
     if isinstance(overhang, bool) or not isinstance(overhang, (int, float)) or not 0 < overhang < 90:
         raise ProgramError('INVALID_ARGUMENT', 'overhang_deg is the steepest overhang from the vertical, in (0, 90)')
-    return {'min_wall_mm': options.get('min_wall_mm', DEFAULT_MIN_WALL_MM), 'up': options.get('up', 'Y'),
+    # Up with a sign, a direction or {body: up}; bridges. The tool
+    # schema has no unions (MCP check of 6.46.0rc58), so a direction comes as up_direction and the per-body map as
+    # up_by_body; Python callers may still pass either as up.
+    from ..mesh_checks import BRIDGE_MAX_MM, up_vector
+    up = options.get('up', 'Y')
+    if options.get('up_direction') is not None:
+        if 'up' in options:
+            raise ProgramError('INVALID_ARGUMENT', 'give up (an axis) or up_direction ([x, y, z]), not both')
+        up_vector(options['up_direction'])
+        up = [float(v) for v in options['up_direction']]
+    others = 'Y'
+    if options.get('up_by_body') is not None:
+        by_body = options['up_by_body']
+        if not isinstance(by_body, dict) or not by_body or isinstance(up, dict):
+            raise ProgramError('INVALID_ARGUMENT', 'up_by_body is {body: axis or [x, y, z]} for at least one body; '
+                                                   'the bodies it does not list print with up or up_direction')
+        others, up = up, dict(by_body)
+    for value in list(up.values() if isinstance(up, dict) else [up]) + [others]:
+        up_vector(value)
+    bridge = options.get('bridge_max_mm', BRIDGE_MAX_MM)
+    if isinstance(bridge, bool) or not isinstance(bridge, (int, float)) or not 0 <= bridge <= 100:
+        raise ProgramError('INVALID_ARGUMENT', 'bridge_max_mm is 0 (no bridges) to 100')
+    return {'min_wall_mm': options.get('min_wall_mm', DEFAULT_MIN_WALL_MM), 'up': up,
             'contact_tolerance_mm': options.get('contact_tolerance_mm', 0.),
             'accept': validate_accept(options.get('accept')), 'overhang_deg': float(overhang),
-            **({'scale': scale} if scale != 1. else {})}
+            'bridge_max_mm': float(bridge), **({'scale': scale} if scale != 1. else {}),
+            **({'up_others': others} if isinstance(up, dict) else {})}
 
 
 def model_print_options(options):
@@ -1128,18 +1152,27 @@ def inspect_model(automation, document_path, expected_revision, components=None,
         raise ProgramError('ASSEMBLY_NOT_SUPPORTED', 'smoothness measures the faces of a part: open the part of a '
                            'component', document=str(document_path))
     if is_assembly(doc):
+        if motion is not None and 'joints' in motion:
+            raise ProgramError('INVALID_ARGUMENT', 'motion joints turn the bodies of a part; an assembly takes '
+                               '{moving, axis, angles or travel}', document=str(document_path))
         # Interference and body_pairs of components; AS5: motion.
         from .assembly_inspection import inspect_assembly
         return inspect_assembly(automation, doc, document_path, revision, components, sections, precision,
                                 body_pairs, printability, interference, insertion, motion)
-    if motion is not None:
-        raise ProgramError('ASSEMBLY_REQUIRED', 'motion turns or slides components of an assembly: document_path '
-                           'names a part', document=str(document_path))
+    if motion is not None and 'joints' not in motion:
+        raise ProgramError('ASSEMBLY_REQUIRED', 'motion {moving, axis} turns or slides components of an assembly: '
+                           'document_path names a part, whose bodies move by motion {joints: [{name, bodies, axis, '
+                           'angles or travel, parent}]}', document=str(document_path))
     # Every read below is batched in one command scope: outside it each COM call on a large part
     # costs 0.1-0.4 s (a 1151-feature walk took 684 s instead of 6 s).
     with read_scope(automation):
-        return _inspect_bound(automation, doc, record, revision, document_path, components, sections,
+        data = _inspect_bound(automation, doc, record, revision, document_path, components, sections,
                               precision, body_pairs, printability, interference, insertion, smoothness, full_facts)
+    if motion is not None:
+        # The joints of the bodies of the part, on copies.
+        from .part_motion import part_motion
+        data['motion'] = part_motion(automation, doc, document_path, motion)
+    return data
 
 
 def exact_extents(automation, doc, facts):

@@ -6,6 +6,10 @@ from .com_utils import com_get, typed, resolve_solidworks_constant
 
 CONTACT_MM = 1e-5
 NUMERIC_MM = 1e-7
+# Two faces lying on each other came back as an intersection of 0.01 mm3.
+# An intersection this small and this thin (2 x volume / area) is contact, not interference.
+CONTACT_VOLUME_MM3 = .05
+CONTACT_THICKNESS_MM = .01
 # ClosestDistance agrees with the nominal geometry to about 1e-4 mm: a 0.2 mm clearance built
 # exactly came back as 0.199769. A limit is met when the measured value is within this slack.
 CLEARANCE_SLACK_MM = 1e-3
@@ -71,7 +75,9 @@ def _valid(body):
         raise ProgramError('BODY_KERNEL_INVALID', 'Body kernel check unavailable or failed')
 
 
-def _operation(a, b, operation):
+def _operation(a, b, operation, shapes=None):
+    """Volumes (mm3) of the bodies of a Boolean of copies. shapes (a list) receives {area_mm2, box_mm} of each:
+    the size and place of an intersection."""
     # Operations2 consumes only fresh temporary copies, never document bodies.
     ca, cb = typed(a, 'IBody2').Copy2(False), typed(b, 'IBody2').Copy2(False)
     if ca is None or cb is None:
@@ -87,16 +93,48 @@ def _operation(a, b, operation):
     for body in bodies or []:
         _valid(body)
         values.append(_volume(body))
+        if shapes is not None:
+            shapes.append(_shape(body))
     return values
+
+
+def _shape(body):
+    """{area_mm2, box_mm [x0, y0, z0, x1, y1, z1]} of a body; None for what cannot be read."""
+    item = typed(body, 'IBody2')
+    try:
+        props = com_get(item, 'GetMassProperties', 1000.)
+        area = float(props[4]) * 1e6 if props is not None and len(props) > 4 else None
+    except Exception:
+        area = None
+    try:
+        box = com_get(item, 'GetBodyBox')
+        box = [round(float(v) * 1000., 4) for v in list(box)[:6]] if box is not None else None
+    except Exception:
+        box = None
+    return {'area_mm2': area, 'box_mm': box}
 
 
 def native_intersection(a, b, boundary_distance_mm=None):
     _valid(a)
     _valid(b)
     va, vb = _volume(a), _volume(b)
-    volumes = _operation(a, b, 'SWBODYINTERSECT')
+    shapes = []
+    volumes = _operation(a, b, 'SWBODYINTERSECT', shapes)
     volume = math.fsum(volumes)
     method = 'IBody2.Operations2_INTERSECT_on_copies'
+    extra = {}
+    boxes = [item['box_mm'] for item in shapes if item.get('box_mm')]
+    if boxes:
+        # R-05: where the intersection is (its box in the coordinates of the bodies).
+        extra['box_mm'] = [min(box[i] for box in boxes) for i in range(3)] + \
+                          [max(box[i] for box in boxes) for i in range(3, 6)]
+    areas = [item['area_mm2'] for item in shapes if item.get('area_mm2')]
+    if volumes and areas and volume <= CONTACT_VOLUME_MM3:
+        thickness = 2. * volume / math.fsum(areas)
+        if thickness <= CONTACT_THICKNESS_MM:
+            # H-15: faces on each other; the kernel returns a sliver of their contact patch.
+            return {'volume_mm3': 0., 'method': method + '_contact_sliver', 'native_error': 0, 'contact': True,
+                    'sliver_volume_mm3': round(volume, 6), 'sliver_thickness_mm': round(thickness, 6), **extra}
     if not volumes and (boundary_distance_mm is None or boundary_distance_mm <= CONTACT_MM):
         # Some API versions return no intersection body for coincident geometry.
         # A zero-error cut distinguishes that case from a genuine empty overlap.
@@ -110,7 +148,7 @@ def native_intersection(a, b, boundary_distance_mm=None):
             method += '_CUT_unchanged_check'
     if volume > min(va, vb)*(1+1e-6)+1e-9:
         raise ProgramError('BODY_BOOLEAN_INCONSISTENT', 'Intersection exceeds the smaller source body')
-    return {'volume_mm3': volume, 'method': method, 'native_error': 0}
+    return {'volume_mm3': volume, 'method': method, 'native_error': 0, **extra}
 
 
 def _distance(doc, a, b):
@@ -154,7 +192,14 @@ def measure_pair(doc, a, b, query=None):
         volume = intersection['volume_mm3']
         evidence.update(intersection_volume_mm3=volume, interference=volume > 0,
                         intersection_method=intersection['method'])
-        if volume > 0:
+        if intersection.get('box_mm') and volume > 0:
+            # Where the bodies overlap.
+            evidence['intersection_box_mm'] = intersection['box_mm']
+        if intersection.get('contact'):
+            # H-15: faces lying on each other are contact (passes min_clearance 0), not an overlap.
+            evidence.update(relation='CONTACT_OR_NEAR', clearance_mm=0., contact_sliver={
+                key: intersection[key] for key in ('sliver_volume_mm3', 'sliver_thickness_mm')})
+        elif volume > 0:
             evidence.update(relation='OVERLAP', clearance_mm=0.)
         elif distance is not None:
             evidence.update(relation='SEPARATED' if distance > CONTACT_MM else 'CONTACT_OR_NEAR',
@@ -186,8 +231,11 @@ def validate_interference(options):
     """V2: {bodies: [names] (default every solid body), min_clearance_mm (0.1), max_pairs (200)} or None."""
     if options is None:
         return None
-    if not isinstance(options, dict) or set(options) - {'bodies', 'min_clearance_mm', 'max_pairs'}:
-        raise ProgramError('INVALID_INTERFERENCE', 'interference is {bodies, min_clearance_mm, max_pairs}')
+    if not isinstance(options, dict) or set(options) - {'bodies', 'min_clearance_mm', 'max_pairs', 'include_internal'}:
+        raise ProgramError('INVALID_INTERFERENCE', 'interference is {bodies, min_clearance_mm, max_pairs, '
+                           'include_internal}')
+    if not isinstance(options.get('include_internal', False), bool):
+        raise ProgramError('INVALID_INTERFERENCE', 'include_internal is true or false')
     bodies = options.get('bodies')
     if bodies is not None and (not isinstance(bodies, list) or not 2 <= len(bodies) <= 200 or
                                not all(isinstance(name, str) and name for name in bodies)):
@@ -198,7 +246,8 @@ def validate_interference(options):
     pairs = options.get('max_pairs', 200)
     if isinstance(pairs, bool) or not isinstance(pairs, int) or not 1 <= pairs <= MAX_INTERFERENCE_PAIRS:
         raise ProgramError('INVALID_INTERFERENCE', f'max_pairs is 1 to {MAX_INTERFERENCE_PAIRS}')
-    return {'bodies': bodies, 'min_clearance_mm': float(clearance), 'max_pairs': pairs}
+    return {'bodies': bodies, 'min_clearance_mm': float(clearance), 'max_pairs': pairs,
+            **({'include_internal': True} if options.get('include_internal') else {})}
 
 
 def box_distance(a, b):
@@ -241,7 +290,10 @@ def interference_scan(automation, doc, options):
     for _, a, b in checked:
         evidence = measure_pair(doc, found[a], found[b], {'min_clearance_mm': options['min_clearance_mm']})
         if evidence['relation'] == 'OVERLAP':
-            overlaps.append({'a': a, 'b': b, 'volume_mm3': round(evidence['intersection_volume_mm3'], 4)})
+            overlaps.append({'a': a, 'b': b, 'volume_mm3': round(evidence['intersection_volume_mm3'], 4),
+                             # Where the overlap is.
+                             **({'box_mm': evidence['intersection_box_mm']}
+                                if evidence.get('intersection_box_mm') else {})})
         elif evidence['relation'] in ('SEPARATED', 'CONTACT_OR_NEAR'):
             if evidence['clearance_mm'] + CLEARANCE_SLACK_MM < options['min_clearance_mm']:
                 close.append({'a': a, 'b': b, 'clearance_mm': round(evidence['clearance_mm'], 4),
@@ -280,32 +332,41 @@ def local_evidence(automation, doc, query, a, b, bodies, cache_key=None):
         try:
             from .native_mesh import document_meshes
             meshes = document_meshes(automation, doc, {a, b}, detail=True, cache_key=cache_key)
-            threshold = max(1., 3 * float(query.get('min_clearance_mm') or 0), float(query.get('max_clearance_mm') or 0) + .5)
-            places, best = near_places(meshes[a]['triangles'], meshes[b]['triangles'], threshold_mm=threshold,
-                                       zone=query.get('zone'), normals_a=meshes[a].get('normals'),
-                                       normals_b=meshes[b].get('normals'))
-            if query.get('zone'):
-                zone_check = {'zone': query['zone'],
-                              'method': 'tessellation of both bodies, samples every 0.12 mm; tolerance_mm bounds the '
-                                        'chord error of the facets there',
-                              **(best or {'note': 'no faces of both bodies inside the zone'})}
-                if best and ('min_clearance_mm' in query or 'max_clearance_mm' in query):
-                    value, error = best['min_distance_mm'], best['tolerance_mm'] + CLEARANCE_SLACK_MM
-                    low, high = query.get('min_clearance_mm', -math.inf), query.get('max_clearance_mm', math.inf)
-                    # Tri-state: a limit inside the error band of the measurement is not decided.
-                    if value - error >= low and value + error <= high:
-                        zone_check['passed'] = True
-                    elif value + error < low or value - error > high:
-                        zone_check['passed'] = False
-                    else:
-                        zone_check['passed'] = None
-                result['zone_check'] = zone_check
-            if query.get('local_minima'):
-                result['local_minima'] = {'threshold_mm': round(threshold, 4), 'places': places,
-                                          'method': 'tessellation; negative distance: inside the other body; within '
-                                                    'tolerance_mm (chord error of the facets) the state is contact'}
+            result.update(zone_and_minima(query, meshes[a], meshes[b]))
         except Exception as exc:
             result['local_error'] = _failure('local', exc)
+    return result
+
+
+def zone_and_minima(query, mesh_a, mesh_b):
+    """zone_check and local_minima of a pair from two tessellations {triangles, normals} (a part's bodies or, the body
+    copies of two components of an assembly)."""
+    from .fit_checks import near_places
+    result = {}
+    threshold = max(1., 3 * float(query.get('min_clearance_mm') or 0), float(query.get('max_clearance_mm') or 0) + .5)
+    places, best = near_places(mesh_a['triangles'], mesh_b['triangles'], threshold_mm=threshold,
+                               zone=query.get('zone'), normals_a=mesh_a.get('normals'),
+                               normals_b=mesh_b.get('normals'))
+    if query.get('zone'):
+        zone_check = {'zone': query['zone'],
+                      'method': 'tessellation of both bodies, samples every 0.12 mm; tolerance_mm bounds the '
+                                'chord error of the facets there',
+                      **(best or {'note': 'no faces of both bodies inside the zone'})}
+        if best and ('min_clearance_mm' in query or 'max_clearance_mm' in query):
+            value, error = best['min_distance_mm'], best['tolerance_mm'] + CLEARANCE_SLACK_MM
+            low, high = query.get('min_clearance_mm', -math.inf), query.get('max_clearance_mm', math.inf)
+            # Tri-state: a limit inside the error band of the measurement is not decided.
+            if value - error >= low and value + error <= high:
+                zone_check['passed'] = True
+            elif value + error < low or value - error > high:
+                zone_check['passed'] = False
+            else:
+                zone_check['passed'] = None
+        result['zone_check'] = zone_check
+    if query.get('local_minima'):
+        result['local_minima'] = {'threshold_mm': round(threshold, 4), 'places': places,
+                                  'method': 'tessellation; negative distance: inside the other body; within '
+                                            'tolerance_mm (chord error of the facets) the state is contact'}
     return result
 
 

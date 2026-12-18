@@ -139,8 +139,9 @@ class ImportTests(unittest.TestCase):
         from solidworks_mcp import server
         tool = server._full_tool('import_file')
         self.assertLessEqual(len(tool.description), 1024)
+        # Body and units of a mesh.
         self.assertEqual(sorted(inspect.signature(server.sw_automation.import_file).parameters),
-                         ['interconnect', 'path', 'save_as'])
+                         ['body', 'interconnect', 'path', 'save_as', 'units'])
         self.assertEqual(server._expert_category('import_file'), 'document')
 
 

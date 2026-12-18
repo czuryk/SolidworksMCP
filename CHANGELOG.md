@@ -2,6 +2,52 @@
 
 [Project overview](README.md) · [Current tool reference](docs/tools.md)
 
+## 6.46.0rc56–rc59: print files, meshes in the checks, new constructors for printed details
+
+- Print files with every delivery: `export_model` writes `print/stl/<body>.stl` in print
+  orientation (bottom on z = 0, long side along X) and, with Bambu Studio installed, a
+  project for the printer chosen there: one filament per colour, plates by colour,
+  multi-colour objects on AMS plates, options on plates of their own, a plate preview
+  and a read check; `print_settings.bambu_check` opens and saves it with the Bambu
+  Studio command line in a 4 GB / 180 s job. In a program: `model.print_settings`,
+  `model.print_group`, `model.print_option`. Another nozzle of a bundled printer gets a
+  template derived from the bundled one and the system printer preset.
+- Meshes of bought parts: `import_file` takes STL, 3MF, OBJ and PLY, cleans the mesh
+  (welds, degenerate and repeated facets, normals), imports it without dialogs and keeps
+  `<part>.mesh.stl` beside the part. Assembly checks (`clearance`, `no_interference`,
+  `motion`) and `analyze` measure such a component by its mesh (`mesh_components`,
+  `draft: mesh`); a component nothing can measure fails the checks that need it
+  (`UNMEASURED`).
+- Assemblies: overlaps name their pairs of bodies with volume and box, `internal=True`
+  checks the bodies inside a multibody component; `asm.mate.hinge_angle` makes a signed
+  hinge range an angle limit mate on a plane that keeps it on one side of 0 and 180
+  degrees (`HINGE_RANGE` names the port turn that fits); motion checks count from the
+  start pose of the program; `body_pairs` take parts of subassemblies; mated components
+  keep their start pose; an assembly that SOLIDWORKS opens without a part file is opened
+  with its load errors named.
+- Joints inside one multibody part: `inspect_model(motion={joints: [...]})` sweeps
+  bodies about ports or axes, children riding on their parents. `compare_mesh` and
+  `compare_reference` take an assembly or a part with `documents=[...]` in one
+  coordinate system.
+- Shape programs: `model.pipe` (straight runs with tangent bends, one sweep),
+  `model.helix` and `model.thread` (round-profile threads), `model.relief` (brick, tile
+  and line joints), `model.pattern_inlay` (a pocket and the coloured stripe bodies that
+  fill it), `model.footprint` (the outline of another part's bodies for a pocket,
+  `FOOTPRINT_SOURCE_CHANGED` when that part changes); `create` with `replace=true`
+  rebuilds a part a program made (revert brings the old one back); comparisons of
+  parameters decide branches when the program runs (`BRANCH_FIXED_AT_BUILD`).
+- Checks and warnings: printability takes `up` as any signed axis, `up_direction` or
+  `up_by_body` and lists short ceilings held on both sides as `bridges`; the draft warns
+  of unions that touch only along an edge (`NON_MANIFOLD_EDGE_PREDICTED`) and of extrude
+  end checks in doubt; `plane_cut` and `half_space` cut the whole body by default; a
+  changed `code_path` file is a new request.
+- Documents and sessions: `close_document`, `save_document` and `export_file` work on
+  the document of `document_path` and keep the active one active; a document never saved
+  is closed by a title of its own; `import_file` of an assembly STEP saves the assembly
+  and its parts in a folder it makes; changes made by another client between two calls
+  come back as `foreign_activity`; `probe_reference` reads GLB scenes (nodes, planes,
+  centerlines, outlines, `fit_size_mm`).
+
 ## 6.46.0rc53–rc55: folders in the feature tree, a safe forced restart, shorter help
 
 - Feature tree folders are folders: `get_feature_status` answers `kind: folder` with its
@@ -878,7 +924,7 @@
   identifies its separate SAM 2.1 / ViTMatte cache requirements.
 - Verify missing, partial, corrupt and LFS-pointer installations with regression
   tests and a fresh native MCP lifecycle. [Setup](docs/setup.md#optional-vectorization-models)
-  and [validation](docs/validation.md#optional-model-acceptance).
+  and [testing](docs/validation.md#live-tests).
 
 ## Post-candidate fix: localized standard planes (issue #1)
 
@@ -891,7 +937,7 @@
   false selection result as `COM_MEMBER_MISMATCH`.
 - Reproduced on SOLIDWORKS 2026 SP2.1; all six English/Polish-name native lifecycles
   passed. Added ten regression tests. Thanks to **piotrostapiuk-ship-it** for the
-  confirmed cause and proposed fix. [Evidence and scope](docs/issue-1-standard-planes.md).
+  confirmed cause and proposed fix.
 
 ## 6.30.0rc1: large programs, observable exports and durable results
 

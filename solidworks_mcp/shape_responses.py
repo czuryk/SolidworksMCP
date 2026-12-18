@@ -125,6 +125,11 @@ def compact_context(data, components=None):
             'document_editable', 'document_edit_scope', 'activated', 'source', 'source_sha256', 'source_path',
             'source_bytes', 'source_parameters', 'reconciliation')
     result = {key: data[key] for key in keep if key in data}
+    if data.get('warnings'):
+        # MCP check of 6.46.0rc58: FOOTPRINT_SOURCE_CHANGED (R-10) never reached the default summary.
+        result['warnings'] = data['warnings']
+        if data.get('footprint_sources_changed'):
+            result['footprint_sources_changed'] = data['footprint_sources_changed']
     if (data.get('memory') or {}).get('warning'):
         result['memory'] = data['memory']
     if (data.get('server') or {}).get('code_changed_since_start'):
@@ -184,7 +189,11 @@ def compact_mutation(data):
     keep = ('status', 'document', 'committed_document', 'revision', 'program_hash', 'source_sha256', 'code_path',
             'edit_strategy', 'updated_curve_count', 'changed_source_lines', 'patch_applied', 'history_depth',
             'rebuild_mode', 'accepted_warnings', 'memory',
-            'acceptance', 'timings_ms', 'elapsed_sec', 'activated', 'native_mutation_started')
+            'acceptance', 'timings_ms', 'elapsed_sec', 'activated', 'native_mutation_started',
+            # Which validation ran and where the time went.
+            'validation', 'overhead',
+            # H-10: the part a create with replace=true moved into the history.
+            'replaced')
     result = {key: data[key] for key in keep if key in data}
     parameters = data.get('parameters')
     if parameters is None and data.get('program_parameters'):
@@ -284,7 +293,7 @@ def compact_analysis(data):
                                         f'{len(nodes)}); get_model_context(components=[...]) for any other')
     if data.get('appearances'):
         result['appearance_rules'] = len(data['appearances'])
-    for key in ('plan', 'changed_source_lines', 'patch_applied', 'document', 'source_sha256',
+    for key in ('plan', 'changed_source_lines', 'patch_applied', 'parameters_applied', 'document', 'source_sha256',
                 'embedded_source_sha256', 'code_path', 'source_diff', 'changed_components', 'accepted_warnings',
                 'draft', 'component_count', 'max_components', 'remaining_components', 'expanded_complexity'):
         if key in data:
@@ -325,11 +334,21 @@ def compact_body(body):
 
 def compact_printability(facts):
     """Support in full; walls in full only where a body fails or has thin places, the rest as names."""
-    result = {key: facts[key] for key in ('min_wall_mm', 'walls_passed', 'print_scale', 'accept') if key in facts}
-    support = dict(facts.get('support') or {})
-    if isinstance(support.get('near_resting_bodies'), list):
-        support['near_resting_bodies'] = support['near_resting_bodies'][:6]
-    result['support'] = support
+    result = {key: facts[key] for key in ('min_wall_mm', 'walls_passed', 'print_scale', 'accept', 'up', 'up_others',
+                                          'frame') if key in facts}
+
+    def short(support):
+        support = dict(support or {})
+        if isinstance(support.get('near_resting_bodies'), list):
+            support['near_resting_bodies'] = support['near_resting_bodies'][:6]
+        return support
+
+    if facts.get('support') or not isinstance(facts.get('support_by_body'), dict):
+        # With up_by_body every body stands on its own (support_by_body): no empty support beside it.
+        result['support'] = short(facts.get('support'))
+    if isinstance(facts.get('support_by_body'), dict):
+        # H-13 (MCP check of 6.46.0rc58): each body printed its own way stands on its own.
+        result['support_by_body'] = {name: short(item) for name, item in facts['support_by_body'].items()}
     walls, passed = [], []
     for wall in facts.get('walls') or []:
         if wall.get('passed') is True and not wall.get('thin_spots'):
@@ -351,12 +370,15 @@ def compact_printability(facts):
         # V5: the bodies that need support with their largest spots; the others as names.
         hanging, free = [], []
         for item in facts.get('overhangs') or []:
-            if item.get('needs_support') is False:
+            if item.get('needs_support') is False and not item.get('bridges'):
                 free.append(item.get('body'))
                 continue
             entry = {key: item[key] for key in ('body', 'needs_support', 'overhang_area_mm2', 'overhang_percent',
                                                 'resting_on_bodies_mm2', 'undercut_area_mm2', 'spot_count', 'error')
                      if key in item}
+            if item.get('bridges'):
+                # H-13: spans printed as bridges, not on support.
+                entry['bridges'] = item['bridges'][:3]
             if item.get('spots'):
                 entry['spots'] = item['spots'][:3]
             hanging.append(entry)
@@ -381,10 +403,19 @@ def compact_inspection(data, arguments=None):
             result['motion'] = {**motion, 'positions': span([row['position'] for row in motion['positions']]),
                                 'note': 'verbose=true lists every position'}
         return result
+    motion = data.get('motion')
+    if isinstance(motion, dict) and isinstance(motion.get('joints'), list):
+        # The joints of a part answer their summaries and the span of
+        # their positions.
+        from .automation.motion_rules import span
+        result['motion'] = {**motion, 'joints': [{**joint, 'positions': span([row['position'] for row in joint['positions']])}
+                                                if isinstance(joint.get('positions'), list) and joint['positions'] else joint
+                                                for joint in motion['joints']],
+                            'note': 'verbose=true lists every position'}
     if arguments is not None:
         checks = (bool(data.get('body_pairs')) or 'printability' in data or bool(data.get('sections'))
                   or 'tessellation' in data or 'delivery_check' in data or 'interference' in data
-                  or 'insertion' in data or 'smoothness' in data)
+                  or 'insertion' in data or 'smoothness' in data or 'motion' in data)
         bodies = data.get('bodies') or []
         wanted = arguments.get('bodies')
         if wanted is not None or checks:
@@ -437,7 +468,9 @@ def compact_export(data):
     """Delivery answer: where the files are and what was accepted; protocols stay in the manifest."""
     keep = ('status', 'directory', 'manifest', 'manifest_sha256', 'acceptance', 'document_path', 'revision',
             'source_preserved', 'replaced_previous_delivery', 'timings_ms', 'preflight_cache', 'activated',
-            'stl_backend', 'stl_batch', 'kind', 'component_count', 'parts')
+            'stl_backend', 'stl_batch', 'kind', 'component_count', 'parts',
+            # The print files in brief.
+            'print')
     result = {key: data[key] for key in keep if key in data}
     files = []
     for item in data.get('files') or []:
@@ -457,6 +490,8 @@ def compact_export(data):
         if item.get('cleanup'):
             entry['mesh_cleanup'] = bool(item['cleanup'].get('repair_performed', True))
         files.append(entry)
+    # R-03: the print STL are counted in print, every one is in the manifest.
+    files = [entry for entry in files if entry.get('kind') != 'print_stl']
     if sum(1 for entry in files if entry.get('kind') == 'stl') > COMPACT_ABOVE:
         # A delivery of 70 bodies listed 70 STL files and 70 checked body names (6.46.0rc30): the first ones and
         # the counts here, every file in the manifest. Retried or cleaned meshes are always listed. Only above the
@@ -523,7 +558,7 @@ def compact_observation(data):
 
 FINDING_KEYS = ('number', 'kind', 'status', 'center_mm', 'bbox_mm', 'area_mm2', 'mean_angle_deg', 'distance_mean_mm',
                 'within_tolerance_share', 'turn_deg', 'hint', 'mean_signed_mm', 'mean_shift_mm', 'max_shift_mm',
-                'matched_share', 'sliced_along', 'body', 'surface_components')
+                'matched_share', 'sliced_along', 'body', 'component', 'surface_components')
 COMPACT_FINDINGS = 8
 COMPACT_CLUSTERS = 6
 
@@ -543,7 +578,7 @@ def _compact_finding(item):
 
 def _compact_cluster(item):
     keys = ('number', 'kind', 'center_mm', 'bbox_mm', 'area_mm2', 'max_depth_mm', 'mean_depth_mm', 'body',
-            'surface_components', 'threshold_mm')
+            'component', 'surface_components', 'threshold_mm')
     result = {key: item[key] for key in keys if key in item and item[key] not in (None, [])}
     nearby = item.get('nearby_components') or []
     if nearby:
@@ -555,15 +590,19 @@ def compact_mesh_comparison(data):
     """compare_mesh answer: statistics, the worst findings and clusters, images and the details file."""
     keep = ('document_path', 'revision', 'hidden_bodies_left_out', 'tolerance_mm', 'within_tolerance_share',
             'model_to_reference', 'reference_to_model', 'normal', 'cluster_counts', 'finding_counts', 'accepted',
-            'delta_vs_baseline', 'fitted_alignment', 'details_path', 'details_error', 'activated')
+            'delta_vs_baseline', 'fitted_alignment', 'details_path', 'details_error', 'activated',
+            # An assembly or documents compared as one model.
+            'model_scope')
     result = {key: data[key] for key in keep if key in data}
+    if data.get('model_scope'):
+        result['bodies'] = data.get('bodies')
     if data.get('creases'):
         result['creases'] = {key: data['creases'][key] for key in
                              ('matched_share', 'mean_shift_mm', 'p95_shift_mm', 'lines', 'lines_by_status',
                               'extra_lines', 'shift_threshold_mm') if key in data['creases']}
     if data.get('max_location'):
         result['max_location'] = {side: {key: value for key, value in item.items()
-                                         if key in ('at_mm', 'deviation_mm', 'body', 'surface_components')}
+                                         if key in ('at_mm', 'deviation_mm', 'body', 'component', 'surface_components')}
                                   for side, item in data['max_location'].items()}
     result['findings'] = [_compact_finding(item) for item in (data.get('findings') or [])[:COMPACT_FINDINGS]]
     result['clusters'] = [_compact_cluster(item) for item in (data.get('clusters') or [])[:COMPACT_CLUSTERS]]
@@ -614,4 +653,7 @@ def compact_response(name, arguments, result):
         compact = compact_mesh_comparison(data)
     else:
         return result
+    if data.get('foreign_activity') and isinstance(compact, dict):
+        # What another client changed is never compacted away.
+        compact['foreign_activity'] = data['foreign_activity']
     return {**result, 'data': compact}

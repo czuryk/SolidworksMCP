@@ -17,7 +17,9 @@ from the first draft to the final delivery.
   parameters. A draft predicts its extents and silhouettes in about a second,
   without SOLIDWORKS; one build then creates named solids, native features and
   equations. An edit patches the program or changes parameters, a failed edit
-  restores the saved model, and revert undoes the last edit.
+  restores the saved model, and revert undoes the last edit. Printed details are one
+  line each: pipes with bends, coils and threads, brick and tile relief, striped
+  multi-colour inlays and pockets shaped by the footprint of another part.
 - **Scripts for parts without a program.** A part built by hand, imported or grown
   past its program is changed by `execute_python` scripts: files with arguments, a
   session namespace, output while they run and a checkpoint first if asked. Scripts
@@ -42,19 +44,25 @@ from the first draft to the final delivery.
 - **Assemblies.** Assembly programs declare parts, ports and mates (each checked and
   rolled back when it fails), subassemblies, patterns, mirrors and motion checks;
   parts follow shared parameters or a skeleton part top down. Scripts place, move,
-  fix and mate the components of any open assembly. A multibody part splits into
-  part files and an assembly in place, and an assembly is delivered as STEP, one STL
-  per part and 3MF.
+  fix and mate the components of any open assembly. Overlaps name their pairs of
+  bodies, signed hinge ranges become angle limit mates, and bought parts imported as
+  meshes are measured by their mesh. Joints of bodies inside one part are swept too. A
+  multibody part splits into part files and an assembly in place, and an assembly is
+  delivered as STEP, one STL per part and 3MF.
 - **Inspection and verification.** `probe_model` measures the part or its draft:
   rays, height maps, sections and the difference to a reference mesh.
   `inspect_model` checks body health, fits, the interference of every pair of bodies
   or components, printability (overhangs, undercuts, thin walls), curvature and
-  smoothness. `compare_reference` and `compare_mesh` measure the model against
-  reference images or a 3D mesh.
-- **Import and export.** STEP, IGES and Parasolid files open as new parts with a
-  diagnosis of their bodies. `export_model` delivers SLDPRT, STEP, STL from the
-  SOLIDWORKS tessellation and 3MF with a manifest of checks and file hashes, also
-  for parts of more than 64 bodies and for assemblies.
+  smoothness. `compare_reference` and `compare_mesh` measure a part, an assembly or
+  several parts against reference images or a 3D mesh; `probe_reference` also reads
+  GLB scenes.
+- **Import and export.** STEP, IGES and Parasolid files open as new parts (an
+  assembly STEP as an assembly) with a diagnosis of their bodies; STL, 3MF, OBJ and
+  PLY meshes are cleaned and imported without dialogs. `export_model` delivers SLDPRT,
+  STEP, STL from the SOLIDWORKS tessellation and 3MF with a manifest of checks and
+  file hashes, also for parts of more than 64 bodies and for assemblies, and print
+  files: STL in print orientation and a checked Bambu Studio project with plates by
+  colour.
 - **Session reliability.** Documents open silently, without the external references
   dialog. Long calls report progress, and their results survive an MCP reconnect. A
   session lease keeps restarts away from a long job; `restart_solidworks` saves the
@@ -204,7 +212,7 @@ and [assemblies](docs/modeling-guide.md#assemblies).
 | Set up the server and companion skill | [Installation](docs/setup.md) |
 | Learn the modeling and editing workflow | [Modeling guide](docs/modeling-guide.md) |
 | Find any tool, its parameters or its replacement | [Complete tool reference](docs/tools.md) |
-| Read test coverage and remaining limits | [Validation](docs/validation.md) |
+| Run the tests and read the known limits | [Testing and known limits](docs/validation.md) |
 | Follow the release history | [Changelog](CHANGELOG.md) |
 
 ## License

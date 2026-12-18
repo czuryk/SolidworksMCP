@@ -301,7 +301,7 @@ class CreateWithPartsTests(unittest.TestCase):
 
     def test_parts_are_built_first_and_named_in_the_answer(self):
         target = self.folder / 'set.SLDASM'
-        with patch.object(build, '_create_assembly', side_effect=lambda *a: {'parts': a[-1]}) as made:
+        with patch.object(build, '_create_assembly', side_effect=lambda *a, **k: {'parts': a[-1]}) as made:
             answer = build.execute_assembly_program(self.automation, PROGRAM, 'create', output_path=str(target))
         self.assertEqual(self.calls, [('create', 'axle.SLDPRT', {'d': 4.0}), ('create', 'wheel.SLDPRT', {'bore': 4.3})])
         self.assertEqual([(item['component'], item['action'], item.get('warnings')) for item in answer['parts']],
@@ -309,7 +309,7 @@ class CreateWithPartsTests(unittest.TestCase):
         self.assertEqual(made.call_count, 1)
         (target.with_suffix('.shape.json')).unlink(missing_ok=True)
         self.calls.clear()
-        with patch.object(build, '_create_assembly', side_effect=lambda *a: {'parts': a[-1]}):
+        with patch.object(build, '_create_assembly', side_effect=lambda *a, **k: {'parts': a[-1]}):
             answer = build.execute_assembly_program(self.automation, PROGRAM, 'create', output_path=str(target))
         self.assertEqual((self.calls, [item['action'] for item in answer['parts']]), ([], ['reused', 'reused']))
 
@@ -318,7 +318,7 @@ class CreateWithPartsTests(unittest.TestCase):
         build_one = self.automation.execute_model_code
         self.automation.execute_model_code = lambda **kw: holds.append(
             getattr(self.automation, '_hold_restart', None)) or build_one(**kw)
-        with patch.object(build, '_create_assembly', side_effect=lambda *a: {'parts': a[-1]}):
+        with patch.object(build, '_create_assembly', side_effect=lambda *a, **k: {'parts': a[-1]}):
             build.execute_assembly_program(self.automation, PROGRAM, 'create',
                                            output_path=str(self.folder / 'set.SLDASM'))
         self.assertEqual(holds, ["A create of the assembly 'Axle set' builds its parts"] * 2)

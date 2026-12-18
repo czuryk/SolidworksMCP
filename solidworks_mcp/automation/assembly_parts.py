@@ -25,7 +25,7 @@ from contextlib import contextmanager
 from pathlib import Path
 
 from ..shape_program import ProgramError
-from .com_utils import com_get, read_scope, typed
+from .com_utils import close_name, com_get, read_scope, typed
 
 
 @contextmanager
@@ -69,7 +69,7 @@ def close_document(automation, path):
     doc = open_document_of(automation, path)
     if doc is None:
         return False
-    automation.app.CloseDoc(str(com_get(doc, 'GetTitle')))
+    automation.app.CloseDoc(close_name(doc))
     return True
 
 
@@ -270,7 +270,7 @@ def update_parts(automation, program, actions, assembly_path, doc, entry):
         _refuse_dirty([part['path'] for part in rebuild], automation)
         with no_restart(automation, f'An edit of {os.path.basename(str(assembly_path))} rebuilds its parts'):
             if rebuild:
-                automation.app.CloseDoc(str(com_get(doc, 'GetTitle')))
+                automation.app.CloseDoc(close_name(doc))
                 closed = True
             for part in rebuild:
                 reports.append(edit_part(automation, part))

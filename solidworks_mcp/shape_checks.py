@@ -132,6 +132,11 @@ def extrude_end_coverage(program, drafted):
             keys = [end['body']]
         elif end['type'] == 'up_to_next':
             keys = list(end.get('next') or [])
+        elif end['type'] == 'blind' and plan['operation'] in ('cut', 'join') and plan.get('scope'):
+            warning = end_check_ambiguity(name, plan, drafted, lines.get(name))
+            if warning:
+                warnings.append(warning)
+            continue
         else:
             continue
         solids = {key: (drafted.get(key) or {}).get('solid') for key in keys}
@@ -148,6 +153,41 @@ def extrude_end_coverage(program, drafted):
         if warning:
             warnings.append(warning)
     return warnings
+
+
+def end_check_ambiguity(name, plan, drafted, line=None):
+    """EXTRUDE_END_CHECK_AMBIGUOUS: the native end check of a blind
+    cut or join casts rays from inside the outline; on the draft the median ray meets an opening (cut) or runs on in
+    merged material (join), so the check cannot confirm the end and the build relies on the exact draft volume."""
+    from .shape_freeform import mesh_hits
+    from .shape_solids import _trimesh
+    try:
+        # The draft solid of a cut or join extrude is the body it leaves (its scope with the change).
+        result = (drafted.get(name) or {}).get('solid')
+        if result is None or result.is_empty():
+            return None
+        cut = plan['operation'] == 'cut'
+        mesh = _trimesh(result)
+        direction = [float(v) for v in plan['direction']]
+        points = plan.get('interiors') or [plan['interior']]
+        if cut:
+            values = mesh_hits(mesh, [[p[i] + direction[i] * 1e-4 for i in range(3)] for p in points], direction)
+        else:
+            values = mesh_hits(mesh, [[p[i] - direction[i] * 1e-3 for i in range(3)] for p in points], direction,
+                               which='exit')
+        found = sorted(value for value in values if value is not None)
+        depth = float(plan['depth'])
+        median = found[len(found) // 2] if found else None
+        if median is not None and median <= depth + .05:
+            return None
+    except Exception:
+        return None
+    return {'code': 'EXTRUDE_END_CHECK_AMBIGUOUS', 'component': name, 'depth_mm': round(depth, 4),
+            'ray_end_mm': None if median is None else round(median, 4), **({'line': line} if line else {}),
+            'action': (f"The native end check of {name} measures {('no floor' if median is None else f'{median:.2f} mm')}"
+                       f" instead of {depth:g} mm: its rays cross {'an opening' if cut else 'merged material'}. The "
+                       "build then trusts the exact draft volume; to avoid the doubt make it a 'new' body and combine "
+                       'it')}
 
 
 def edge_feature_room(program, drafted):
@@ -224,8 +264,8 @@ def tube_bends(program):
             continue
         geometry = node['geometry']
         points = geometry['points']
-        if len(points) < 3:
-            continue
+        if len(points) < 3 or geometry.get('bend_radius') is not None or geometry.get('helix'):
+            continue                    # R-08: a pipe bends exactly at bend_radius (checked against its radius)
         radii = list(geometry['radii']) if node['kind'] == 'variable_tube' else [geometry['radius']] * len(points)
         worst = None
         for index, bend in enumerate(bend_radii(points)):
@@ -329,10 +369,21 @@ def contact_warnings(program, drafted):
     meta = getattr(drafted, 'meta', None) or {}
     lines = program.get('component_lines') or {}
     grouped = {}
+    warnings = []
     for item in meta.get('contacts') or []:
+        if item.get('kind') == 'edge_only':
+            # Union inputs that touch only along an edge or at a vertex.
+            names = item['components']
+            warnings.append({
+                'code': 'NON_MANIFOLD_EDGE_PREDICTED', 'component': item['combine'], 'components': list(names),
+                'at_mm': item['at_mm'], **({'line': lines[item['combine']]} if item['combine'] in lines else {}),
+                'action': (f"{' and '.join(names)} touch only along an edge or at a vertex in {item['combine']}: the "
+                           'native body keeps a non-manifold edge and its STL fails the export check. Overlap them by '
+                           '0.05 mm or move them 0.05 mm apart; export_model mesh_cleanup="bounded" splits such an '
+                           'edge')})
+            continue
         key = (item['combine'], tuple(sorted(item['components'])))
         grouped.setdefault(key, []).append(item)
-    warnings = []
     for (combine, names), items in grouped.items():
         planes = list(dict.fromkeys(item['plane']['text'] for item in items))
         warnings.append({
@@ -579,23 +630,79 @@ def knit_junctions(program, drafted):
     return warnings
 
 
+def plane_cut_coverage(program, drafted):
+    """PLANE_CUT_PARTIAL: a half space cuts only a size x size square around its point. A body that reaches past the
+    square keeps material on the cut side, and draft and SolidWorks agree on it, so nothing else warns: the base flanges
+    of the tanks of a game model stayed below the plinth, found only by an interference check of exported meshes.
+    Measured on the exact draft solid of every difference that takes the half space: its part farther than 0.01 mm
+    beyond the plane."""
+    from .shape_draft import item_bounds
+    warnings = []
+    nodes = program.get('nodes') or []
+    for cut in program.get('plane_cuts') or []:
+        normal = np.asarray(cut['normal'], float)
+        point = np.asarray(cut['point'], float)
+        for node in nodes:
+            geometry = node.get('geometry') or {}
+            seeds = geometry.get('seeds') or []
+            if node.get('kind') != 'combine' or geometry.get('operation') != 'difference' or \
+                    cut['name'] not in seeds[1:]:
+                continue
+            item = drafted.get(node['id']) if drafted else None
+            solid = item.get('solid') if item else None
+            if solid is None:
+                continue
+            rest = solid.trim_by_plane(tuple(float(v) for v in normal), float(normal @ point) + .01)
+            volume = float(rest.volume()) if not rest.is_empty() else 0.
+            if volume <= 1e-6:
+                continue
+            bounds = item_bounds(drafted[seeds[0]]) if seeds and seeds[0] in drafted else None
+            needed = None
+            if bounds is not None:
+                low, high = bounds
+                reach = max(float(np.linalg.norm(np.asarray((x, y, z), float) - point))
+                            for x in (low[0], high[0]) for y in (low[1], high[1]) for z in (low[2], high[2]))
+                needed = float(math.ceil(2 * reach + 10.))
+            warnings.append({'code': 'PLANE_CUT_PARTIAL', 'component': node['id'], 'cutter': cut['name'],
+                             'remaining_mm3': round(volume, 3), 'size_mm': cut['size'],
+                             **({'needed_size_mm': needed} if needed else {}),
+                             'action': 'the half space is a size x size square around its point: material of the '
+                                       'body beyond the square stays on the cut side. Leave size out (the cutter then '
+                                       'covers the whole body) or give size >= needed_size_mm'})
+    return warnings
+
+
 def program_warnings(program, drafted=None):
     """Warnings that predict native failures; drafted (draft_components) is shared when the caller has it.
 
     Without a draft only the checks that do not need one run (tube bends, steep lofts, limits).
     """
     found = []
-    checks = [tube_bends, steep_lofts, expansion_warnings, lambda p: wide_masks(p, drafted), boundary_ripples]
+    checks = [tube_bends, steep_lofts, expansion_warnings, lambda p: wide_masks(p, drafted), boundary_ripples,
+              lambda p: list(p.get('pattern_warnings') or [])]
     if drafted is not None:
         checks += [lambda p: contact_warnings(p, drafted), lambda p: patch_curvature(p, drafted),
                    lambda p: union_connectivity(p, drafted), lambda p: edge_feature_room(p, drafted),
                    lambda p: extrude_end_coverage(p, drafted), lambda p: knit_junctions(p, drafted),
                    lambda p: surface_refusals(p, drafted), lambda p: region_coverage(p, drafted),
-                   lambda p: recipe_effects(p, drafted)]
+                   lambda p: recipe_effects(p, drafted), lambda p: plane_cut_coverage(p, drafted)]
     for check in checks:
         try:
             found.extend(check(program))
         except Exception:
             # A check comments on a build; it must never break one that is already committed.
             continue
-    return found
+    # Inputs that touch only along an edge fall apart in the exact draft, while SolidWorks keeps one body with a
+    # non-manifold edge (H-16): NON_MANIFOLD_EDGE_PREDICTED says so, and a disconnection those contacts explain
+    # would only contradict it ('the inputs touch only by their boxes', MCP check of 6.46.0rc58).
+    edges = {}
+    for warning in found:
+        if warning.get('code') == 'NON_MANIFOLD_EDGE_PREDICTED':
+            edges[warning.get('component')] = edges.get(warning.get('component'), 0) + 1
+    # Only the finding of the exact draft (evidence): the one by boxes ('groups') already counts touching boxes as
+    # connected, so its pieces are apart whatever the edges do.
+    return [warning for warning in found
+            if not (warning.get('code') == 'UNION_DISCONNECTED_PREDICTED' and warning.get('component') in edges
+                    and 'groups' not in warning
+                    and int(warning.get('predicted_pieces') or 0) - edges[warning['component']]
+                    <= int(warning.get('expected_bodies') or 1))]

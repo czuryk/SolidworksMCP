@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+import contextvars
 import copy as copy_module
 import hashlib
 import io
@@ -43,10 +44,55 @@ def program_lines():
     return (lines[0], lines[-1]) if lines else (None, None)
 
 
+# The program that is running, for comparisons of its parameters.
+_ACTIVE_PROGRAM = contextvars.ContextVar('active_shape_program', default=None)
+
+
 @dataclass(frozen=True)
 class Expr:
     op: str
     args: tuple
+
+    def _decide(self, op, other):
+        """A comparison decided at the parameter values of the running program (H-21: an optional window that
+        disappears on a short leg). It is recorded: BRANCH_FIXED_AT_BUILD says the branch is chosen when the program
+        runs (an edit with other parameters runs it again), not by the native parameters."""
+        model = _ACTIVE_PROGRAM.get()
+        if model is None:
+            raise ProgramError('SYMBOLIC_CONDITION', 'Parameter expressions are compared inside a shape program')
+        left = self.evaluate(model.values)
+        right = scalar(other).evaluate(model.values) if not isinstance(other, Expr) else other.evaluate(model.values)
+        result = {'lt': left < right, 'le': left <= right, 'gt': left > right, 'ge': left >= right}[op]
+        model._note_branch(self, other, result)
+        return result
+
+    def __lt__(self, other):
+        return self._decide('lt', other)
+
+    def __le__(self, other):
+        return self._decide('le', other)
+
+    def __gt__(self, other):
+        return self._decide('gt', other)
+
+    def __ge__(self, other):
+        return self._decide('ge', other)
+
+    def __float__(self):
+        model = _ACTIVE_PROGRAM.get()
+        if model is None:
+            raise ProgramError('SYMBOLIC_CONDITION', 'float() of a parameter expression works inside a shape program')
+        value = self.evaluate(model.values)
+        model._note_branch(self, None, value)
+        return float(value)
+
+    def __int__(self):
+        return int(self.__float__())
+
+    def parameter_names(self):
+        if self.op == 'parameter':
+            return {self.args[0]}
+        return set().union(*(v.parameter_names() for v in self.args if isinstance(v, Expr))) if self.args else set()
 
     def _binary(self, op, other):
         return Expr(op, (self, scalar(other)))
@@ -146,6 +192,10 @@ CROSS_AXES = {'X': ('Y', 'Z'), 'Y': ('X', 'Z'), 'Z': ('X', 'Y')}
 PRISM_PLANE_AXES = {'Z': ('x', 'y'), 'Y': ('x', 'z'), 'X': ('z', 'y')}
 # Section-curve recipes of sectioned_solid; a recipe id of another kind under the same name is ignored.
 SECTION_RECIPES = {'rational_quarters_v2', 'rational_quarters', 'trig_halves'}
+# The provisional side of a half_space slab without size, and what compile()
+# adds to twice the reach of its targets.
+AUTO_SLAB_MM = 60.
+AUTO_SLAB_MARGIN_MM = 10.
 
 
 def build_axis(value, *, signed=False):
@@ -244,12 +294,25 @@ class ShapeProgram:
         # Program line of every component: (innermost, top-level). Kept out of the nodes, so a
         # line moved by an edit does not change the program hash or what is rebuilt.
         self.lines = {}
+        self.parameter_lines = {}
         # Warnings the program declares harmless (model.accept_warning); not part of the hash.
         self.accepted_warnings = []
         # Face colours applied after every build (model.appearance); not part of the hash either.
         self.appearances = []
+        # How export_model prints the bodies (model.print_settings,
+        # print_group, print_option); not part of the hash: printing changes no geometry.
+        self.print_rules = {'settings': {}, 'groups': [], 'options': []}
+        # R-09/R-11: warnings of the pattern helpers (RELIEF_SLIVER, PATTERN_ISLANDS), for program_warnings.
+        self.pattern_warnings = []
+        # R-10: the parts whose programs give a footprint ({part, program_hash}); in the compiled program.
+        self.footprint_sources = []
+        # H-21: comparisons and float() of parameter expressions, by program line.
+        self.branches = {}
         # Recipes (model.recess, inlay, raised_strip, facet, groove): {name, kind, host, result, nodes}.
         self.recipes = []
+        # Half spaces (model.half_space, plane_cut): {name: {point, normal, slab, size, target}}. size None: compile()
+        # sizes the slab by the box of what it cuts.
+        self._half_spaces = {}
 
     def appearance(self, target, rgb, *, surface_kind=None, bbox=None, transparency=None):
         """Colour the faces a component made (and the components it consumed) after every build.
@@ -296,6 +359,302 @@ class ShapeProgram:
             raise ProgramError('INVALID_COLOR', 'At most 512 appearance rules')
         self.appearances.append(rule)
 
+    def _note_branch(self, expression, other, result):
+        names = set(expression.parameter_names()) | (other.parameter_names() if isinstance(other, Expr) else set())
+        if not names:
+            return
+        line = program_lines()[0]
+        entry = self.branches.setdefault(line, {'line': line, 'parameters': set(), 'results': []})
+        entry['parameters'] |= names
+        if len(entry['results']) < 8:
+            entry['results'].append(result if isinstance(result, bool) else round(float(result), 6))
+
+    def _plane_normal(self, plane):
+        """The normal of a plane of the program ('Front' +Z, 'Top' +Y, 'Right' +X, or a model.plane)."""
+        named = {'Front': (0., 0., 1.), 'Top': (0., 1., 0.), 'Right': (1., 0., 0.)}
+        if isinstance(plane, str) and plane in named:
+            return named[plane]
+        key = plane.name if isinstance(plane, Component) else plane
+        node = next((n for n in self.nodes if n['id'] == key and n['kind'] == 'plane'), None)
+        if node is None:
+            raise ProgramError('INVALID_PLANE', f'{key} is not a plane of the program', component=key)
+        g = node['geometry']
+        if g['mode'] == 'normal':
+            normal = [float(scalar(v).evaluate(self.values)) for v in g['normal']]
+        else:
+            p0, p1, p2 = ([float(scalar(v).evaluate(self.values)) for v in p] for p in g['points'][:3])
+            a, b = [y - x for x, y in zip(p0, p1)], [y - x for x, y in zip(p0, p2)]
+            normal = [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
+        length = math.sqrt(sum(v * v for v in normal)) or 1.
+        return tuple(v / length for v in normal)
+
+    def _pattern_cuts(self, name, host, plane, pieces, depth, direction, families=2):
+        """Outlines of at most MAX_SEGMENTS segments of the pattern pieces [(key, polygon)] and one cut extrude of
+        each into host; pieces whose keys differ in parity may overlap (separate cuts). The last cut is name."""
+        from .shape_patterns import batches, loops
+        groups = []
+        for parity in range(families):
+            family = [piece for key, piece in pieces if key % families == parity]
+            groups.extend(batches(family, MAX_SEGMENTS))
+        if not groups:
+            raise ProgramError('PATTERN_EMPTY', f"{name}: the pattern leaves nothing in its region", component=name)
+        if direction is None:
+            direction = tuple(-v for v in self._plane_normal(plane))
+        current = host
+        for index, group in enumerate(groups, 1):
+            segments = [('line', a, b) for polygon in group for loop in loops(polygon)
+                        for a, b in zip(loop, loop[1:] + loop[:1])]
+            outline = self.outline(f'{name}_Outline{index}', plane, segments)
+            current = self.extrude(name if index == len(groups) else f'{name}_Cut{index}', outline, operation='cut',
+                                   direction=direction, depth=depth, scope=[current])
+        return current
+
+    def relief(self, name, host, plane, *, pattern, region, depth=.5, exclude=(), direction=None):
+        """Joints cut into a flat face of host: pattern {'kind': 'brick',
+        'course': 2.4, 'brick': 6.0, 'bed_joint': 0.5, 'head_joint': 0.8, 'offset': 0.5}, {'kind': 'grid', 'cell_u',
+        'cell_v', 'joint'} or {'kind': 'lines', 'pitch', 'width', 'angle'}; region (u0, v0, u1, v1) in plane
+        coordinates; exclude: polygons [(u, v), ...] without joints (openings, 0.3 mm around them too); depth along
+        direction (default against the plane normal). A few cut features of up to 256 segments each instead of one
+        per brick; RELIEF_SLIVER warns of strips of material under 0.3 mm."""
+        from .shape_patterns import brick_courses, clip, grid_rows, line_strips, slivers
+        generators = {'brick': brick_courses, 'grid': grid_rows, 'lines': line_strips}
+        if not isinstance(pattern, dict) or pattern.get('kind') not in generators:
+            raise ProgramError('INVALID_PATTERN', "pattern is {'kind': 'brick' | 'grid' | 'lines', ...}", component=name)
+        numbers = {key: (float(scalar(value).evaluate(self.values)) if key != 'kind' else value)
+                   for key, value in pattern.items()}
+        try:
+            area = [float(scalar(v).evaluate(self.values)) for v in region]
+        except (ProgramError, TypeError):
+            area = []
+        if len(area) != 4 or area[0] >= area[2] or area[1] >= area[3]:
+            raise ProgramError('INVALID_PATTERN', 'region of a relief is a box (u0, v0, u1, v1) with u0 < u1 and '
+                               'v0 < v1 in plane coordinates; leave openings out with exclude=[polygons]',
+                               component=name)
+        holes = [[tuple(float(scalar(v).evaluate(self.values)) for v in point) for point in polygon]
+                 for polygon in exclude]
+        try:
+            pieces = clip(generators[pattern['kind']](area, numbers), area, holes, grow=.3)
+        except (ValueError, KeyError) as exc:
+            raise ProgramError('INVALID_PATTERN', f'{name}: {exc.args[-1] if exc.args else exc}',
+                               component=name) from None
+        material = []
+        if numbers['kind'] == 'brick':
+            material = [('brick height', numbers['course'] - numbers.get('bed_joint', .5)),
+                        ('brick length', numbers['brick'] - numbers.get('head_joint', .5))]
+        elif numbers['kind'] == 'grid':
+            material = [('tile', min(numbers['cell_u'], numbers['cell_v']) - numbers.get('joint', .5))]
+        else:
+            material = [('land between lines', numbers['pitch'] - numbers.get('width', .5))]
+        thin = [label for label, size in material if size < .3] + (['joint pieces'] if slivers(pieces) else [])
+        if thin:
+            self.pattern_warnings.append({'code': 'RELIEF_SLIVER', 'component': name, 'thin': thin,
+                                          'action': 'strips under 0.3 mm print as slivers or break: widen the '
+                                                    'bricks or narrow the joints'})
+        return self._pattern_cuts(name, host, plane, pieces, depth, direction)
+
+    def _plane_frame(self, plane):
+        """(origin, x, y, normal) of a plane in model mm: plane coordinates u = (p - origin) . x, v = (p - origin) . y
+        ('Front': X, Y; 'Top': X, -Z; 'Right': -Z, Y; a model.plane: its origin and x_dir)."""
+        named = {'Front': ((0., 0., 0.), (1., 0., 0.), (0., 1., 0.), (0., 0., 1.)),
+                 'Top': ((0., 0., 0.), (1., 0., 0.), (0., 0., -1.), (0., 1., 0.)),
+                 'Right': ((0., 0., 0.), (0., 0., -1.), (0., 1., 0.), (1., 0., 0.))}
+        if isinstance(plane, str) and plane in named:
+            return named[plane]
+        key = plane.name if isinstance(plane, Component) else plane
+        node = next((n for n in self.nodes if n['id'] == key and n['kind'] == 'plane'), None)
+        if node is None or node['geometry']['mode'] != 'normal':
+            raise ProgramError('INVALID_PLANE', f'{key}: a footprint takes Front, Top, Right or a model.plane with '
+                               'origin and normal', component=key)
+        g = node['geometry']
+        origin = [float(scalar(v).evaluate(self.values)) for v in g['origin']]
+        n = self._plane_normal(plane)
+        x = [float(scalar(v).evaluate(self.values)) for v in g['x_dir']] if g.get('x_dir') else \
+            ([0., 0., -1.] if abs(n[0]) > .9 else [1., 0., 0.])
+        d = sum(a * b for a, b in zip(x, n))
+        x = [a - d * b for a, b in zip(x, n)]
+        size = math.sqrt(sum(v * v for v in x))
+        x = [v / size for v in x]
+        y = [n[1] * x[2] - n[2] * x[1], n[2] * x[0] - n[0] * x[2], n[0] * x[1] - n[1] * x[0]]
+        return tuple(origin), tuple(x), tuple(y), tuple(n)
+
+    def footprint(self, name, part, plane='Top', *, bodies=None, offset=.25, tolerance=.02):
+        """The outline of the bodies of another part projected onto plane, grown by offset: pockets for the modules of a
+        game model were computed in shapely outside the server and pasted as numbers, so a change of a module silently
+        broke its seat. part: the absolute path of a part a shape program made (its .shape.json); bodies: the component
+        names of its bodies (default all). The footprint follows that program each time this one runs; get_model_context
+        of this part names a source that changed since this part was built (FOOTPRINT_SOURCE_CHANGED). Returns an
+        outline for model.extrude."""
+        import json as _json
+        from pathlib import Path as _Path
+        source = _Path(str(part))
+        sidecar = source.with_suffix('.shape.json')
+        if not source.is_absolute() or not sidecar.is_file():
+            raise ProgramError('FOOTPRINT_SOURCE_MISSING', f"footprint '{name}': {part} is not an absolute path of a "
+                               'part a shape program made (no .shape.json beside it)', component=name)
+        record = _json.loads(sidecar.read_text(encoding='utf-8'))
+        values = {key: item['value'] for key, item in ((record.get('program') or {}).get('parameters') or {}).items()
+                  if isinstance(item, dict) and 'value' in item}
+        from .shape_draft import draft_components
+        other = run_program(record['source'], values)
+        drafted = draft_components(other)
+        wanted = set(bodies) if bodies else None
+        solids = [item['solid'] for key, item in drafted.items()
+                  if item.get('solid') is not None and not item.get('consumed_by') and not item.get('helper')
+                  and (wanted is None or key in wanted)]
+        if not solids:
+            raise ProgramError('FOOTPRINT_EMPTY', f"footprint '{name}': no drafted body of {source.name}"
+                               + (f' named {sorted(wanted)}' if wanted else ''), component=name)
+        from manifold3d import JoinType, Manifold
+        origin, x, y, n = self._plane_frame(plane)
+        moved = [[x[0], x[1], x[2], -sum(a * b for a, b in zip(x, origin))],
+                 [y[0], y[1], y[2], -sum(a * b for a, b in zip(y, origin))],
+                 [n[0], n[1], n[2], -sum(a * b for a, b in zip(n, origin))]]
+        union = Manifold.batch_boolean(solids, __import__('manifold3d').OpType.Add) if len(solids) > 1 else solids[0]
+        shadow = union.transform(moved).project()
+        grow = float(scalar(offset).evaluate(self.values))
+        if grow:
+            shadow = shadow.offset(grow, JoinType.Round, 2., 32)
+        rings = [ring for ring in shadow.simplify(float(tolerance)).to_polygons() if len(ring) >= 3]
+        segments = []
+        for ring in rings:
+            points = [(round(float(u), 4), round(float(v), 4)) for u, v in ring]
+            segments += [('line', a, b) for a, b in zip(points, points[1:] + points[:1]) if a != b]
+        if not segments or len(segments) > MAX_SEGMENTS:
+            raise ProgramError('FOOTPRINT_TOO_COMPLEX', f"footprint '{name}': {len(segments)} segments (at most "
+                               f'{MAX_SEGMENTS}): raise tolerance or name fewer bodies', component=name,
+                               segments=len(segments))
+        self.footprint_sources.append({'component': name, 'part': str(source),
+                                       'program_hash': (record.get('program') or {}).get('program_hash')})
+        return self.outline(name, plane, segments)
+
+    def pattern_inlay(self, name, host, plane, region, depth, *, pattern, colors, clearance=0., min_width=.8,
+                      direction=None):
+        """A multi-colour inlay by a pattern: a pocket of region (a polygon
+        [(u, v), ...] in plane coordinates) depth deep in host, and the bodies that fill it, stripes of colors[0] and
+        the land between them of colors[1] ({'kind': 'stripes', 'pitch': 3.2, 'width': 1.6, 'angle': 45}). The phase
+        of the stripes is chosen so that no piece is narrower than min_width (two lines of a 0.4 mm nozzle); pieces
+        still narrower join the other colour (PATTERN_ISLANDS names them). clearance shrinks every piece by half of
+        it a side. Each piece is a body named <name>_A<i> / <name>_B<i> with its colour. Returns the host with the
+        pocket (named name)."""
+        from shapely.geometry import Polygon
+        from .shape_patterns import line_strips, loops, polygons_of
+        if not isinstance(pattern, dict) or pattern.get('kind') != 'stripes':
+            raise ProgramError('INVALID_PATTERN', "pattern is {'kind': 'stripes', 'pitch', 'width', 'angle'}",
+                               component=name)
+        if not isinstance(colors, (list, tuple)) or len(colors) != 2:
+            raise ProgramError('INVALID_PATTERN', 'colors are two colours: the stripes and the land', component=name)
+        numbers = {key: float(scalar(value).evaluate(self.values)) for key, value in pattern.items() if key != 'kind'}
+        outline = Polygon(self._region_points(name, region))
+        if not outline.is_valid or outline.area <= 0:
+            raise ProgramError('INVALID_PATTERN', 'region is a box (u0, v0, u1, v1) or a simple polygon of three or '
+                               'more points [(u, v), ...] in plane coordinates', component=name)
+        limit, gap = float(scalar(min_width).evaluate(self.values)), float(scalar(clearance).evaluate(self.values))
+        box = outline.bounds
+
+        def split(phase):
+            stripes = [piece for _, piece in line_strips(box, {**numbers, 'phase': phase})]
+            from shapely.ops import unary_union
+            a = unary_union(stripes).intersection(outline)
+            b = outline.difference(a)
+            pieces_a, pieces_b = polygons_of(a), polygons_of(b)
+            thin = [p for p in pieces_a + pieces_b if p.length and 2 * p.area / p.length < limit / 2.]
+            return thin, pieces_a, pieces_b
+        best = min((split(numbers['pitch'] * k / 16.) for k in range(16)), key=lambda found: (len(found[0]),
+                                                                                             -min((p.area for p in found[1] + found[2]), default=0)))
+        thin, pieces_a, pieces_b = best
+        if thin:
+            # A piece still too thin joins its neighbour of the other colour.
+            pieces_a = [p for p in pieces_a if p not in thin]
+            from shapely.ops import unary_union
+            pieces_b = polygons_of(outline.difference(unary_union(pieces_a))) if pieces_a else [outline]
+            self.pattern_warnings.append({'code': 'PATTERN_ISLANDS', 'component': name, 'count': len(thin),
+                                          'action': f'{len(thin)} piece(s) under {limit:g} mm joined the other colour'})
+        if direction is None:
+            direction = tuple(-v for v in self._plane_normal(plane))
+        ring = loops(outline)
+        segments = [('line', a, b) for loop in ring for a, b in zip(loop, loop[1:] + loop[:1])]
+        pocket_outline = self.outline(f'{name}_PocketOutline', plane, segments)
+        pocket = self.extrude(name, pocket_outline, operation='cut', direction=direction, depth=depth, scope=[host])
+        for label, colour, pieces in (('A', colors[0], pieces_a), ('B', colors[1], pieces_b)):
+            for index, piece in enumerate(pieces, 1):
+                if gap > 0:
+                    piece = piece.buffer(-gap / 2., join_style=2)
+                for part in polygons_of(piece):
+                    loop_list = loops(part)
+                    if not loop_list:
+                        continue
+                    piece_name = f'{name}_{label}{index}'
+                    segments = [('line', a, b) for loop in loop_list for a, b in zip(loop, loop[1:] + loop[:1])]
+                    profile = self.outline(piece_name + '_Outline', plane, segments)
+                    body = self.extrude(piece_name, profile, operation='new', direction=direction, depth=depth)
+                    self.appearance(body, colour)
+                    break
+        return pocket
+
+    def _region_points(self, name, region):
+        """[(u, v), ...] of a region given as a box (u0, v0, u1, v1), as relief takes it, or as a polygon. The MCP check
+        of 6.46.0rc58 passed the box of a relief to pattern_inlay and got a TypeError instead of an answer."""
+        try:
+            values = list(region)
+            if len(values) == 4 and not any(isinstance(v, (list, tuple)) for v in values):
+                u0, v0, u1, v1 = [float(scalar(v).evaluate(self.values)) for v in values]
+                return [(u0, v0), (u1, v0), (u1, v1), (u0, v1)]
+            points = [tuple(float(scalar(v).evaluate(self.values)) for v in point) for point in values]
+        except (ProgramError, TypeError, ValueError):
+            points = []
+        if len(points) < 3 or any(len(point) != 2 for point in points):
+            raise ProgramError('INVALID_PATTERN', 'region is a box (u0, v0, u1, v1) or a polygon [(u, v), ...] of three '
+                               'or more points in plane coordinates', component=name)
+        return points
+
+    def print_settings(self, target, *, down=None, supports=None, brim_mm=None):
+        """How export_model prints the body of a component.
+
+        down: the direction (model coordinates) that goes onto the bed, e.g. (0, -1, 0); without it the
+        orientation is chosen from the flat faces (contact area, overhangs, height). supports: 'tree',
+        'normal' or 'none'; brim_mm: a brim of that width. Changes no geometry and rebuilds nothing.
+        """
+        name = target.name if isinstance(target, Component) else identifier(target)
+        rule = {}
+        if down is not None:
+            try:
+                rule['down'] = [float(scalar(v).evaluate(self.values)) for v in down]
+                assert len(rule['down']) == 3 and math.sqrt(sum(v * v for v in rule['down'])) > 1e-9
+            except Exception as exc:
+                raise ProgramError('INVALID_PRINT', 'down is a direction (x, y, z) in model coordinates') from exc
+        if supports is not None:
+            if supports not in ('tree', 'normal', 'none'):
+                raise ProgramError('INVALID_PRINT', "supports is 'tree', 'normal' or 'none'")
+            rule['supports'] = supports
+        if brim_mm is not None:
+            value = float(scalar(brim_mm).evaluate(self.values))
+            if not 0 <= value <= 50:
+                raise ProgramError('INVALID_PRINT', 'brim_mm is 0 to 50')
+            rule['brim_mm'] = value
+        self.print_rules['settings'][name] = {**self.print_rules['settings'].get(name, {}), **rule}
+
+    def print_group(self, name, members, *, down=None):
+        """Print several components as one multi-colour object (an AMS plate): model.print_group('Hazard insert',
+        [yellow, black]). down as in print_settings, for the group as a whole."""
+        label = str(name).strip()
+        names = [item.name if isinstance(item, Component) else identifier(item) for item in members]
+        if not label or len(label) > 64 or not names:
+            raise ProgramError('INVALID_PRINT', 'print_group takes a name and a list of components')
+        group = {'name': label, 'components': names}
+        if down is not None:
+            group['down'] = [float(scalar(v).evaluate(self.values)) for v in down]
+        self.print_rules['groups'].append(group)
+
+    def print_option(self, name, members, *, replaces=()):
+        """Components printed instead of others, on a plate of their own named OPTION: model.print_option(
+        'Door_AMS', [door_ams, emblem_ams], replaces=['Door', 'Emblem'])."""
+        label = str(name).strip()
+        names = [item.name if isinstance(item, Component) else identifier(item) for item in members]
+        replaced = [item.name if isinstance(item, Component) else identifier(item) for item in replaces]
+        if not label or len(label) > 64 or not names:
+            raise ProgramError('INVALID_PRINT', 'print_option takes a name and a list of components')
+        self.print_rules['options'].append({'name': label, 'components': names, 'replaces': replaced})
+
     def accept_warning(self, code, *, component=None, min_gap_mm=None, warning_id=None, reason=None):
         """Accept a known, harmless warning: it leaves warnings and is listed in accepted_warnings.
 
@@ -328,6 +687,8 @@ class ShapeProgram:
         original = scalar(value).evaluate({})
         actual = scalar(self.overrides.get(name, original)).evaluate({})
         self.parameters[name] = {"value": actual, "default": original, "unit": unit}
+        # Errors about a parameter name its program line.
+        self.parameter_lines[name] = program_lines()[0]
         return Expr("parameter", (name,))
 
     def value(self, expression):
@@ -456,16 +817,24 @@ class ShapeProgram:
             options['spans'] = 'smooth'
         return self._add(name, 'loft', sections=parsed, **options)
 
-    def half_space(self, name, point, normal, *, size=60):
+    def half_space(self, name, point, normal, *, size=None):
         """A solid slab filling the side of the plane through point that normal points to.
 
         A size x size square on the plane, size deep along normal; combine it as a difference to cut
         a body by the plane (model.plane_cut does both). normal is a constant direction; point may use
         parameters. Natively one prism and one placement, no helper geometry.
+
+        size=None (the default): the slab covers what it cuts. compile()
+        makes it 2 x (the distance from point to the farthest corner of the drafted box of its targets) + 10 mm and
+        writes that into the slab, so the native cut is the same. Up to 6.46.0rc55 the default was a 60 mm square
+        around point: bodies farther than 30 mm from it kept their far side without a word.
         """
         identifier(name)
         if len(name) > 42:
             raise ProgramError('INVALID_NAME', 'half_space names use at most 42 characters', component=name)
+        if size is not None and (isinstance(size, bool) or not isinstance(size, (int, float, Expr))):
+            raise ProgramError('INVALID_NUMBER', 'half_space size is a number of mm or None (sized to its target)',
+                               component=name)
         direction = vector(normal)
         if any(v.op != 'literal' for v in direction):
             raise ProgramError('INVALID_DIRECTION', 'half_space normal must be a constant vector', component=name)
@@ -474,10 +843,13 @@ class ShapeProgram:
         if length < 1e-12:
             raise ProgramError('INVALID_DIRECTION', 'half_space normal must be nonzero', component=name)
         nx, ny, nz = nx / length, ny / length, nz / length
-        side = scalar(size)
+        # A provisional 60 mm until compile() knows the box of the target.
+        side = scalar(AUTO_SLAB_MM if size is None else size)
         half = side / 2
         slab = self.prism(name + '_Slab', [(-half, -half), (half, -half), (half, half), (-half, half)], side,
                           center=(0, 0, half), axis='Z')
+        self._half_spaces[name] = {'point': vector(point), 'normal': (nx, ny, nz), 'slab': name + '_Slab',
+                                   'size': None if size is None else side, 'target': None}
         # Extrinsic X then Y rotation that turns local +Z onto the normal.
         rx = -math.asin(max(-1., min(1., ny)))
         ry = math.atan2(nx, nz) if math.hypot(nx, nz) > 1e-12 else 0.
@@ -488,15 +860,22 @@ class ShapeProgram:
                                'or build the prism directly', component=name)
         return self.place(name, [slab], frame=self.frame(origin=point, rotation=rotation))
 
-    def plane_cut(self, name, component, point, normal, *, size=60):
-        """Cut away the side of the plane through point that normal points to: a difference with a half_space."""
+    def plane_cut(self, name, component, point, normal, *, size=None):
+        """Cut away the side of the plane through point that normal points to: a difference with a half_space.
+
+        size=None (the default): the cutter covers the whole component on that side (R-01); a number keeps a
+        size x size square around point, and analyze warns PLANE_CUT_PARTIAL when the component reaches past it.
+        """
         cutter = self.half_space(name + '_Cut', point, normal, size=size)
+        self._half_spaces[name + '_Cut']['target'] = component.name if isinstance(component, Component) else component
         return self.combine(name, [component, cutter], operation='difference')
 
     def tube(self, name, points, radius):
         """Create a circular native sweep along a spatial interpolating path."""
         if not 2 <= len(points) <= 24:
-            raise ProgramError("INVALID_PATH", "Use 2-24 spatial path points")
+            # The refusal names the tube and the count.
+            raise ProgramError("INVALID_PATH", f"tube '{name}': {len(points)} path points; use 2-24 spatial path "
+                               "points", component=name, kind='tube', points=len(points))
         points = tuple(vector(p) for p in points)
         options = {}
         if len(points) == 2:
@@ -508,6 +887,68 @@ class ShapeProgram:
             options.update(self._path_recipe(name))
         self._add(name, "tube", points=points, radius=scalar(radius), **options)
         return Component(name, points[0], points[-1])
+
+    def pipe(self, name, points, radius, bend_radius):
+        """A tube along straight runs through points with every corner rounded by an arc of bend_radius tangent to
+        both runs: one sweep along lines and arcs, exact bends instead of
+        a spline. bend_radius must exceed radius (BEND_RADIUS_TOO_SMALL); a bend must fit its runs
+        (PIPE_BEND_TOO_LONG). path_point and path_tangent work on it as on a tube."""
+        from .shape_pipe import pipe_segments
+        if not 2 <= len(points) <= 24:
+            raise ProgramError('INVALID_PATH', f"pipe '{name}': {len(points)} points; use 2-24 corner points",
+                               component=name, kind='pipe', points=len(points))
+        points = tuple(vector(p) for p in points)
+        radius, bend = scalar(radius), scalar(bend_radius)
+        r, b = float(radius.evaluate(self.values)), float(bend.evaluate(self.values))
+        if not b > r:
+            raise ProgramError('BEND_RADIUS_TOO_SMALL', f"pipe '{name}': bend_radius {b:g} must exceed the pipe radius "
+                               f'{r:g}', component=name, bend_radius=b, radius=r)
+        try:
+            pipe_segments([[float(scalar(v).evaluate(self.values)) for v in p] for p in points], b)
+        except ValueError as exc:
+            code, message, details = exc.args
+            raise ProgramError(code, f"pipe '{name}': {message}", component=name, **details) from None
+        options = self._path_recipe(name) if len(points) > 2 else {}
+        self._add(name, 'tube', points=points, radius=radius, bend_radius=bend, **options)
+        return Component(name, points[0], points[-1])
+
+    def helix(self, name, radius, pitch, turns, wire_radius, *, center=(0, 0, 0), axis='Y', handed='right',
+              start_deg=0):
+        """A coil: a circle of wire_radius swept along a helix of radius about axis through center, climbing pitch
+        per turn for turns turns. The helix is one exact equation curve;
+        handed='left' turns the other way. Turns that touch (2 x wire_radius >= pitch) are refused."""
+        if axis not in ('X', 'Y', 'Z') or handed not in ('right', 'left'):
+            raise ProgramError('INVALID_HELIX', "axis is 'X', 'Y' or 'Z'; handed is 'right' or 'left'", component=name)
+        values = {key: float(scalar(value).evaluate(self.values)) for key, value in
+                  (('radius', radius), ('pitch', pitch), ('turns', turns), ('wire', wire_radius),
+                   ('start', start_deg))}
+        if not (values['radius'] > 0 and values['pitch'] > 0 and 0 < values['turns'] <= 200 and values['wire'] > 0):
+            raise ProgramError('INVALID_HELIX', f"helix '{name}': radius, pitch and wire_radius are positive, turns 0-200",
+                               component=name)
+        if values['wire'] >= values['radius']:
+            raise ProgramError('INVALID_HELIX', f"helix '{name}': wire_radius {values['wire']:g} must be smaller than "
+                               f"the helix radius {values['radius']:g}", component=name)
+        if 2 * values['wire'] >= values['pitch']:
+            raise ProgramError('COIL_TURNS_TOUCH', f"helix '{name}': the turns touch (2 x wire_radius "
+                               f"{2 * values['wire']:g} >= pitch {values['pitch']:g})", component=name)
+        center = vector(center)
+        geometry = {'radius': values['radius'], 'pitch': values['pitch'], 'turns': values['turns'],
+                    'center': [float(scalar(v).evaluate(self.values)) for v in center], 'axis': axis,
+                    'handed': handed, 'start_deg': values['start']}
+        from .shape_pipe import helix_point
+        start, end = helix_point(geometry, 0.), helix_point(geometry, 1.)
+        self._add(name, 'tube', points=(tuple(scalar(v) for v in start), tuple(scalar(v) for v in end)),
+                  radius=scalar(wire_radius), helix=geometry)
+        return Component(name, tuple(scalar(v) for v in start), tuple(scalar(v) for v in end))
+
+    def thread(self, name, host, *, radius, pitch, length, depth, center=(0, 0, 0), axis='Y', internal=False,
+               handed='right'):
+        """A thread on host (H-20): a coil of wire radius depth along a helix of radius (the rod or hole surface)
+        joined to host (external) or cut from it (internal=True), over length from center along axis. The profile is
+        round (a knuckle thread): print threads of M6 and larger this way; a 60-degree profile is not built."""
+        turns = float(scalar(length).evaluate(self.values)) / float(scalar(pitch).evaluate(self.values))
+        coil = self.helix(name + '_Coil', radius, pitch, turns, depth, center=center, axis=axis, handed=handed)
+        return self.combine(name, [host, coil], operation='difference' if internal else 'union')
 
     def _path_recipe(self, name):
         """New interpolated paths draw each segment in the direction SolidWorks solves without a warning."""
@@ -554,7 +995,10 @@ class ShapeProgram:
         """
         if not isinstance(points, (list, tuple)) or not 3 <= len(points) <= 64 or any(
                 not isinstance(q, (list, tuple)) or len(q) != 2 for q in points):
-            raise ProgramError('INVALID_PROFILE', 'Use 3-64 (a, b) outline points')
+            count = len(points) if isinstance(points, (list, tuple)) else None
+            raise ProgramError('INVALID_PROFILE', f"prism '{name}': use 3-64 (a, b) outline points" +
+                               (f' ({count} given)' if count is not None else ''), component=name, kind='prism',
+                               **({'points': count} if count is not None else {}))
         options = {'axis': axis} if build_axis(axis) != 'Z' else {}
         options.update(self._prism_recipe(name))
         return self._add(name, 'prism', points=[tuple(scalar(v) for v in q) for q in points],
@@ -788,8 +1232,10 @@ class ShapeProgram:
         else:
             geometry['seeds'] = self._seeds([plane], output='plane', argument='plane')
         if not isinstance(segments, (list, tuple)) or not 1 <= len(segments) <= MAX_SEGMENTS:
-            raise ProgramError('INVALID_OUTLINE', f"outline '{name}' needs 1 to {MAX_SEGMENTS} segments",
-                               component=name)
+            raise ProgramError('INVALID_OUTLINE', f"outline '{name}' needs 1 to {MAX_SEGMENTS} segments" +
+                               (f' ({len(segments)} given)' if isinstance(segments, (list, tuple)) else ''),
+                               component=name, kind='outline',
+                               **({'segments_given': len(segments)} if isinstance(segments, (list, tuple)) else {}))
         size = 2 if coords == 'plane' else 3
         usage = "use ('line', a, b), ('arc', a, mid, b), ('spline', points[, True]) or ('circle', center, radius)"
 
@@ -1425,6 +1871,23 @@ class ShapeProgram:
         if node['kind'] not in {'tube','variable_tube'}:
             raise ProgramError('UNSUPPORTED_PATH_ANCHOR','Use tube, variable_tube or their single-seed placement')
         p=g['points']
+        if g.get('bend_radius') is not None:
+            # R-08: a pipe; segment is the straight run, fraction along the whole pipe from its start to the run end.
+            from .shape_pipe import along, pipe_segments
+            fraction=float(t.evaluate(self.values))
+            if isinstance(segment,bool) or not isinstance(segment,int) or not 0<=segment<len(p)-1 or not 0<=fraction<=1:
+                raise ProgramError('INVALID_PATH_ANCHOR','Use an existing integer segment and fraction in [0,1]')
+            numeric=[[float(scalar(v).evaluate(self.values)) for v in q] for q in p]
+            parts=pipe_segments(numeric,float(g['bend_radius'].evaluate(self.values)))
+            runs=[s for s in parts if s[0]=='line']
+            if segment<len(runs):
+                a,b=runs[segment][1],runs[segment][2]
+                point=[x+(y-x)*fraction for x,y in zip(a,b)]
+                direction=[y-x for x,y in zip(a,b)]
+                size=math.sqrt(sum(v*v for v in direction)) or 1.
+                return tuple(scalar(v/size) for v in direction) if tangent else tuple(scalar(v) for v in point)
+            point,direction=along(parts,fraction)
+            return tuple(scalar(v) for v in (direction if tangent else point))
         if isinstance(segment,bool) or not isinstance(segment,int) or not 0<=segment<len(p)-1 or not 0<=t.evaluate(self.values)<=1:
             raise ProgramError('INVALID_PATH_ANCHOR','Use an existing integer segment and fraction in [0,1]')
         i=segment;a,b=p[i],p[i+1]
@@ -1582,6 +2045,7 @@ class ShapeProgram:
             except ProgramError as exc:
                 self._locate(exc, node)
                 raise
+        plane_cuts = self._size_half_spaces(resolved, body_counts) if self._half_spaces else []
         source_graph = encode({"parameters": self.parameters, "nodes": self.nodes})
         digest = hashlib.sha256(json.dumps(
             source_graph, sort_keys=True, allow_nan=False).encode()).hexdigest()
@@ -1595,10 +2059,84 @@ class ShapeProgram:
                 "component_lines": {name: lines[0] for name, lines in self.lines.items() if lines[0]},
                 "component_call_lines": {name: lines[1] for name, lines in self.lines.items()
                                          if lines[1] and lines[1] != lines[0]},
+                **({"parameter_lines": {name: line for name, line in self.parameter_lines.items() if line}}
+                   if any(self.parameter_lines.values()) else {}),
                 **({"accepted_warnings": list(self.accepted_warnings)} if self.accepted_warnings else {}),
                 **({"appearances": self._checked_appearances()} if self.appearances else {}),
+                # R-03: how export_model prints the bodies; not part of the hash.
+                **({"print": self._checked_print()} if any(self.print_rules.values()) else {}),
+                # R-09/R-11: warnings of the pattern helpers; H-21: branches chosen at the parameter values.
+                **({"pattern_warnings": list(self.pattern_warnings) + [
+                    {'code': 'BRANCH_FIXED_AT_BUILD', 'line': item['line'], 'parameters': sorted(item['parameters']),
+                     'action': 'this comparison is decided when the program runs: an edit with other parameters '
+                               'runs it again, a native parameter changed in SolidWorks does not switch it'}
+                    for item in self.branches.values()]} if self.pattern_warnings or self.branches else {}),
+                **({"footprints": list(self.footprint_sources)} if self.footprint_sources else {}),
+                **({"branches": [{'line': item['line'], 'parameters': sorted(item['parameters']),
+                                  'results': item['results']} for item in self.branches.values()]}
+                   if self.branches else {}),
                 # The recipes (S7) and the nodes each one made, for the draft checks; not part of the hash.
-                **({"recipes": [dict(item) for item in self.recipes]} if self.recipes else {})}
+                **({"recipes": [dict(item) for item in self.recipes]} if self.recipes else {}),
+                # R-01: every half space with its plane, size and targets, for PLANE_CUT_PARTIAL; not part of the hash
+                # (the sizes are in the slab nodes).
+                **({"plane_cuts": plane_cuts} if plane_cuts else {})}
+
+    def _size_half_spaces(self, resolved, body_counts):
+        """The slabs of half spaces without size cover their targets.
+
+        The targets: the component of plane_cut, else the other inputs of every combine that takes the half space,
+        else every body of the program. Their box comes from the convex pieces of the draft (an upper bound of the
+        built extents); the slab side is 2 x the distance from point to the farthest corner + 10 mm, rounded up to
+        whole mm, and goes into the slab node itself (source and compiled), so the native prism is the same. Answers
+        the plane cuts for the draft check PLANE_CUT_PARTIAL.
+        """
+        from .shape_draft import _bounds, draft_components
+        index = {node['id']: position for position, node in enumerate(resolved)}
+        drafted = None
+        cuts = []
+        for name, cut in self._half_spaces.items():
+            if name not in index or cut['slab'] not in index:
+                continue
+            point = [float(v.evaluate(self.values)) for v in cut['point']]
+            targets = [cut['target']] if cut['target'] else [
+                seed for node in resolved if node['kind'] == 'combine' and name in node['geometry']['seeds']
+                for seed in node['geometry']['seeds'] if seed != name]
+            size = cut['size'].evaluate(self.values) if cut['size'] is not None else None
+            if size is None:
+                if drafted is None:
+                    drafted = draft_components({'nodes': resolved}, solids=False)
+                bodies = targets or [key for key, item in drafted.items()
+                                     if not item.get('helper') and key not in (name, cut['slab'])]
+                boxes = [box for box in (_bounds(drafted[key]['pieces']) for key in bodies if key in drafted) if box]
+                if boxes:
+                    low = [min(float(box[0][axis]) for box in boxes) for axis in range(3)]
+                    high = [max(float(box[1][axis]) for box in boxes) for axis in range(3)]
+                    reach = max(math.dist(point, (x, y, z)) for x in (low[0], high[0]) for y in (low[1], high[1])
+                                for z in (low[2], high[2]))
+                    size = float(math.ceil(2 * reach + AUTO_SLAB_MARGIN_MM))
+                    slab = self.nodes[index[cut['slab']]]
+                    half = scalar(size / 2)
+                    slab['geometry'].update(points=[(-half, -half), (half, -half), (half, half), (-half, half)],
+                                            depth=scalar(size), center=(scalar(0), scalar(0), half))
+                    resolved[index[cut['slab']]] = self._compile_node(slab, body_counts)
+                else:
+                    size = AUTO_SLAB_MM
+            cuts.append({'name': name, 'point': point, 'normal': list(cut['normal']), 'size': size,
+                         'auto': cut['size'] is None, **({'targets': targets} if targets else {})})
+        return cuts
+
+    def _checked_print(self):
+        known = {node['id'] for node in self.nodes}
+        named = set(self.print_rules['settings'])
+        for item in self.print_rules['groups'] + self.print_rules['options']:
+            named.update(item['components'])
+            named.update(item.get('replaces') or [])
+        unknown = sorted(named - known)
+        if unknown:
+            raise ProgramError('UNKNOWN_COMPONENT', 'model.print_* names no component: ' + ', '.join(unknown),
+                               components=unknown)
+        return {key: (dict(value) if isinstance(value, dict) else [dict(item) for item in value])
+                for key, value in self.print_rules.items() if value}
 
     def _checked_appearances(self):
         known = {node['id'] for node in self.nodes}
@@ -2078,6 +2616,7 @@ def _run_program(code, parameters, recipe_versions):
                 raise ProgramError("PROGRAM_LIMIT", "Program exceeded 50000 line steps")
         return trace
     previous = sys.gettrace()
+    active = _ACTIVE_PROGRAM.set(model)
     try:
         sys.settrace(trace)
         exec(compile(tree, PROGRAM_FILE, "exec"), namespace)
@@ -2097,6 +2636,7 @@ def _run_program(code, parameters, recipe_versions):
                            **({'call_line': top} if top and top != line else {})) from None
     finally:
         sys.settrace(previous)
+        _ACTIVE_PROGRAM.reset(active)
     result = model.compile()
     result["stdout"] = stream.getvalue()[:8000]
     return result

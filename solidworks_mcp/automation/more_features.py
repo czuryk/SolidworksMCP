@@ -894,10 +894,13 @@ class MoreFeatureOperations:
                     f"Export failed (errors={errors.value})",
                     SwErrors.swExportError, {"errors": errors.value})
 
-            return self._result(True, f"Exported: {filepath}",
+            # The answer names the document that was exported.
+            return self._result(True, f"Exported {self._get_doc_title(doc)}: {filepath}",
                               SwErrors.swSuccess,
                               {"path": filepath, "format": ext.lstrip("."),
-                               "size_bytes": os.path.getsize(filepath)})
+                               "size_bytes": os.path.getsize(filepath),
+                               "document": self._get_doc_title(doc),
+                               "document_path": self._get_doc_path(doc) or None})
         except Exception as e:
             logger.error(f"Export error: {e}\n{traceback.format_exc()}")
             return self._result(False, f"Error: {e}", SwErrors.swExportError)

@@ -22,7 +22,7 @@ import win32com.client
 
 from ..constants import SwErrors, SwSaveAsOptions
 from .. import __version__ as MCP_VERSION
-from .com_utils import (com_get, detect_modal_dialog, get_typed_module,
+from .com_utils import (close_name, com_get, detect_modal_dialog, get_typed_module,
                         out_i4, null_dispatch, read_scope)
 from .runtime import atomic_json_write, default_state_dir
 
@@ -286,7 +286,7 @@ class TransactionOperations:
             active=self._sw_app.ActiveDoc
             if active is None or Path(self._get_doc_path(active)).resolve() != source:
                 raise RuntimeError('Active document changed; automatic rollback will not touch another document')
-            self._sw_app.CloseDoc(self._get_doc_title(doc))
+            self._sw_app.CloseDoc(close_name(doc))
             shutil.copyfile(checkpoint,source)
             opened=self.open_document(str(source))
             active=self._sw_app.ActiveDoc

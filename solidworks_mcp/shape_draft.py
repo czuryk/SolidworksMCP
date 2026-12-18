@@ -313,7 +313,33 @@ def _plane_cut(target, cut):
     return None
 
 
+DRAFT_CACHE_SIZE = 2          # complete drafts kept per process
+_draft_cache = {}
+
+
 def draft_components(program, solids=True, time_budget=None):
+    """The draft of a compiled program; a complete draft of the same program (program_hash) is reused.
+
+    analyze then edit (or create) drafted the same program twice; a
+    large part (a brick wall of hundreds of extrudes) spent 17 s of an edit in that preflight. A draft that ran out of
+    its time budget is not kept."""
+    # program_hash covers the parameter values too: another value is another program.
+    key = (program.get('program_hash'), bool(solids)) \
+        if isinstance(program, dict) and program.get('program_hash') else None
+    cached = _draft_cache.get(key) if key else None
+    if cached is not None:
+        _draft_cache[key] = _draft_cache.pop(key)          # most recent last
+        return DraftResult({name: dict(item) for name, item in cached.items()}, {**cached.meta, 'cached': True})
+    result = _draft_components(program, solids, time_budget)
+    if key and not result.meta.get('timed_out'):
+        _draft_cache[key] = result
+        while len(_draft_cache) > DRAFT_CACHE_SIZE:
+            _draft_cache.pop(next(iter(_draft_cache)))
+        return DraftResult({name: dict(item) for name, item in result.items()}, dict(result.meta))
+    return result
+
+
+def _draft_components(program, solids=True, time_budget=None):
     """Convex pieces, exact draft solids and flags for every component of a compiled program.
 
     With manifold3d every primitive is also a closed mesh and every combine is evaluated, so

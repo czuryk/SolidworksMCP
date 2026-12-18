@@ -48,9 +48,9 @@ class NumbersTests(unittest.TestCase):
         end = program['nodes'][0]['geometry']['points'][1]
         for value, expected in zip(end, (10 * math.sin(.3), 10 * math.cos(.3), math.sqrt(30))):
             self.assertAlmostEqual(value, expected, places=12)
-        with self.assertRaises(ProgramError) as raised:
-            run_program("H = model.parameter('H', 30)\nflag = sin(H) > 0\nmodel.dome('D', 5, 4)\n")
-        self.assertEqual(raised.exception.details.get('line'), 2)
+        # A comparison is decided at the parameter values and named.
+        branched = run_program("H = model.parameter('H', 30)\nflag = sin(H) > 0\nmodel.dome('D', 5, 4)\n")
+        self.assertEqual([item['line'] for item in branched['branches']], [2])
 
     def test_the_square_root_of_a_negative_number_names_its_line(self):
         with self.assertRaises(ProgramError) as raised:

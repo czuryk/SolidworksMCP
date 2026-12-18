@@ -24,21 +24,84 @@ PRIMITIVES = {'revolve', 'prism', 'rounded_prism', 'tube', 'dome', 'ellipsoid', 
               'boundary_surface', 'loft_surface', 'planar_surface', 'offset_surface', 'thicken'}
 
 
-def _target(automation, document_path, expected_revision):
-    """Active document, record and revision; expected_revision is checked when given."""
+def _target(automation, document_path, expected_revision, assembly=False):
+    """Active document, record and revision; expected_revision is checked when given. assembly=True also takes an
+    assembly: its record is None, its revision that of get_model_context."""
     from .shape_observation import activate_target, canonical_path, document_revision, require_target
     from .shape_parametric import read_record
     if not isinstance(document_path, str) or not Path(document_path).is_absolute():
         raise ProgramError('INVALID_PATH', 'document_path must be an absolute saved part path')
     if expected_revision:
-        return require_target(automation, document_path, expected_revision)
+        return require_target(automation, document_path, expected_revision, assembly=assembly)
     activate_target(automation, document_path)
     doc, error = automation.get_active_doc()
     if error or canonical_path(automation._get_doc_path(doc)) != canonical_path(document_path):
         raise ProgramError('DOCUMENT_MISMATCH', 'The requested part could not be activated')
     with read_scope(automation):
+        if assembly and is_assembly(doc):
+            from .assembly_reading import assembly_revision
+            return doc, None, assembly_revision(automation, doc)
         record = read_record(doc)
         return doc, record, document_revision(doc, record)
+
+
+def is_assembly(doc):
+    try:
+        return int(com_get(doc, 'GetType', default=0) or 0) == 2
+    except Exception:
+        return False
+
+
+def assembled(meshes, bodies=None):
+    """capture() of labelled meshes ('<component>:<body>' of an assembly, '<part file>:<body>' of documents)."""
+    if bodies:
+        unknown = sorted(set(bodies) - set(meshes))
+        if unknown:
+            raise ProgramError('UNKNOWN_BODY', 'No body labelled ' + ', '.join(unknown) + ' (labels: '
+                               + ', '.join(sorted(meshes)[:12]) + ')', bodies=unknown)
+        meshes = {name: meshes[name] for name in bodies}
+    names = sorted(meshes)
+    return {'triangles': np.vstack([meshes[name]['triangles'] for name in names]),
+            'body': np.concatenate([np.full(len(meshes[name]['triangles']), i) for i, name in enumerate(names)]),
+            'faces': np.concatenate([meshes[name]['faces'] for name in names]), 'bodies': names, 'hidden': [],
+            'labelled': True}
+
+
+def label_boxes(model):
+    """{component: {'box': (low, high)}} of a labelled model: the box of the bodies of each component (or part)."""
+    boxes = {}
+    for index, name in enumerate(model['bodies']):
+        points = model['triangles'][model['body'] == index].reshape(-1, 3)
+        if not len(points):
+            continue
+        owner = name.rsplit(':', 1)[0]
+        low, high = points.min(axis=0), points.max(axis=0)
+        if owner in boxes:
+            low, high = np.minimum(low, boxes[owner]['box'][0]), np.maximum(high, boxes[owner]['box'][1])
+        boxes[owner] = {'box': (low, high)}
+    return {name: {'box': (low.tolist(), high.tolist())} for name, entry in boxes.items()
+            for low, high in [entry['box']]}
+
+
+def compared_model(automation, document_path, expected_revision, bodies=None, documents=None):
+    """(doc, record, revision, model, scope) of a comparison (R-07): the bodies of a part, of the visible components
+    of an assembly in its coordinates (labelled '<component>:<body>', record None) or of the part at document_path
+    with the parts of documents in one coordinate system ('<part file>:<body>'). scope {kind, documents?}."""
+    from .native_mesh import assembly_meshes, documents_meshes
+    from .shape_observation import canonical_path
+    doc, record, revision = _target(automation, document_path, expected_revision, assembly=not documents)
+    if is_assembly(doc):
+        with read_scope(automation):
+            model = assembled(assembly_meshes(automation, doc, detail=True), bodies)
+        return doc, None, revision, model, {'kind': 'assembly'}
+    if documents:
+        if not isinstance(documents, list) or not all(isinstance(path, str) for path in documents):
+            raise ProgramError('INVALID_ARGUMENT', 'documents is a list of absolute part paths')
+        paths = [document_path] + [path for path in documents if canonical_path(path) != canonical_path(document_path)]
+        meshes, revisions = documents_meshes(automation, paths, detail=True)
+        return doc, None, revision, assembled(meshes, bodies), {
+            'kind': 'documents', 'documents': [{'path': path, 'revision': revisions[path]} for path in paths]}
+    return doc, record, revision, capture(automation, doc, revision, bodies), {'kind': 'part'}
 
 
 def capture(automation, doc, revision, bodies=None):
@@ -307,7 +370,8 @@ def compare_mesh(automation, document_path, reference_mesh, expected_revision=No
                  align='none', tolerance_mm=.3, bodies=None, exclude=None, views=None, directory=None,
                  sample_spacing_mm=None, max_clusters=None, include=None, visible_only=False,
                  ignore_interfaces=False, metrics=None, normal_threshold_deg=8., crease_angle_deg=25.,
-                 crease_step_mm=None, accept=None, sections=None, baseline=None, feature_images=None):
+                 crease_step_mm=None, accept=None, sections=None, baseline=None, feature_images=None,
+                 documents=None):
     from ..mesh_compare import (MAX_CLUSTERS, angle_map, compare_meshes, crease_overlay,
                                 fit_translation, heat_map, load_reference, triangle_deviation)
     from ..mesh_features import field_delta
@@ -323,9 +387,11 @@ def compare_mesh(automation, document_path, reference_mesh, expected_revision=No
     if not isinstance(feature_images, list) or any(v not in {'normal', 'creases'} for v in feature_images):
         raise ProgramError('INVALID_ARGUMENT', "feature_images is a list of 'normal' and 'creases'")
     reference, reference_info = load_reference(reference_mesh, transform)
-    doc, record, revision = _target(automation, document_path, expected_revision)
     mark = time.perf_counter()
-    model = capture(automation, doc, revision, bodies)
+    # R-07: an assembly, or the part with documents=[...], is compared as one model.
+    doc, record, revision, model, scope = compared_model(automation, document_path, expected_revision, bodies,
+                                                         documents)
+    labelled = bool(model.get('labelled'))
     timings['tessellation'] = round((time.perf_counter() - mark) * 1000)
     mark = time.perf_counter()
     fitted = None
@@ -340,6 +406,9 @@ def compare_mesh(automation, document_path, reference_mesh, expected_revision=No
     zone_items = list(exclude or []) + list(include or []) + list(accept or [])
     if record and any(isinstance(item, dict) and 'component' in item for item in zone_items):
         drafted, boxes = _draft_boxes(record)
+    elif labelled:
+        # R-07: a component zone of an assembly (or a part of documents) is the box of its bodies.
+        boxes = label_boxes(model)
 
     def hidden_triangles(name):
         """A zone may name a hidden body that the compared model left out."""
@@ -347,7 +416,7 @@ def compare_mesh(automation, document_path, reference_mesh, expected_revision=No
         with read_scope(automation):
             return document_meshes(automation, doc, {name}, cache_key=mesh_cache_key(doc, revision))[name]
 
-    exclude, include, accept = (resolve_zones(items, model, boxes, hidden_triangles)
+    exclude, include, accept = (resolve_zones(items, model, boxes, None if labelled else hidden_triangles)
                                 for items in (exclude, include, accept))
     if directory is None:
         directory = str(Path(document_path).parent / (Path(document_path).stem + '_views'))
@@ -376,7 +445,7 @@ def compare_mesh(automation, document_path, reference_mesh, expected_revision=No
         if triangle is not None:
             location['_face'] = (model['bodies'][int(model['body'][triangle])], int(model['faces'][triangle]))
             wanted.add(location['_face'])
-    owners = face_owners(automation, doc, record, wanted)
+    owners = {} if labelled else face_owners(automation, doc, record, wanted)
     if record and drafted is None:
         drafted, boxes = _draft_boxes(record)
     for location in locations.values():
@@ -384,6 +453,8 @@ def compare_mesh(automation, document_path, reference_mesh, expected_revision=No
         location.pop('_triangle', None)
         if face is not None:
             location['body'] = face[0]
+            if labelled:
+                location['component'] = face[0].rsplit(':', 1)[0]
             if face in owners:
                 location['surface_components'] = [owners[face]]
         if drafted is not None:
@@ -396,6 +467,9 @@ def compare_mesh(automation, document_path, reference_mesh, expected_revision=No
     for cluster in named:
         body_index = Counter(model['body'][cluster['_triangles']].tolist()).most_common(1)[0][0]
         cluster['body'] = model['bodies'][body_index]
+        if labelled:
+            # R-07: '<component>:<body>' of an assembly, '<part file>:<body>' of documents.
+            cluster['component'] = cluster['body'].rsplit(':', 1)[0]
         surface = [owners[key] for key in cluster['_faces'] if key in owners]
         cluster['surface_components'] = list(dict.fromkeys(surface))
         if drafted is not None:
@@ -447,6 +521,7 @@ def compare_mesh(automation, document_path, reference_mesh, expected_revision=No
             result['delta_vs_baseline'] = {'baseline': baseline_path, **(delta or {'status': 'NOT_COMPARABLE'})}
     timings['total'] = round((time.perf_counter() - started) * 1000)
     data = {'document_path': document_path, 'revision': revision, 'reference': reference_info,
+            **({'model_scope': scope} if scope['kind'] != 'part' else {}),
             **({'fitted_alignment': fitted} if fitted else {}), 'bodies': model['bodies'], **hidden_note(model),
             'model_triangles': int(len(model['triangles'])), **result, 'images': images,
             **({'extra_images': [{k: item[k] for k in ('view', 'path', 'kind', 'legend')} for item in extra_images]}

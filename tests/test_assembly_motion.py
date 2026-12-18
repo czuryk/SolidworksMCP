@@ -313,7 +313,9 @@ class NativeSweepTests(unittest.TestCase):
         automation = SimpleNamespace(app=SimpleNamespace(GetMathUtility=lambda: utility))
         arm, post = SimpleNamespace(Name2='arm-1'), SimpleNamespace(Name2='post-1')
         with patch.object(motion, '_placed_copies', side_effect=lambda item: items[item.Name2]), \
-                patch.object(motion, 'measure_pair', side_effect=ball_pair):
+                patch.object(motion, 'measure_pair', side_effect=ball_pair), \
+                patch.object(motion, 'unmeasured_components', return_value=[]), \
+                patch.object(helpers, 'unmeasured_components', return_value=[]):
             found = motion.native_sweep(automation, None, [arm], (0, 0, 0), (0, 0, 1), 'turn', range(0, 360, 15),
                                         static=[post])
         self.assertFalse(found['passed'])
@@ -329,7 +331,9 @@ class NativeSweepTests(unittest.TestCase):
         automation = SimpleNamespace(app=SimpleNamespace(GetMathUtility=lambda: utility))
         pin, wall = SimpleNamespace(Name2='pin-1'), SimpleNamespace(Name2='wall-1')
         with patch.object(motion, '_placed_copies', side_effect=lambda item: items[item.Name2]), \
-                patch.object(motion, 'measure_pair', side_effect=ball_pair):
+                patch.object(motion, 'measure_pair', side_effect=ball_pair), \
+                patch.object(motion, 'unmeasured_components', return_value=[]), \
+                patch.object(helpers, 'unmeasured_components', return_value=[]):
             found = motion.native_sweep(automation, None, [pin], (0, 0, 0), (0, 0, 1), 'slide', [0, 4, 8, 12],
                                         static=[wall])
             self.assertAlmostEqual(found['first_contact']['position'], 8., delta=0.05)
@@ -350,7 +354,9 @@ class NativeSweepTests(unittest.TestCase):
     def test_a_body_in_contact_leaves_no_clearance(self):
         items, automation, arm, post = self._arm()
         with patch.object(motion, '_placed_copies', side_effect=lambda item: items[item.Name2]), \
-                patch.object(motion, 'measure_pair', side_effect=ball_pair):
+                patch.object(motion, 'measure_pair', side_effect=ball_pair), \
+                patch.object(motion, 'unmeasured_components', return_value=[]), \
+                patch.object(helpers, 'unmeasured_components', return_value=[]):
             found = motion.native_sweep(automation, None, [arm], (0, 0, 0), (0, 0, 1), 'turn', range(0, 360, 15),
                                         static=[post])
         at90 = found['positions'][6]
@@ -372,6 +378,8 @@ class NativeSweepTests(unittest.TestCase):
                                'ignore': []}]}
         with patch.object(motion, '_placed_copies', side_effect=lambda item: items[item.Name2]), \
                 patch.object(motion, 'measure_pair', side_effect=ball_pair), \
+                patch.object(motion, 'unmeasured_components', return_value=[]), \
+                patch.object(helpers, 'unmeasured_components', return_value=[]), \
                 patch.object(motion, '_tree_components', return_value=[arm, post]), \
                 patch.object(helpers, 'find_component', side_effect=lambda doc, name: components.get(name)):
             answer = programs.native_checks(automation, None, program, {'arm': 'arm-1', 'post': 'post-1'})[0]

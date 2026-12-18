@@ -484,6 +484,34 @@ def get_constants_module():
             return None
 
 
+def close_name(doc, fallback=None):
+    """What ISldWorks.CloseDoc takes for this document: its full path, else (never saved) its title.
+
+    Live 18.12.2026: two open documents may share a file name (box.SLDPRT of two folders), and CloseDoc(title) closed
+    the other one; CloseDoc(full path) closes exactly this one.
+    """
+    try:
+        path = str(com_get(doc, 'GetPathName', default='') or '')
+    except Exception:
+        path = ''
+    if path:
+        return path
+    title = str(com_get(doc, 'GetTitle', default=fallback) or fallback or '')
+    # MCP check of 6.46.0rc58: an unsaved STEP import titled r05.SLDASM, closed by its title, closed the saved
+    # r05.SLDASM that was open too (it could have discarded that one's changes). A document never saved takes a new
+    # title (SetTitle2) that no other document has, and is closed by that.
+    import uuid
+    unique = 'mcp-close-' + uuid.uuid4().hex[:12]
+    try:
+        if (typed(doc, 'IModelDoc2') or doc).SetTitle2(unique):
+            renamed = str(com_get(doc, 'GetTitle', default='') or '')
+            if renamed.lower().startswith(unique):
+                return renamed
+    except Exception:
+        pass
+    return title
+
+
 def resolve_solidworks_constant(name):
     """Resolve a SolidWorks enum by name from swconst.tlb."""
     get_constants_module()

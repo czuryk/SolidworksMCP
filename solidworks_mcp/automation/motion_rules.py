@@ -13,6 +13,7 @@ one body measured in 0.96 s.
 from __future__ import annotations
 
 import math
+import time
 
 VOLUME_EPS_MM3 = 1e-6        # an intersection smaller than this is no overlap (Boolean noise)
 SLACK_MM = 1e-3              # a clearance meets its minimum within this (body_relations.CLEARANCE_SLACK_MM)
@@ -98,16 +99,40 @@ def contact(found, min_clearance):
     return clearance is not None and (clearance <= TOUCH_MM or clearance + SLACK_MM < min_clearance)
 
 
-def sweep(positions, measure, min_clearance=0., bisections=BISECTIONS):
+def sweep(positions, measure, min_clearance=0., bisections=BISECTIONS, progress=None, deadline=None,
+          start_check=False):
     """Measure every position (measure(position) -> {overlap_mm3, clearance_mm, pairs, nearest {a, b}: the pair of
     the least clearance}); the first position that touches is narrowed down by bisection against the position before
     it. Answers {passed, margin_mm (the least clearance before the first contact), closest {position, clearance_mm,
     a, b} (where that clearance is), first_contact {position, between, pairs} or None, contacts {count, runs
     [[from, to]] (positions in a row that touch), pairs (the largest overlap, else the least clearance, of each)} or
-    None, positions [{position, clearance_mm (0 where the bodies overlap), overlap_mm3, pairs}]}."""
+    None, positions [{position, clearance_mm (0 where the bodies overlap), overlap_mm3, pairs}]}.
+
+    progress(done, total) after every position; deadline (time.monotonic())
+    stops the sweep before a position it has not reached: partial true, not_measured {count, from, to}, passed false.
+    start_check: the pose as built (position 0) is measured first, and bodies that overlap there abort the sweep
+    (aborted: start_in_contact): a broken pose had every position of a flipper in contact for 546 s.
+    """
+    positions = [float(position) for position in positions]
+    if start_check:
+        found = measure(0.)
+        overlap = found.get('overlap_mm3') or 0.
+        if overlap > VOLUME_EPS_MM3:
+            row = {'position': 0., 'clearance_mm': 0., 'overlap_mm3': _round(overlap),
+                   **({'pairs': found['pairs']} if found.get('pairs') else {})}
+            return {'passed': False, 'margin_mm': None, 'closest': None,
+                    'first_contact': {'position': 0., 'pairs': found.get('pairs') or []},
+                    'contacts': _contacts([row], [0]), 'aborted': 'start_in_contact',
+                    'not_measured': span(positions) if positions else None, 'positions': [row]}
     rows, touched, first, previous, margin, closest = [], [], None, None, None, None
-    for position in positions:
+    stopped = None
+    for index, position in enumerate(positions):
+        if deadline is not None and time.monotonic() > deadline:
+            stopped = positions[index:]
+            break
         found = measure(position)
+        if progress is not None:
+            progress(index + 1, len(positions))
         overlap = found.get('overlap_mm3') or 0.
         # Overlapping bodies have no clearance: the gap of the other pairs is not the clearance of the position.
         clearance = 0. if overlap > VOLUME_EPS_MM3 else found.get('clearance_mm')
@@ -136,8 +161,11 @@ def sweep(positions, measure, min_clearance=0., bisections=BISECTIONS):
             closest = {'position': row['position'], 'clearance_mm': _round(clearance),
                        **{key: value for key, value in (found.get('nearest') or {}).items() if key in ('a', 'b')}}
         previous = position
-    return {'passed': first is None, 'margin_mm': _round(margin), 'closest': closest, 'first_contact': first,
-            'contacts': _contacts(rows, touched) if touched else None, 'positions': rows}
+    answer = {'passed': first is None and not stopped, 'margin_mm': _round(margin), 'closest': closest,
+              'first_contact': first, 'contacts': _contacts(rows, touched) if touched else None, 'positions': rows}
+    if stopped:
+        answer.update(partial=True, not_measured=span(stopped), reason='BUDGET')
+    return answer
 
 
 def _contacts(rows, touched):

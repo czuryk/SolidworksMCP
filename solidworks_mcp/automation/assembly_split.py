@@ -42,7 +42,7 @@ from pathlib import Path
 import pythoncom
 
 from ..shape_program import ProgramError
-from .com_utils import array_r8, com_get, read_scope, typed
+from .com_utils import array_r8, close_name, com_get, read_scope, typed
 
 SOLIDS, KEEP_LOOK = 1, 1048576                         # swInsertPartImport* of swconst
 PART_DOCUMENT, SILENT = 1, 1
@@ -384,7 +384,7 @@ def _make_part(automation, app, template, source, stem, name, members, link, tar
         return record
     finally:
         # Saved, the part is titled after its file: closed by its first title it would stay loaded, invisible.
-        app.CloseDoc(str(com_get(model, 'GetTitle', default=title)))
+        app.CloseDoc(close_name(model, title))
 
 
 def _source_rules(source_doc):

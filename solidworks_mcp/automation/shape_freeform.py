@@ -28,6 +28,9 @@ from .shape_parametric import persist
 END_TOLERANCE_MM = 0.02       # an extrude ends within this of where it should along the interior ray
 FACE_TOLERANCE_MM = 1e-4      # a ray hit lies on the end face
 NO_CHANGE_MM3 = 1e-6
+# A variant whose change of volume is the draft's (manifold3d, exact for
+# blind, mid_plane and through_all ends) within 2 % + 0.5 mm3 is the planned extrude, whatever one ray says.
+DRAFT_VOLUME_RELATIVE, DRAFT_VOLUME_MM3 = .02, .5
 
 
 def build_freeform(c, spec):
@@ -341,19 +344,56 @@ def _end_spec(c, plan):
     return native_end, expected, record
 
 
-def _measure_end(c, plan, bodies):
-    """mm along the extrude direction from the outline plane to where the extrude ends on the interior ray:
-    the first face a boss leaves through, the floor a cut leaves; None without one."""
+def _measure_end(c, plan, bodies, expected=None):
+    """mm along the extrude direction from the outline plane to where the extrude ends on the interior rays: the first
+    face a boss leaves through, the floor a cut leaves; None without one. Rays from up to five interior points; a cut
+    counts the rays over material (their floor no deeper than expected), the result is the median."""
     direction = plan['direction']
-    if plan['operation'] == 'cut':
-        start = plan['interior']
-        hits = ray_hits(c.doc, bodies, start, direction)[0] if bodies else []
-        floor = next((h for h in hits if h['distance'] > 1e-4), None)
-        return None if floor is None else floor['distance']
-    start = sub(plan['interior'], scale(direction, 1e-3))
-    hits = ray_hits(c.doc, bodies, start, direction)[0] if bodies else []
-    cap = next((h for h in hits if h['exit'] and h['distance'] > 2e-3), None)
-    return None if cap is None else cap['distance'] - 1e-3
+    values = []
+    for point in plan.get('interiors') or [plan['interior']]:
+        if plan['operation'] == 'cut':
+            hits = ray_hits(c.doc, bodies, point, direction)[0] if bodies else []
+            floor = next((h for h in hits if h['distance'] > 1e-4), None)
+            values.append(None if floor is None else floor['distance'])
+        else:
+            start = sub(point, scale(direction, 1e-3))
+            hits = ray_hits(c.doc, bodies, start, direction)[0] if bodies else []
+            cap = next((h for h in hits if h['exit'] and h['distance'] > 2e-3), None)
+            values.append(None if cap is None else cap['distance'] - 1e-3)
+    found = sorted(value for value in values if value is not None)
+    if plan['operation'] == 'cut' and expected is not None:
+        over = [value for value in found if value <= expected + END_TOLERANCE_MM]
+        found = over or found
+    if not found:
+        return None
+    return found[len(found) // 2]
+
+
+def draft_volume_delta(c, plan, name):
+    """(volume change mm3 of the extrude in the exact draft, or None). R-02: the ray from one interior point is no
+    proof of a wrong end (a joint over an opening ran on to the far wall, a join merged with the block under it); the
+    draft of the whole program knows the exact change. Computed once per build, on the first ray that disagrees."""
+    cache = getattr(c, '_draft_deltas', None)
+    if cache is None:
+        cache = {}
+        program = getattr(c, 'program', None)
+        try:
+            from ..shape_draft import draft_components
+            from ..shape_solids import available
+            drafted = draft_components(program, time_budget=30.) if program and available() else {}
+        except Exception:
+            drafted = {}
+        for key, item in drafted.items():
+            solid = item.get('solid')
+            if solid is not None and not item.get('estimated'):
+                cache[key] = float(solid.volume())
+        c._draft_deltas = cache
+    if name not in cache or plan['end']['type'] not in ('blind', 'mid_plane', 'through_all'):
+        return None
+    scope = [cache.get(key) for key in plan['scope']] if plan['operation'] != 'new' else []
+    if any(value is None for value in scope):
+        return None
+    return cache[name] - sum(scope)
 
 
 def _attempt(c, plan, sketch, native_end, flags, scope_objects, before, untouched, expected):
@@ -398,7 +438,7 @@ def _attempt(c, plan, sketch, native_end, flags, scope_objects, before, untouche
             if side <= 0:
                 record['reason'] = 'WRONG_SIDE'
         if 'reason' not in record and expected is not None:
-            measured = _measure_end(c, plan, result)
+            measured = _measure_end(c, plan, result, expected)
             record.update(end_mm=None if measured is None else round(measured, 4), expected_end_mm=round(expected, 4))
             cut = plan['operation'] == 'cut'
             # A cut up to the next body goes through it: the ray then runs on at least to where that body ended.
@@ -409,6 +449,14 @@ def _attempt(c, plan, sketch, native_end, flags, scope_objects, before, untouche
             elif measured is not None and (measured < expected - END_TOLERANCE_MM if through else
                                            abs(measured - expected) > END_TOLERANCE_MM):
                 record['reason'] = 'END_MISMATCH'
+            if record.get('reason') in ('END_NOT_FOUND', 'END_MISMATCH'):
+                # R-02: the ray may meet an opening or merged material; the exact draft volume decides.
+                planned = draft_volume_delta(c, plan, c.component)
+                if planned is not None:
+                    record['draft_volume_delta_mm3'] = round(planned, 4)
+                    if abs(delta - planned) <= DRAFT_VOLUME_RELATIVE * abs(planned) + DRAFT_VOLUME_MM3:
+                        record['end_check'] = 'draft_volume'
+                        record['ray_reason'] = record.pop('reason')
     if 'reason' in record:
         return feature, record, result
     record['ok'] = True

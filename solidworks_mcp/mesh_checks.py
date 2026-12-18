@@ -436,8 +436,56 @@ def resting_share(triangles, axis, others, tolerance_mm):
     return share, free
 
 
+BRIDGE_MAX_MM = 10.          # a horizontal span held on two opposite sides is bridged, not supported (H-13)
+BRIDGE_FLAT_DEG = 5.
+
+
+def _span(points):
+    """(short side, unit direction of the short side) of the smallest rectangle around 2D points."""
+    from .print_project.geometry import hull2d
+    hull = hull2d(points)
+    if len(hull) < 3:
+        return 0., np.array([1., 0.])
+    best = None
+    for i in range(len(hull)):
+        edge = hull[(i + 1) % len(hull)] - hull[i]
+        length = float(np.linalg.norm(edge))
+        if length < 1e-9:
+            continue
+        along = edge / length
+        across = np.array([-along[1], along[0]])
+        extent_a = float(np.ptp(hull @ along))
+        extent_b = float(np.ptp(hull @ across))
+        area = extent_a * extent_b
+        if best is None or area < best[0] - 1e-9:
+            best = (area, min(extent_a, extent_b), across if extent_b <= extent_a else along)
+    return best[1], best[2]
+
+
+def _bridge(triangles, group, axis, bridge_max_mm, inside):
+    """{span_mm, at_mm} when the down-facing spot is flat and held on both sides of its short span by the body
+    (the ceiling of a slot or of a counterbore is bridged), else None."""
+    plane = [k for k in range(3) if k != axis]
+    points = triangles[group].reshape(-1, 3)
+    width, direction = _span(points[:, plane])
+    if not 0 < width <= bridge_max_mm:
+        return None
+    centre = points.mean(axis=0)
+    level = float(points[:, axis].min()) - .5
+    probes = []
+    for sign in (-1., 1.):
+        probe = centre.copy()
+        probe[plane] = centre[plane] + sign * direction * (width / 2. + .6)
+        probe[axis] = level
+        probes.append(probe)
+    held = inside(np.array(probes))
+    if not bool(np.all(held)):
+        return None
+    return {'span_mm': round(width, 2), 'at_mm': [round(float(v), 2) for v in centre]}
+
+
 def overhangs(mesh, up='Y', ground=None, overhang_deg=OVERHANG_DEG, plate_tolerance_mm=CONTACT_TOLERANCE_MM,
-              max_spots=MAX_OVERHANG_SPOTS, others=None):
+              max_spots=MAX_OVERHANG_SPOTS, others=None, bridge_max_mm=BRIDGE_MAX_MM):
     """Down-facing surface of one body that needs support when it is printed with up pointing up.
 
     A facet needs support when its outward normal faces down by more than the steepest printable overhang: the
@@ -489,6 +537,33 @@ def overhangs(mesh, up='Y', ground=None, overhang_deg=OVERHANG_DEG, plate_tolera
     chosen = np.flatnonzero(needs)
     groups = sorted((chosen[group] for group in _components(triangles[chosen])),
                     key=lambda group: -float(hanging[group].sum()))
+    if bridge_max_mm:
+        # H-13: a flat ceiling held on both sides of a short span is printed as a bridge, not on support.
+        flat = math.cos(math.radians(BRIDGE_FLAT_DEG))
+        solid = None
+        bridges, kept = [], []
+        for group in groups:
+            found = None
+            if float(down[group].min()) >= flat:
+                if solid is None:
+                    import trimesh
+                    solid = trimesh.Trimesh(*_indexed(triangles), process=True)
+                found = _bridge(triangles, group, axis, bridge_max_mm,
+                                lambda points: solid.contains(points) if solid.is_watertight else
+                                np.zeros(len(points), bool))
+            if found:
+                bridges.append({**found, 'area_mm2': round(float(hanging[group].sum()), 2)})
+                needs[group] = False
+            else:
+                kept.append(group)
+        if bridges:
+            groups = kept
+            area = float(hanging[needs].sum())
+            result.update(needs_support=bool(needs.any()), overhang_area_mm2=round(area, 2),
+                          overhang_percent=round(100 * area / total, 2) if total > 0 else 0.,
+                          bridges=bridges[:max_spots], bridge_max_mm=float(bridge_max_mm))
+            if not groups:
+                return result
     downward = np.zeros(3)
     downward[axis] = -1.
     # The support rays meet the body itself or (6.46.0rc37) another body of the model: both are the part.
@@ -524,6 +599,72 @@ def overhangs(mesh, up='Y', ground=None, overhang_deg=OVERHANG_DEG, plate_tolera
     return result
 
 
+def _indexed(triangles):
+    flat = np.asarray(triangles, float).reshape(-1, 3)
+    vertices, inverse = np.unique(np.round(flat, 6), axis=0, return_inverse=True)
+    return vertices, inverse.reshape(-1, 3)
+
+
+UP_DIRECTIONS = {'X': (1., 0., 0.), 'Y': (0., 1., 0.), 'Z': (0., 0., 1.), '-X': (-1., 0., 0.), '-Y': (0., -1., 0.),
+                 '-Z': (0., 0., -1.)}
+
+
+def up_vector(up):
+    """Unit direction of up: X, Y, Z, -X, -Y, -Z or [x, y, z]."""
+    if isinstance(up, str) and up.strip().upper() in UP_DIRECTIONS:
+        return np.array(UP_DIRECTIONS[up.strip().upper()])
+    try:
+        vector = np.array([float(v) for v in up], float)
+        assert vector.shape == (3,) and np.all(np.isfinite(vector)) and np.linalg.norm(vector) > 1e-9
+    except Exception:
+        raise ProgramError('INVALID_ARGUMENT', 'up is X, Y, Z, -X, -Y, -Z, a direction [x, y, z] or {body: up}') \
+            from None
+    return vector / np.linalg.norm(vector)
+
+
+def _rotation_to_y(vector):
+    """3 x 3 rotation taking the unit vector onto +Y."""
+    a, b = np.asarray(vector, float), np.array([0., 1., 0.])
+    v, c = np.cross(a, b), float(np.dot(a, b))
+    if c < -1 + 1e-9:
+        return np.diag([1., -1., -1.])
+    k = np.array([[0, -v[2], v[1]], [v[2], 0, -v[0]], [-v[1], v[0], 0]])
+    return np.eye(3) + k + k @ k / (1 + c)
+
+
+def _turn_mesh(mesh, rotation):
+    if isinstance(mesh, dict):
+        return {**mesh, 'triangles': as_triangles(mesh['triangles']) @ rotation.T,
+                **({'normals': np.asarray(mesh['normals'], float) @ rotation.T} if mesh.get('normals') is not None
+                   else {})}
+    return as_triangles(mesh_triangles(mesh)) @ rotation.T
+
+
+def _turn_box(box, rotation):
+    low, high = (np.asarray(corner, float) for corner in box)
+    corners = np.array([[x, y, z] for x in (low[0], high[0]) for y in (low[1], high[1]) for z in (low[2], high[2])])
+    turned = corners @ rotation.T
+    return [turned.min(axis=0).tolist(), turned.max(axis=0).tolist()]
+
+
+def _turn_back(value, rotation):
+    """The coordinates of an answer computed on the turned model, in model mm again."""
+    back = rotation.T
+    if isinstance(value, dict):
+        out = {}
+        for key, item in value.items():
+            if key in ('at_mm', 'center_of_mass_mm') and isinstance(item, list) and len(item) == 3:
+                out[key] = [round(float(v), 2) for v in back @ np.asarray(item, float)]
+            elif key == 'footprint_mm':
+                out['footprint_print_mm'] = item
+            else:
+                out[key] = _turn_back(item, rotation)
+        return out
+    if isinstance(value, list):
+        return [_turn_back(item, rotation) for item in value]
+    return value
+
+
 def accept_rules(accept, body, components=None):
     """The accept rules of one body: {body}, {bbox} or {component} (resolved to its box) with min_mm."""
     rules = []
@@ -542,13 +683,45 @@ def accept_rules(accept, body, components=None):
 
 
 def printability(bodies, min_wall_mm=DEFAULT_MIN_WALL_MM, up='Y', contact_tolerance_mm=0., accept=None,
-                 components=None, overhang_deg=OVERHANG_DEG):
+                 components=None, overhang_deg=OVERHANG_DEG, bridge_max_mm=BRIDGE_MAX_MM, up_others='Y'):
     """Support of the assembled model, wall thickness and overhangs of every body.
 
     accept: [{body | component | bbox, min_mm}] thin places meant to be thin; components maps
     a component name to {'bbox', 'bodies'} for component rules. overhang_deg: the steepest overhang from the
     vertical printed without support.
+    up is X, Y, Z, -X, -Y, -Z or a direction (the model is turned so that
+    up points up and the coordinates are given back in model mm), or {body: up} (each body printed on its own, its
+    support in support_by_body; a body the map does not list prints with up_others); a flat ceiling held on both
+    sides of a span up to bridge_max_mm is a bridge (bridges), not an overhang that needs support.
     """
+    if isinstance(up, dict):
+        unknown = sorted(set(up) - set(bodies))
+        if unknown:
+            raise ProgramError('UNKNOWN_BODY', 'up names no body: ' + ', '.join(unknown), bodies=unknown)
+        merged = {'walls': [], 'overhangs': [], 'support_by_body': {}}
+        for name, mesh in bodies.items():
+            single = printability({name: mesh}, min_wall_mm, up.get(name, up_others), contact_tolerance_mm, accept,
+                                  components, overhang_deg, bridge_max_mm)
+            merged['walls'] += single['walls']
+            merged['overhangs'] += single['overhangs']
+            merged['support_by_body'][name] = {**single['support'], 'up': up.get(name, up_others)}
+            rest = single
+        verdicts = [wall['passed'] for wall in merged['walls']]
+        return {**{key: value for key, value in rest.items() if key not in ('walls', 'overhangs', 'support')},
+                **merged, 'up': dict(up), **({'up_others': up_others} if set(bodies) - set(up) else {}),
+                'walls_passed': False if False in verdicts else (None if None in verdicts else True)}
+    if not (isinstance(up, str) and up in AXES):
+        rotation = _rotation_to_y(up_vector(up))
+        turned = {name: _turn_mesh(mesh, rotation) for name, mesh in bodies.items()}
+        boxes = {name: {**box, 'bbox': _turn_box(box['bbox'], rotation)} for name, box in (components or {}).items()}
+        rules = [({**rule, 'bbox': _turn_box(rule['bbox'], rotation)} if 'bbox' in rule else rule)
+                 for rule in validate_accept(accept)]
+        result = printability(turned, min_wall_mm, 'Y', contact_tolerance_mm, rules, boxes, overhang_deg,
+                              bridge_max_mm)
+        result = _turn_back(result, rotation)
+        result['support']['up'] = result['up'] = up if isinstance(up, str) else [float(v) for v in up]
+        result['frame'] = 'model mm; the check turned the model so that up points up (footprint_print_mm: in that frame)'
+        return result
     if isinstance(min_wall_mm, bool) or not isinstance(min_wall_mm, (int, float)) or not 0 < min_wall_mm <= 50:
         raise ProgramError('INVALID_ARGUMENT', 'min_wall_mm must be a number in (0, 50]')
     accept = validate_accept(accept)
@@ -592,7 +765,7 @@ def printability(bodies, min_wall_mm=DEFAULT_MIN_WALL_MM, up='Y', contact_tolera
             others = {'triangles': every[mask], 'owner': owner[mask], 'names': names}
         try:
             hanging.append({'body': name, **overhangs(mesh, up, ground, overhang_deg, plate_tolerance_mm=tolerance,
-                                                      others=others)})
+                                                      others=others, bridge_max_mm=bridge_max_mm)})
         except ProgramError as exc:
             if exc.code == 'INVALID_ARGUMENT':
                 raise

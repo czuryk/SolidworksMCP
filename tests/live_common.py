@@ -19,7 +19,8 @@ for doc in list(com_get(sw, 'GetDocuments', default=None) or []):
     path = str(com_get(doc, 'GetPathName') or '')
     if path.lower().startswith(%r):
         closed.append(path)
-        sw.CloseDoc(str(com_get(doc, 'GetTitle')))
+        # By path: two open documents of one file name (other folders) made CloseDoc(title) close the other one.
+        sw.CloseDoc(path)
 print(json.dumps(closed))
 """
 ACTIVE = """import json

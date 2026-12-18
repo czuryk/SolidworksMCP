@@ -44,11 +44,28 @@ def reindex_equations(doc,native):
     for name,binding in native['dimension_equations'].items():binding['index']=names[name]
 
 
+BOOLEAN_KINDS={'combine','surface_patch','place'}
+
+
+def program_has_booleans(components,program):
+    """Whether a part has Booleans: in the native record (components) or in the new program (H-06)."""
+    recorded=any(c['kind'] in BOOLEAN_KINDS or c.get('native_profile') or c.get('internal_boolean')
+                 or (c['kind']=='extrude' and c.get('operation')!='new') for c in components.values())
+    planned=any(node['kind'] in BOOLEAN_KINDS or (node['kind']=='extrude' and
+                                                  (node.get('geometry') or {}).get('operation')!='new')
+                for node in program.get('nodes') or [])
+    return recorded or planned
+
+
 def reconcile_native(automation,doc,record,program,timer=None):
     plan,before,after=prepare_reconcile(record,program)
     if not plan['remove'] and not plan['build'] and not plan['added_parameters']:
         return update_native(automation,doc,record,program,timer=timer)
     native=record['native']
+    # Whether the part has Booleans is read before the record is reduced to
+    # the preserved components (with every combine rebuilt the reduced record had none, and a port failed the check
+    # for faces).
+    has_booleans=program_has_booleans(native['components'],program)
     phase(timer,'validation')
     current=feature_inventory(automation,doc)
     if current!=native['feature_inventory']:
@@ -153,7 +170,7 @@ def reconcile_native(automation,doc,record,program,timer=None):
     native['recipe_topology']=topology([s for s in after if s['id'] in preserved])
     # Existing definitions may change together with topology. They still update
     # in place before the dependent replacement features are created.
-    edits=update_native(automation,doc,record,subset,timer=timer,rebuild_follows=True)
+    edits=update_native(automation,doc,record,subset,timer=timer,rebuild_follows=True,has_booleans=has_booleans)
     phase(timer,'native_update')
     compiler=ParametricCompiler(automation,doc)
     for attribute,key in [('components','components'),('support','support_features'),

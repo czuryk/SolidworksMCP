@@ -648,12 +648,13 @@ def program_rules(record):
     return rules
 
 
-def apply_program_appearance(automation, doc, record):
-    """Re-apply model.appearance rules after a build; never fails the build."""
+def apply_program_appearance(automation, doc, record, bodies=None):
+    """Re-apply model.appearance rules after a build; never fails the build. bodies: only the faces of these bodies
+    (the bodies an edit changed)."""
     rules = program_rules(record)
     if not rules:
         return None
     try:
-        return paint_faces(automation, doc, record, rules)
+        return paint_faces(automation, doc, record, rules, bodies=bodies)
     except Exception as exc:
         return {'error': f'{type(exc).__name__}: {exc}', 'code': getattr(exc, 'code', 'APPEARANCE_NOT_APPLIED')}

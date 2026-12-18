@@ -218,6 +218,8 @@ class InterferenceTests(HelperCase):
                           ('empty-1', None)):
             item = Component(name, name + '.SLDPRT')
             item.box = box
+            # H-03: a component with a box has a solid; empty-1 has none (unmeasured_components reads GetBodies3).
+            item.bodies = [SimpleNamespace(name='Body')] if box else []
             item.doc = self.doc
             self.doc.components.append(item)
         copies = patch.object(helpers, '_placed_copies',
@@ -242,12 +244,17 @@ class InterferenceTests(HelperCase):
         answer = helpers.component_interference(self.automation, self.doc, min_clearance_mm=.2)
         self.assertEqual((answer['components'], answer['pairs'], answer['pruned_by_box'], answer['checked']),
                          (4, 6, 3, 3))
-        self.assertEqual(answer['overlaps'], [{'a': 'lid-1', 'b': 'pin-1', 'volume_mm3': 132.104}])
+        # An overlap names its pairs of bodies.
+        self.assertEqual(answer['overlaps'], [{'a': 'lid-1', 'b': 'pin-1', 'volume_mm3': 132.104,
+                                               'bodies': [{'a_body': 'Body', 'b_body': 'Body', 'volume_mm3': 132.104}]}])
         self.assertEqual([(item['a'], item['b'], item['clearance_mm'], item.get('contact'))
                           for item in answer['too_close']],
                          [('block-1', 'lid-1', 0.0, True), ('block-1', 'pin-1', 0.1, None)])
         self.assertEqual(answer['without_bodies'], ['empty-1'])
         self.assertFalse(answer['passed'])
+        # H-03: the component without bodies is named with its reason.
+        self.assertEqual(answer['unmeasured_components'], [{'component': 'empty-1', 'reason': 'no_bodies'}])
+        self.assertEqual(answer['reason'], 'UNMEASURED')
 
     def test_named_components_and_unknown_names(self):
         answer = helpers.component_interference(self.automation, self.doc, ['block-1', 'pin-1'])

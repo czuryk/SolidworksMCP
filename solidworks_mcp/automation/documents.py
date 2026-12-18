@@ -14,9 +14,13 @@ import pythoncom
 
 from ..constants import SwErrors, SwDocumentTypes, SwFileTypes, SwSaveAsOptions
 from ..utils import find_template
-from .com_utils import com_get, resolve_solidworks_constant, typed
+from .com_utils import close_name, com_get, resolve_solidworks_constant, typed
 
 logger = logging.getLogger(__name__)
+
+# Native file extensions by document type (IModelDoc2.GetType): Save As refuses a mismatch (H-01).
+DOCUMENT_KINDS = {1: 'a part', 2: 'an assembly', 3: 'a drawing'}
+NATIVE_EXTENSIONS = {'.sldprt': 1, '.prtdot': 1, '.sldasm': 2, '.asmdot': 2, '.slddrw': 3, '.drwdot': 3}
 
 
 def save_in_place(doc) -> Dict:
@@ -80,6 +84,39 @@ def load_warning_names():
             pass
         _load_warning_names = names
     return _load_warning_names
+
+
+# swFileLoadError_e (the type library has no table of them): the values seen and documented.
+LOAD_ERRORS = {1: 'generic error', 2: 'file not found', 1024: 'invalid file type', 8192: 'future version',
+               65536: 'a document of the same name is already open'}
+
+
+def load_error_name(value):
+    """The swFileLoadError_e flags of value in words."""
+    value = int(value or 0)
+    names = [name for bit, name in sorted(LOAD_ERRORS.items()) if value & bit]
+    return ', '.join(names) or str(value)
+
+
+def missing_references(app, path, limit=200):
+    """[{name, path}] of the files a document refers to that are not on disk (ISldWorks.GetDocumentDependencies2,
+    every level); [] when they cannot be read."""
+    try:
+        # searchFlag false: the paths the document stores (searching put files of the same name elsewhere there).
+        pairs = list(app.GetDocumentDependencies2(str(path), True, False, False) or [])
+    except Exception:
+        return []
+    found, seen = [], set()
+    for name, where in zip(pairs[0::2], pairs[1::2]):
+        where = str(where or '')
+        if not where or where.lower() in seen:
+            continue
+        seen.add(where.lower())
+        if not os.path.isfile(where):
+            found.append({'name': str(name or ''), 'path': where})
+        if len(found) >= limit:
+            break
+    return found
 
 
 def load_warnings(value):
@@ -318,9 +355,31 @@ class DocumentOperations:
             else:
                 doc = self._sw_app.OpenDoc6(filepath, int(doc_type), int(options), "", errors, warnings)
 
-            if doc is None or errors.value != 0:
-                return self._result(False, f"Failed to open (error {errors.value})",
-                                  SwErrors.swFileLoadError)
+            if doc is None and errors.value != 0:
+                # MCP check of 6.46.0rc58: an assembly whose part file is missing answered error 2 and still stood
+                # open (changed) in SolidWorks; a document that is open is opened, with its load errors named.
+                doc = self.open_document_at(filepath)
+            load_errors = None
+            if doc is not None and errors.value != 0:
+                missing = missing_references(self._sw_app, filepath)
+                load_errors = {'error_code': int(errors.value), 'error_name': load_error_name(errors.value),
+                               **({'missing_references': missing[:64]} if missing else {})}
+            if doc is None:
+                # Say which referenced files are missing (a subassembly
+                # that names the parts of a STEP by their first names: 'Failed to open (error 2)' and nothing else).
+                missing = missing_references(self._sw_app, filepath)
+                result = self._result(False, f"Failed to open (error {errors.value}: "
+                                             f"{load_error_name(errors.value)})" +
+                                      (f"; {len(missing)} referenced file(s) not found: " +
+                                       ', '.join(os.path.basename(item['path']) for item in missing[:6])
+                                       if missing else ''),
+                                      SwErrors.swFileLoadError)
+                if isinstance(result, dict):
+                    result.setdefault('data', {}).update(
+                        error_code=int(errors.value), error_name=load_error_name(errors.value),
+                        **({'missing_references': missing[:64]} if missing else {}),
+                        **({'warnings': load_warnings(warnings.value)} if warnings.value else {}))
+                return result
             open_warnings = load_warnings(warnings.value)
 
             title = self._get_doc_title(doc)
@@ -343,13 +402,19 @@ class DocumentOperations:
                         details={'requested_path':filepath,'active_path':active_path,
                                  'activation_status':activation_status})
 
-            return self._result(True, f"Opened: {title}",
+            missing = (load_errors or {}).get('missing_references') or []
+            message = f"Opened: {title}" + (
+                f"; {len(missing)} referenced file(s) not found, their components hold no bodies: " +
+                ', '.join(os.path.basename(item['path']) for item in missing[:6]) if missing else
+                f" with load error {load_errors['error_code']} ({load_errors['error_name']})" if load_errors else '')
+            return self._result(True, message,
                               SwErrors.swSuccess,
                               {"name": title, "path": filepath,
                                "active_document_verified":True,
                                "activation_status":activation_status,
                                "external_references": external_references,
-                               **({"open_warnings": open_warnings} if open_warnings else {})})
+                               **({"open_warnings": open_warnings} if open_warnings else {}),
+                               **({"load_errors": load_errors} if load_errors else {})})
 
         except Exception as e:
             logger.error(f"Open document error: {e}\n{traceback.format_exc()}")
@@ -375,6 +440,11 @@ class DocumentOperations:
             if filepath:
                 # Ensure absolute path
                 filepath = os.path.abspath(filepath)
+                # A part was about to be saved under the path of an
+                # assembly (the active document was not the one the caller meant).
+                refused = self._save_as_refusal(doc, filepath)
+                if refused is not None:
+                    return refused
 
                 # Ensure directory exists
                 dir_path = os.path.dirname(filepath)
@@ -430,7 +500,8 @@ class DocumentOperations:
 
                 return self._result(True, f"Saved: {filepath} [{method_used}]",
                                   SwErrors.swSuccess,
-                                  {"path": filepath, "method": method_used})
+                                  {"path": filepath, "method": method_used,
+                                   "document": self._get_doc_title(doc)})
             else:
                 # Save in place (save_in_place explains the Save3 out-parameters).
                 saved = save_in_place(doc)
@@ -446,39 +517,184 @@ class DocumentOperations:
                 path = self._get_doc_path(doc)
                 return self._result(True, f"Saved: {path}",
                                   SwErrors.swSuccess,
-                                  {"path": path, "method": saved_via,
+                                  {"path": path, "method": saved_via, "document": self._get_doc_title(doc),
                                    "errors": errors_v, "warnings": warnings_v})
 
         except Exception as e:
             logger.error(f"Save error: {e}\n{traceback.format_exc()}")
             return self._result(False, f"Error: {e}", SwErrors.swFileSaveError)
 
-    def close_document(self, save: bool = False) -> Dict:
+    def _save_as_refusal(self, doc, filepath):
+        """INVALID_TARGET when Save As would write the wrong kind of file or over another open document (H-01).
+
+        A native extension must match the document type: a part saved as .SLDASM was what save_document did when a
+        part was active and the caller meant the assembly. A filepath that is the file of another open document
+        would overwrite it. Other extensions (STEP, STL, ...) export as before.
         """
-        Close the active document
+        kind = int(com_get(doc, 'GetType', default=0) or 0)
+        title = str(self._get_doc_title(doc) or '')
+        extension = os.path.splitext(filepath)[1].lower()
+        wanted = NATIVE_EXTENSIONS.get(extension)
+        if wanted is not None and kind in DOCUMENT_KINDS and wanted != kind:
+            return self._error(
+                'INVALID_TARGET',
+                f'Nothing saved: filepath has the extension of {DOCUMENT_KINDS[wanted]} ({extension}) but the '
+                f'document to save, {title}, is {DOCUMENT_KINDS[kind]}. To save another open document pass its '
+                f'document_path (save_document saves it in place)',
+                details={'filepath': filepath, 'document': title, 'document_type': DOCUMENT_KINDS[kind],
+                         'expected_extensions': [ext for ext, value in NATIVE_EXTENSIONS.items() if value == kind]})
+        own = os.path.normcase(os.path.abspath(str(self._get_doc_path(doc) or '') or '?'))
+        target = os.path.normcase(filepath)
+        if target != own:
+            other = self.open_document_at(filepath)
+            if other is not None:
+                return self._error(
+                    'INVALID_TARGET',
+                    f'Nothing saved: filepath is the file of another open document, '
+                    f'{self._get_doc_title(other)}; Save As of {title} would overwrite it. To save that document '
+                    f'pass document_path={filepath}',
+                    details={'filepath': filepath, 'document': title,
+                             'open_document': str(self._get_doc_title(other) or '')})
+        return None
+
+    def open_document_at(self, document_path):
+        """The open document of a path (in its own window or loaded by an assembly or drawing), or None.
+
+        Paths compare canonically (case and separators): SolidWorks reports a document under the spelling it was
+        opened with.
+        """
+        app = self._sw_app
+        if app is None or not document_path:
+            return None
+        wanted = os.path.normcase(os.path.abspath(str(document_path)))
+        try:
+            documents = list(com_get(app, 'GetDocuments', default=None) or [])
+        except Exception:
+            documents = []
+        for doc in documents:
+            path = str(self._get_doc_path(doc) or '')
+            if path and os.path.normcase(os.path.abspath(path)) == wanted:
+                return doc
+        try:
+            found = typed(app, 'ISldWorks').GetOpenDocumentByName(str(document_path))
+        except Exception:
+            found = None
+        if found is not None:
+            path = str(self._get_doc_path(found) or '')
+            if path and os.path.normcase(os.path.abspath(path)) == wanted:
+                return found
+        return None
+
+    def _open_document_names(self):
+        """[{title, path}] of the open documents, for an answer that names them."""
+        try:
+            documents = list(com_get(self._sw_app, 'GetDocuments', default=None) or [])
+        except Exception:
+            return []
+        return [{'title': str(self._get_doc_title(doc) or ''), 'path': str(self._get_doc_path(doc) or '') or None}
+                for doc in documents]
+
+    def _keep_active(self, path, title):
+        """{'active_document': ...} once the document of path (or title) is active again after a close of another one,
+        {'active_restore_error': ...} when SolidWorks keeps another document active."""
+        current = self._sw_app.ActiveDoc
+        same = lambda doc: doc is not None and (
+            os.path.normcase(os.path.abspath(str(self._get_doc_path(doc) or '') or '?')) ==
+            os.path.normcase(os.path.abspath(path)) if path else str(self._get_doc_title(doc) or '') == title)
+        if not same(current):
+            try:
+                typed(self._sw_app, 'ISldWorks').ActivateDoc3(os.path.basename(path) if path else title, False,
+                                                              resolve_solidworks_constant('swDontRebuildActiveDoc'), 0)
+            except Exception as exc:
+                return {'active_restore_error': str(exc)[:200]}
+            current = self._sw_app.ActiveDoc
+        if same(current):
+            return {'active_document': path or title}
+        return {'active_restore_error': 'SolidWorks kept another document active',
+                'active_document': str(self._get_doc_path(current) or self._get_doc_title(current) or '')
+                if current is not None else None}
+
+    def close_document(self, save: bool = False, document_path: str = None) -> Dict:
+        """
+        Close the active document, or the open document of document_path.
+
+        close_document(document_path=A) closed the active document B and
+        reported "Closed: B" (unsaved changes of B lost). The document of document_path is now found by its path and
+        never activated; a path that is not open is refused (DOCUMENT_NOT_OPEN). The answer names the document
+        closed, whether it had unsaved changes (was_dirty) and whether they were discarded. A failed save leaves
+        the document open.
 
         Args:
             save: Save before closing
+            document_path: Absolute path of the open document to close (default: the active document)
 
         Returns:
             Result dictionary
         """
         try:
-            doc, err = self.get_active_doc()
-            if err:
-                return self._result(True, "No document to close")
+            if document_path is not None:
+                if not isinstance(document_path, str) or not os.path.isabs(document_path):
+                    return self._error('INVALID_PATH', 'document_path must be an absolute path; nothing was closed',
+                                       details={'argument': 'document_path', 'document_path': document_path})
+                if not self.is_connected:
+                    connected = self.connect()
+                    if not connected.get('success'):
+                        return connected
+                doc = self.open_document_at(document_path)
+                if doc is None:
+                    return self._error('DOCUMENT_NOT_OPEN', f'Nothing was closed: {document_path} is not open',
+                                       details={'document_path': document_path,
+                                                'open_documents': self._open_document_names()})
+            else:
+                doc, err = self.get_active_doc()
+                if err:
+                    return self._result(True, "No document to close")
 
             title = self._get_doc_title(doc)
+            path = str(self._get_doc_path(doc) or '')
+            was_dirty = bool(com_get(doc, 'GetSaveFlag', default=False))
+            active = self._sw_app.ActiveDoc
+            active_path = str(self._get_doc_path(active) or '') if active is not None else ''
+            was_active = active is not None and (
+                os.path.normcase(os.path.abspath(active_path)) == os.path.normcase(os.path.abspath(path))
+                if path and active_path else str(self._get_doc_title(active) or '') == str(title or ''))
 
-            if save:
-                # Reuse save_document: raw doc.Save3(0,0,0) mishandles the
-                # [in,out] errors/warnings params (Type mismatch on SW2026)
-                self.save_document()
+            saved = False
+            if save and was_dirty:
+                if not path:
+                    return self._error('DOCUMENT_UNSAVED', f'Not closed: {title} was never saved, so save=true has no '
+                                       'file to write; save_document(filepath=...) first, or close with save=false',
+                                       details={'document': title})
+                # save_in_place: raw doc.Save3(0,0,0) mishandles the [in,out] errors/warnings params (SW2026).
+                outcome = save_in_place(doc)
+                if not outcome['ok'] or bool(com_get(doc, 'GetSaveFlag', default=False)):
+                    return self._error('SAVE_FAILED', f'Not closed: saving {title} failed, its changes are still open',
+                                       details={'document': title, 'path': path, 'errors': outcome.get('errors'),
+                                                'warnings': outcome.get('warnings')})
+                saved = True
 
-            self._sw_app.CloseDoc(title)
-
-            return self._result(True, f"Closed: {title}",
-                              SwErrors.swSuccess, {"document": title})
+            # CloseDoc by path: by title it closed another open document of the same file name (live 18.12).
+            self._sw_app.CloseDoc(close_name(doc, title))
+            data = {"document": title, "path": path or None, "was_active": bool(was_active),
+                    "was_dirty": was_dirty, "saved": saved,
+                    "discarded_unsaved_changes": bool(was_dirty and not saved)}
+            if active is not None and not was_active:
+                # Live 18.12.2026 (probe p3): CloseDoc of a document that is not active left another one active (the
+                # next window), not the one that was. The document that was active is made active again.
+                data.update(self._keep_active(active_path, str(self._get_doc_title(active) or '')))
+            message = f"Closed: {title}"
+            if path:
+                still = self.open_document_at(path)
+                if still is not None and com_get(still, 'Visible', default=False):
+                    return self._error('CLOSE_FAILED', f'{title} is still open after CloseDoc',
+                                       details={**data, 'discarded_unsaved_changes': False})
+                if still is not None:
+                    # Its window is closed; an open assembly or drawing that uses it keeps it in memory.
+                    data["still_loaded"] = True
+                    message += " (its window; an open assembly or drawing keeps it loaded)"
+            if data["discarded_unsaved_changes"]:
+                message += "; its unsaved changes were discarded (save=false)"
+            return self._result(True, message, SwErrors.swSuccess, data)
 
         except Exception as e:
             logger.error(f"Close error: {e}\n{traceback.format_exc()}")

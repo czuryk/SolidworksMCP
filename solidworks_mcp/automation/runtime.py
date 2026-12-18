@@ -60,6 +60,12 @@ ERROR_DEFAULTS = {
     "FILE_NOT_FOUND": ("preflight", True),
     "FORMAT_NOT_SUPPORTED": ("preflight", True),
     "MESH_IMPORT_NOT_SUPPORTED": ("preflight", True),
+    # A mesh that cannot be imported, found before SolidWorks opens it.
+    "MESH_READ_FAILED": ("preflight", True),
+    "MESH_EMPTY": ("preflight", True),
+    "MESH_TOO_LARGE": ("preflight", True),
+    "MESH_NOT_CLOSED": ("preflight", True),
+    "MESH_TOO_LARGE_FOR_SOLID": ("preflight", True),
     "UNKNOWN_BODY": ("preflight", True),
 }
 

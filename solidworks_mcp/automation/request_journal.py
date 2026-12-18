@@ -30,6 +30,23 @@ def digest(value):
                                      ensure_ascii=True, allow_nan=False).encode()).hexdigest()
 
 
+# Hashes of the argument files (request_execution.CONTENT_ARGUMENTS).
+FILE_HASH_FIELDS = ('code_sha256', 'script_sha256')
+
+
+def request_files(request):
+    """{code_sha256, script_sha256} of a request, as its receipt keeps them."""
+    arguments = (request or {}).get('arguments') or {}
+    return {field: arguments[field] for field in FILE_HASH_FIELDS if arguments.get(field)}
+
+
+def file_changes(prior, request):
+    """{field: {previous, current}} where a receipt and a new request name other texts of the same file."""
+    now = request_files(request)
+    return {field: {'previous': prior.get(field), 'current': now.get(field)}
+            for field in FILE_HASH_FIELDS if prior.get(field) and now.get(field) and prior[field] != now[field]}
+
+
 class RequestJournal:
     def __init__(self, path=None):
         self.path = Path(path) if path else SessionLease().path.parent / 'request-receipts.sqlite3'
@@ -60,6 +77,14 @@ class RequestJournal:
     def lookup(self, key, request):
         prior = self.get(key)
         if prior and prior['request_hash'] != digest(request):
+            files = file_changes(prior, request)
+            if files:
+                # The path is the same, its text is not.
+                raise RequestConflict('IDEMPOTENCY_CONFLICT',
+                                      'This key is bound to another text of the program file: it changed since '
+                                      'the key was used. Pass a new idempotency_key (or none: shape mutations '
+                                      'derive one that includes the file text)',
+                                      key=key, previous_document=prior['document'], changed_files=files)
             raise RequestConflict('IDEMPOTENCY_CONFLICT',
                                   'This key is bound to a different document, revision or payload',
                                   key=key, previous_document=prior['document'])
@@ -69,7 +94,7 @@ class RequestJournal:
         """previous: the receipt this attempt replaces (see the module note)."""
         receipt = {'schema':1, 'key':key, 'request_hash':digest(request),
                    'document':document, 'before':before, 'status':'RUNNING',
-                   'started_at':time.time()}
+                   'started_at':time.time(), **request_files(request)}
         with self._connect() as db:
             if previous is not None:
                 receipt['attempt'] = int(previous.get('attempt', 1)) + 1
@@ -118,5 +143,7 @@ class RequestJournal:
             'key':receipt['key'], 'replayed':True, 'status':receipt['status'],
             'original_finished_at':receipt['finished_at'], 'cad_executed':False,
             'callback_invoked':False, 'native_mutation_started':False,
+            # H-05: the text of the program file the receipt was made from.
+            **{field: receipt[field] for field in FILE_HASH_FIELDS if receipt.get(field)},
             'evidence':'historical_result; request fresh observation if needed'}
         return result

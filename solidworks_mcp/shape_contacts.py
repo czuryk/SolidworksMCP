@@ -235,6 +235,36 @@ def pair_contacts(first, second, solids=None):
     return found
 
 
+def edge_contacts(node, solids, owners=None):
+    """Inputs of a union that touch only along an edge or at a vertex.
+    The native union keeps a non-manifold edge there and the STL of the body fails its check (a flipper whose two
+    zones met on an edge, three attempts). Touching without overlap and without a shared face: their union keeps
+    them as separate shells (a shared face would merge them)."""
+    g = node['geometry']
+    if node['kind'] != 'combine' or g.get('operation') != 'union':
+        return []
+    seeds = [seed for seed in g.get('seeds') or [] if solids.get(seed) is not None]
+    boxes = {seed: _box(solids[seed]) for seed in seeds}
+    found, pairs = [], 0
+    for i, a in enumerate(seeds):
+        for b in seeds[i + 1:]:
+            (la, ha), (lb, hb) = boxes[a], boxes[b]
+            if np.any(la > hb + PLANE_MM) or np.any(lb > ha + PLANE_MM):
+                continue
+            pairs += 1
+            if pairs > MAX_PAIRS:
+                return found
+            first, second = solids[a], solids[b]
+            if _overlap(first, second) or float(first.min_gap(second, .01)) > 1e-5:
+                continue
+            if len((first + second).decompose()) < len(first.decompose()) + len(second.decompose()):
+                continue                    # a shared face merged them: a sound union
+            low, high = np.maximum(la, lb), np.minimum(ha, hb)
+            found.append({'combine': node['id'], 'operation': 'union', 'inputs': [a, b], 'components': [a, b],
+                          'kind': 'edge_only', 'at_mm': [round(float(v), 4) for v in (low + high) / 2.]})
+    return found
+
+
 def coplanar_contacts(node, solids, owners, cache=None):
     """COPLANAR_UNION_CONTACT records of one union or intersection node of the draft.
 

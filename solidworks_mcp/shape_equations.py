@@ -319,10 +319,21 @@ def plan_recipes(program, dimensions):
     globals_map={k:native_parameter_name(k) for k in dimensions}
     if len({v.casefold() for v in globals_map.values()})!=len(globals_map):
         raise ProgramError('NATIVE_PARAMETER_COLLISION','Parameter names map to the same native variable')
-    if any(k.lower()=='t' for k in values):
-        raise ProgramError('NATIVE_PARAMETER_DOMAIN','t is reserved for native curve parameterization')
-    if any(not 0 < v <= 1e6 for v in values.values()):
-        raise ProgramError('NATIVE_PARAMETER_DOMAIN', 'Native parameters must be positive and at most 1e6; coordinates may be signed')
+    # The refusal names the parameter, its value and its program line.
+    lines=program.get('parameter_lines') or {}
+    reserved=[k for k in values if k.lower()=='t']
+    if reserved:
+        raise ProgramError('NATIVE_PARAMETER_DOMAIN',f"t is reserved for native curve parameterization: rename the "
+                           f"parameter {reserved[0]} (Thk, for example)",parameter=reserved[0],
+                           **({'line':lines[reserved[0]]} if lines.get(reserved[0]) else {}))
+    outside=[k for k,v in values.items() if not 0<v<=1e6]
+    if outside:
+        name=outside[0]
+        raise ProgramError('NATIVE_PARAMETER_DOMAIN',f"Native parameters must be positive and at most 1e6; coordinates "
+                           f"may be signed: {name} = {values[name]:g}"+(f' (line {lines[name]})' if lines.get(name) else '')+
+                           '. Keep the parameter positive and put the sign in the expression (-W / 2)',
+                           parameter=name,value=values[name],parameters=outside[:8],
+                           **({'line':lines[name]} if lines.get(name) else {}))
     nodes = decode(program['source_graph']['nodes'])
     specs = []
     planned = {}     # Native plans of planes, outlines, curves and extrudes, by component.
@@ -482,6 +493,46 @@ def plan_recipes(program, dimensions):
                 for suffix in [f'_Section{i+1}']+([f'_Section{i+1}b'] if spans and 0<i<count-1 else []):
                     sketch(suffix,curves)
                     loft_vertex0[name+suffix]=first
+        elif kind=='tube' and g.get('helix'):
+            # H-20: a coil: one exact helix (equation curve) and the wire circle swept along it.
+            from .shape_pipe import helix_frame, helix_point
+            h=g['helix']
+            u,v,w=helix_frame(h['axis'])
+            turn=2*math.pi*h['turns']*(1 if h.get('handed','right')=='right' else -1)
+            phase=math.radians(h.get('start_deg',0.))
+            angle=T*turn+phase
+            xyz=[c+h['radius']*a*cos(angle)+h['radius']*b*sin(angle)+h['pitch']*h['turns']*e*T
+                 for c,a,b,e in zip(h['center'],u,v,w)]
+            sketch('_Path1',[(xyz,0.,1.)])
+            sketches[-1]['role']='path'
+            variant.append('helix_v1')
+            circle=[g['radius']*cos(T),g['radius']*sin(T),scalar(0)]
+            sketch('_Section',[(circle,0.,math.pi),(circle,math.pi,2*math.pi)],mode='normal')
+            sketches[-1].update(path=name+'_Path1',origin=helix_point(h,0.))
+        elif kind=='tube' and g.get('bend_radius') is not None and len(g['points'])>2:
+            # A pipe: lines and circular arcs (numeric at these values),
+            # one composite path and one circle swept along it.
+            from .shape_pipe import pipe_segments
+            numeric=[resolve(p,values) for p in g['points']]
+            curves=[]
+            for segment in pipe_segments(numeric,float(resolve([g['bend_radius']],values)[0])):
+                if segment[0]=='line':
+                    curves.append((add(list(segment[1]),scale(sub(list(segment[2]),list(segment[1])),T)),0.,1.))
+                else:
+                    _,center,u,v,radius,angle=segment
+                    curves.append((add(center,add(scale(u,radius*cos(T*angle)),scale(v,radius*sin(T*angle)))),0.,1.))
+            orient=orient_path_curve
+            if g.get('recipe')=='path_chord_v2':
+                orient=orient_path_chord
+                variant.append('path_chord_v2')
+            for i,curve in enumerate(curves):
+                sketch(f'_Path{i+1}',[orient(curve,values)])
+                sketches[-1]['role']='path'
+            variant.append('pipe_v1')
+            # The section as a tube has it: a circle in the plane normal to the path at its start.
+            xyz=[g['radius']*cos(T),g['radius']*sin(T),scalar(0)]
+            sketch('_Section',[(xyz,0.,math.pi),(xyz,math.pi,2*math.pi)],mode='normal')
+            sketches[-1].update(path=name+'_Path1',origin=numeric[0])
         elif kind in {'tube','variable_tube'}:
             points = g['points']
             curves=[]
@@ -737,7 +788,7 @@ def plan_recipes(program, dimensions):
         elif kind=='surface_patch':
             offset=resolve(g['offset'],values)
             if abs(offset)<1e-8 and symbolic(g['offset'])!=0:
-                raise ProgramError('NATIVE_PARAMETER_DOMAIN','A driven surface offset cannot start at zero')
+                raise ProgramError('NATIVE_PARAMETER_DOMAIN','A driven surface offset cannot start at zero',component=name)
             direction=-1 if offset<0 else 1
             surface={'offset':abs(offset),'reverse':offset<0,'inward':g['inward'],
                      'offset_expression':emit_dimension(g['offset']*direction,globals_map),

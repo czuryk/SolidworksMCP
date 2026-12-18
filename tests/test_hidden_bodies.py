@@ -225,9 +225,10 @@ class ToolTests(Offline):
 
         module = 'solidworks_mcp.automation.'
         automation = server.sw_automation
+        # R-07: the native silhouette reads its model through mesh_reference.compared_model.
         with patch(module + 'shape_observation.activate_target', return_value=None), \
                 patch(module + 'shape_observation.document_revision', return_value='r1'), \
-                patch(module + 'shape_service.read_record', return_value={}), \
+                patch(module + 'shape_parametric.read_record', return_value={}), \
                 patch('solidworks_mcp.reference_compare.compare_reference', side_effect=compare), \
                 patch.object(automation, 'get_active_doc', return_value=(object(), None)), \
                 patch.object(automation, '_get_doc_path', return_value=document), \

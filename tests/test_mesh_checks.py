@@ -146,7 +146,9 @@ class NativeComparisonTests(unittest.TestCase):
         self.assertIsNone(printability_options(None))
         self.assertIsNone(printability_options(False))
         # V5 (6.46.0rc23): the steepest overhang printed without support, 45 degrees from the vertical by default.
-        defaults = {'min_wall_mm': 1.2, 'up': 'Y', 'contact_tolerance_mm': 0., 'accept': [], 'overhang_deg': 45.}
+        # Flat spans up to bridge_max_mm are bridges.
+        defaults = {'min_wall_mm': 1.2, 'up': 'Y', 'contact_tolerance_mm': 0., 'accept': [], 'overhang_deg': 45.,
+                    'bridge_max_mm': 10.}
         self.assertEqual(printability_options(True), defaults)
         self.assertEqual(printability_options({'overhang_deg': 50})['overhang_deg'], 50.)
         for bad in ({'overhang_deg': 90}, {'overhang_deg': 0}, {'overhang_deg': True}):

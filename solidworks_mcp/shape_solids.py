@@ -78,9 +78,16 @@ def _profile_solid(polygon, frame, offset, extrude=None):
     return solid.transform(_affine(frame, offset))
 
 
-def _hull_chain(rings):
-    """Union of the convex hulls of consecutive rings: a tube, a loft with ruled spans."""
-    parts = [Manifold.hull_points(np.vstack(pair)) for pair in zip(rings, rings[1:])]
+def _hull_chain(rings, directions=None, overlap_mm=.01):
+    """Union of the convex hulls of consecutive rings: a tube, a loft with ruled spans. directions (a densely sampled
+    path: a helix, a pipe) moves the rings of each hull apart by overlap_mm along the path, so neighbouring hulls
+    overlap instead of only sharing a ring (they stayed thousands of separate pieces)."""
+    if directions is not None:
+        shift = [np.asarray(d, float) * overlap_mm for d in directions]
+        parts = [Manifold.hull_points(np.vstack([np.asarray(a) - shift[i], np.asarray(b) + shift[i + 1]]))
+                 for i, (a, b) in enumerate(zip(rings, rings[1:]))]
+    else:
+        parts = [Manifold.hull_points(np.vstack(pair)) for pair in zip(rings, rings[1:])]
     parts = [part for part in parts if not part.is_empty()]
     if not parts:
         return None
@@ -162,14 +169,26 @@ def primitive_solid(node):
         return _hull_chain(rings)
     if kind in {'tube', 'variable_tube'}:
         radii = [g['radius']] if kind == 'tube' else list(g['radii'])
-        path, directions = _hermite(g['points'])
+        if kind == 'tube' and g.get('helix'):
+            # H-20: a coil along its helix.
+            from .shape_pipe import helix_sample
+            path, directions = helix_sample(g['helix'])
+            path, directions = np.asarray(path, float), np.asarray(directions, float)
+        elif kind == 'tube' and g.get('bend_radius') is not None and len(g['points']) > 2:
+            # R-08: a pipe: the sampled path of its runs and bends.
+            from .shape_pipe import pipe_segments, sample
+            path, directions = sample(pipe_segments(g['points'], float(g['bend_radius'])))
+            path, directions = np.asarray(path, float), np.asarray(directions, float)
+        else:
+            path, directions = _hermite(g['points'])
         if len(radii) == 1:
             radius = [radii[0]] * len(path)
         else:
             stations = np.linspace(0, len(radii) - 1, len(path))
             radius = np.interp(stations, range(len(radii)), radii)
         rings = [_ring(p, d, r, SEGMENTS) for p, d, r in zip(path, directions, radius)]
-        return _hull_chain(rings)
+        dense = kind == 'tube' and (g.get('helix') or g.get('bend_radius') is not None)
+        return _hull_chain(rings, directions if dense else None)
     if kind == 'loft':
         from .shape_draft import loft_rings
         return ruled_loft(loft_rings(g), [points for _, points in g['sections']])
@@ -639,10 +658,12 @@ class DraftSolids:
     def _contacts(self, node):
         """Union/intersection inputs touching in one plane; a failed check never fails the draft."""
         try:
-            from .shape_contacts import coplanar_contacts
+            from .shape_contacts import coplanar_contacts, edge_contacts
             if not hasattr(self, '_faces'):
                 self._faces = {}
             self.contacts.extend(coplanar_contacts(node, self.solids, self.owners, self._faces))
+            # H-16: union inputs that touch only along an edge (NON_MANIFOLD_EDGE_PREDICTED).
+            self.contacts.extend(edge_contacts(node, self.solids, self.owners))
         except Exception as exc:
             self.contact_errors = getattr(self, 'contact_errors', {})
             self.contact_errors[node['id']] = f'{type(exc).__name__}: {exc}'

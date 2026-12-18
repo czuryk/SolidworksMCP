@@ -52,9 +52,12 @@ class FakeApp:
         return list(self.docs)
 
     def CloseDoc(self, title):
+        # The server closes a document by its full path (live 18.12.2026: by title it closed another document of
+        # the same file name); a title still works for one never saved.
         self.closed.append(title)
-        self.docs = [doc for doc in self.docs if doc.GetTitle != title]
-        if self.ActiveDoc is not None and self.ActiveDoc.GetTitle == title:
+        named = lambda doc: title in (doc.GetTitle, doc.GetPathName)
+        self.docs = [doc for doc in self.docs if not named(doc)]
+        if self.ActiveDoc is not None and named(self.ActiveDoc):
             self.ActiveDoc = self.docs[-1] if self.docs else None
 
 
@@ -137,7 +140,7 @@ class CheckpointTests(CheckpointCase):
         self.assertTrue(answer['success'], answer)
         data = answer['data']
         self.assertEqual(self.part.read_bytes(), b'v1')
-        self.assertEqual(self.app.closed, ['Body.SLDPRT'])
+        self.assertEqual(self.app.closed, [str(self.part)])           # by its path (close_name)
         self.assertEqual(self.app.ActiveDoc.GetPathName, str(self.part))
         self.assertEqual(data['revision'], 'rev-v1')
         replaced, stored = checkpoints.find_checkpoint(data['replaced_state_checkpoint_id'])

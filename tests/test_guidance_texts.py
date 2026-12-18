@@ -77,9 +77,12 @@ class DescriptionTests(unittest.TestCase):
             for word in words:
                 self.assertIn(word, found[name].description, name)
             self.assertLessEqual(len(found[name].description), 1024, name)
-        # The declared document_path of other mutating tools (execute_python has its own since R4).
+        # The declared document_path of other mutating tools (execute_python has its own since R4). It always works
+        # now ("without them it is not used" sent agents astray).
         document_path = found['save_document'].inputSchema['properties']['document_path']['description']
-        self.assertIn('it is not used and the tool works on the active document', document_path)
+        self.assertIn('activates it first', document_path)
+        self.assertIn('refuses the call (DOCUMENT_MISMATCH',
+                      found['extrude_sketch'].inputSchema['properties']['document_path']['description'])
         self.assertIn('activated', found['execute_python'].inputSchema['properties']['document_path']['description'])
 
     def test_every_catalog_summary_is_a_whole_sentence(self):

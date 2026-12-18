@@ -52,7 +52,7 @@ def classify_bbox_failure(worst, tolerance, on_body_mm=None):
                            'dropped, or a native extreme on a tiny face; look at the native point'}
 
 
-def inspect_mesh(triangles, expected_volume, native_bbox, deviation_mm, native_points=None):
+def inspect_mesh(triangles, expected_volume, native_bbox, deviation_mm, native_points=None, allow_split_edges=False):
     triangles = np.asarray(triangles, dtype=np.float64)
     if triangles.ndim != 3 or triangles.shape[1:] != (3,3) or not len(triangles) or not np.isfinite(triangles).all():
         raise ValueError('Invalid exported triangles')
@@ -70,6 +70,14 @@ def inspect_mesh(triangles, expected_volume, native_bbox, deviation_mm, native_p
     edges, edge_map, counts = np.unique(np.sort(ordered, axis=1), axis=0, return_inverse=True, return_counts=True)
     balance = np.bincount(edge_map, weights=np.where(ordered[:,0]<ordered[:,1],1,-1))
     boundary = int(np.count_nonzero(counts==1)); nonmanifold = int(np.count_nonzero(counts>2))
+    # Two shells touching along an edge give an edge of four facets, two
+    # each way. Split (each shell its own copy of the edge, as a facet list already is) the mesh is sound; slicers
+    # take it. allow_split_edges accepts such edges and their vertices.
+    split = (counts==4)&(balance==0)
+    split_count = int(np.count_nonzero(split))
+    split_vertices = set(np.unique(edges[split]).tolist()) if split_count else set()
+    if allow_split_edges:
+        nonmanifold -= split_count
     winding = int(np.count_nonzero((counts==2)&(balance!=0)))
     duplicate = len(faces)-len(np.unique(np.sort(faces,axis=1),axis=0))
     # A closed edge graph can still contain a bow-tie vertex. Its link must be
@@ -78,7 +86,9 @@ def inspect_mesh(triangles, expected_volume, native_bbox, deviation_mm, native_p
     for a,b,c in faces:
         links[a].append((int(b),int(c))); links[b].append((int(c),int(a))); links[c].append((int(a),int(b)))
     bad_vertices = 0
-    for link in links:
+    for index, link in enumerate(links):
+        if allow_split_edges and index in split_vertices:
+            continue
         adjacency = {}
         for a,b in link:
             adjacency.setdefault(a,set()).add(b); adjacency.setdefault(b,set()).add(a)
@@ -101,6 +111,7 @@ def inspect_mesh(triangles, expected_volume, native_bbox, deviation_mm, native_p
     result = {'passed':bool(passed), 'triangles':len(faces), 'vertices':len(vertices),
             'adjacency_tolerance_mm':tolerance, 'boundary_edges':boundary,'nonmanifold_edges':nonmanifold,
             'inconsistent_edges':winding,'nonmanifold_vertices':bad_vertices,
+            **({'split_edges':split_count,'split_edges_allowed':bool(allow_split_edges)} if split_count else {}),
             'degenerate_triangles':degenerate,'duplicate_triangles':int(duplicate),
             'signed_volume_mm3':volume,'native_volume_mm3':expected_volume,
             'relative_volume_error':volume_error,'relative_volume_tolerance':.01,

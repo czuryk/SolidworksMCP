@@ -22,7 +22,12 @@ from . import mesh_features as features
 from .mesh_compare import (Surface, _normals, load_reference, sample_surface, validate_boxes)
 from .shape_program import ProgramError
 
-MODES = ('render', 'sections', 'height_map', 'feature_lines', 'fit', 'components', 'symmetry', 'outermost_part_map')
+MODES = ('render', 'sections', 'height_map', 'feature_lines', 'fit', 'components', 'symmetry', 'outermost_part_map',
+         # A game scene (GLB) as a reference.
+         'nodes', 'planes', 'centerline', 'outline')
+NAMED_FRAMES = {'Front': ((0., 0., 0.), (1., 0., 0.), (0., 1., 0.), (0., 0., 1.)),
+                'Top': ((0., 0., 0.), (1., 0., 0.), (0., 0., -1.), (0., 1., 0.)),
+                'Right': ((0., 0., 0.), (0., 0., -1.), (0., 1., 0.), (1., 0., 0.))}
 MAX_EXTRA_MESHES = 16          # meshes beside reference_mesh (D2)
 FRAME_MODES = ('height_map', 'outermost_part_map')
 MAX_BOUNDARIES = 12            # label pairs listed in the answer; all of them in the json file
@@ -808,7 +813,7 @@ def probe_fit(reference, zone, kinds, inlier_mm):
                 r['inlier_share'] >= max(f['inlier_share'] for f in fitted) - .02]
         best = min(good, key=lambda r: complexity[r['type']])['type']
     return {'samples': int(len(points)), 'zone_area_mm2': round(float(len(points) * area), 2),
-            'inlier_mm': inlier_mm, 'fits': results, 'best': best,
+            'inlier_mm': round(float(inlier_mm), 6), 'fits': results, 'best': best,
             'best_rule': 'simplest primitive within 1.5x the lowest rms (+0.005 mm) and the highest inlier share'}
 
 
@@ -896,18 +901,22 @@ def load_meshes(reference_mesh, transform, meshes):
         if not isinstance(meshes, list) or not 1 <= len(meshes) <= MAX_EXTRA_MESHES:
             raise ProgramError('INVALID_ARGUMENT', f'meshes is a list of 1-{MAX_EXTRA_MESHES} {{path, label, transform}}')
         for index, item in enumerate(meshes):
-            if not isinstance(item, dict) or 'path' not in item or set(item) - {'path', 'label', 'transform'}:
-                raise ProgramError('INVALID_ARGUMENT', f'meshes[{index}] is {{path, label, transform}}')
+            if not isinstance(item, dict) or 'path' not in item or set(item) - {'path', 'label', 'transform', 'node'}:
+                raise ProgramError('INVALID_ARGUMENT', f'meshes[{index}] is {{path, label, transform, node}}')
             if item.get('label') is not None and (not isinstance(item['label'], str) or not item['label'].strip()):
                 raise ProgramError('INVALID_ARGUMENT', f'meshes[{index}].label is a non-empty name')
-            items.append({'path': item['path'], 'label': item.get('label'),
-                          'transform': item['transform'] if 'transform' in item else transform})
+            items.append({'path': item['path'], 'label': item.get('label') or item.get('node'),
+                          'transform': item['transform'] if 'transform' in item else transform,
+                          **({'node': item['node']} if item.get('node') else {})})
     explicit = [item['label'] for item in items if item['label']]
     if len(set(explicit)) != len(explicit):
         raise ProgramError('INVALID_ARGUMENT', 'meshes need different labels')
     loaded, used = [], set(explicit)
     for item in items:
-        triangles, info = load_reference(item['path'], item['transform'])
+        if item.get('node'):
+            triangles, info = node_triangles(item['path'], item['node'], item['transform'])
+        else:
+            triangles, info = load_reference(item['path'], item['transform'])
         label = item['label']
         if not label:
             label, base, number = Path(str(item['path'])).stem, Path(str(item['path'])).stem, 2
@@ -916,6 +925,177 @@ def load_meshes(reference_mesh, transform, meshes):
             used.add(label)
         loaded.append((label, triangles, info))
     return loaded
+
+
+def scene_nodes(path):
+    """[{node, triangles, bbox_mm}] of the meshes of a GLB/glTF scene in its own units, world placement applied
+    (R-12: a game scene of 23 meshes was taken apart by six scripts of the agent's own)."""
+    import trimesh
+    scene = trimesh.load(str(path), force='scene')
+    found = []
+    for node in scene.graph.nodes_geometry:
+        transform, geometry = scene.graph[node]
+        mesh = scene.geometry.get(geometry)
+        if mesh is None or not hasattr(mesh, 'faces') or not len(mesh.faces):
+            continue
+        points = trimesh.transformations.transform_points(np.asarray(mesh.vertices, float), transform)
+        found.append({'node': str(node), 'geometry': str(geometry), 'triangles': int(len(mesh.faces)),
+                      'bbox_mm': [[round(float(v), 4) for v in points.min(axis=0)],
+                                  [round(float(v), 4) for v in points.max(axis=0)]]})
+    return found
+
+
+def node_triangles(path, node, transform=None):
+    """(triangles in model mm, info) of one node of a GLB/glTF scene."""
+    import trimesh
+    from .mesh_compare import transform_matrix
+    scene = trimesh.load(str(path), force='scene')
+    if node not in scene.graph.nodes_geometry:
+        names = sorted(str(n) for n in scene.graph.nodes_geometry)
+        raise ProgramError('UNKNOWN_NODE', f'{Path(str(path)).name} has no mesh node {node!r}', nodes=names[:64])
+    matrix, geometry = scene.graph[node]
+    mesh = scene.geometry[geometry]
+    placed = trimesh.transformations.transform_points(np.asarray(mesh.vertices, float), matrix)
+    outer = transform_matrix(transform)
+    placed = placed @ outer[:3, :3].T + outer[:3, 3]
+    triangles = placed[np.asarray(mesh.faces)]
+    return triangles, {'path': str(path), 'node': node, 'triangles': int(len(triangles))}
+
+
+def fit_scale(triangles, size_mm):
+    """The factor that brings the largest extent of the triangles to size_mm (fit_size_mm)."""
+    points = np.asarray(triangles, float).reshape(-1, 3)
+    extent = float((points.max(axis=0) - points.min(axis=0)).max())
+    if extent <= 0:
+        raise ProgramError('REFERENCE_EMPTY', 'The reference has no extent to scale')
+    return float(size_mm) / extent
+
+
+def probe_planes(reference, zone, limit=12, min_area_mm2=1.):
+    """Flat regions: facets of one normal (within about 1 degree) and one offset (0.05 mm), largest first, each with
+    its normal, offset, area, box and the convex outline of its points (model mm) - the flat faces of a low-poly
+    model ready for a plane of the program."""
+    from .print_project.geometry import hull2d
+    triangles = reference if zone is None else reference[_in_zone(reference, zone)]
+    cross = np.cross(triangles[:, 1] - triangles[:, 0], triangles[:, 2] - triangles[:, 0])
+    area = np.linalg.norm(cross, axis=1) / 2.
+    keep = area > 1e-9
+    triangles, cross, area = triangles[keep], cross[keep], area[keep]
+    normal = cross / (2 * area)[:, None]
+    offset = np.einsum('ij,ij->i', triangles.mean(axis=1), normal)
+    keys = np.column_stack([np.round(normal / .02).astype(int), np.round(offset / .05).astype(int)])
+    groups = {}
+    for index, key in enumerate(map(tuple, keys)):
+        groups.setdefault(key, []).append(index)
+    found = []
+    for members in sorted(groups.values(), key=lambda m: -float(area[m].sum()))[:limit]:
+        total = float(area[members].sum())
+        if total < min_area_mm2:
+            break
+        n = normal[members].mean(axis=0)
+        n /= np.linalg.norm(n)
+        points = triangles[members].reshape(-1, 3)
+        u = np.cross(n, [1., 0., 0.] if abs(n[0]) < .9 else [0., 1., 0.])
+        u /= np.linalg.norm(u)
+        v = np.cross(n, u)
+        centre = points.mean(axis=0)
+        flat = np.column_stack([(points - centre) @ u, (points - centre) @ v])
+        hull = hull2d(flat)
+        outline = [[round(float(x), 3) for x in centre + a * u + b * v] for a, b in hull[:48]]
+        found.append({'normal': [round(float(x), 5) for x in n], 'offset_mm': round(float(np.dot(centre, n)), 4),
+                      'area_mm2': round(total, 3), 'facets': len(members),
+                      'bbox_mm': [[round(float(x), 3) for x in points.min(axis=0)],
+                                  [round(float(x), 3) for x in points.max(axis=0)]],
+                      'outline_mm': outline})
+    return {'planes': found, 'method': 'facets grouped by normal (0.02) and offset (0.05 mm); outline: convex hull '
+                                       'of the facets of the plane'}
+
+
+def probe_centerline(reference, zone, inlier_mm=None):
+    """The axis and radius of a tube-like part inside zone (a cylinder fit) with the ends of the axis where the points
+    of the zone reach along it (R-12: pipe axes were found by sections of the agent's own)."""
+    if zone is None:
+        raise ProgramError('INVALID_ARGUMENT', 'centerline needs a zone around one straight run of the tube')
+    found = probe_fit(reference, zone, ['cylinder'], inlier_mm)
+    cylinder = next((item for item in found.get('fits') or [] if item.get('type') == 'cylinder'), None)
+    if not cylinder or 'axis' not in cylinder:
+        return {**found, 'centerline': None}
+    axis = np.asarray(cylinder['axis'], float)
+    axis /= np.linalg.norm(axis)
+    point = np.asarray(cylinder.get('point_on_axis'), float)
+    points = reference[_in_zone(reference, zone)].reshape(-1, 3)
+    t = (points - point) @ axis
+    ends = [point + axis * float(t.min()), point + axis * float(t.max())]
+    return {**found, 'centerline': {'start_mm': [round(float(v), 4) for v in ends[0]],
+                                    'end_mm': [round(float(v), 4) for v in ends[1]],
+                                    'radius_mm': cylinder.get('radius'), 'rms_mm': cylinder.get('rms_mm')}}
+
+
+def probe_outline(reference, zone, frame, section=False, simplify_mm=.05):
+    """The outline of the zone projected on a frame (or cut by its plane with section=true) as polygons in the plane
+    coordinates of the program (Front: X, Y; Top: X, -Z; Right: -Z, Y; or {origin, normal, x_dir}): outer loops and
+    holes ready for model.outline(..., coords='plane') (R-12: built in shapely outside the server)."""
+    from shapely.geometry import Polygon
+    from shapely.ops import unary_union
+    if isinstance(frame, dict) and frame.get('plane') in NAMED_FRAMES and len(frame) == 1:
+        frame = frame['plane']
+    if isinstance(frame, str) and frame in NAMED_FRAMES:
+        origin, x, y, n = (np.asarray(v, float) for v in NAMED_FRAMES[frame])
+    elif isinstance(frame, dict) and {'origin', 'normal'} <= set(frame):
+        origin, n = np.asarray(frame['origin'], float), np.asarray(frame['normal'], float)
+        n /= np.linalg.norm(n)
+        x = np.asarray(frame.get('x_dir') or ([0., 0., -1.] if abs(n[0]) > .9 else [1., 0., 0.]), float)
+        x = x - np.dot(x, n) * n
+        x /= np.linalg.norm(x)
+        y = np.cross(n, x)
+    else:
+        raise ProgramError('INVALID_ARGUMENT', "outline takes frame {plane: 'Front' | 'Top' | 'Right'} or "
+                           '{origin, normal, x_dir}')
+    triangles = reference if zone is None else reference[_in_zone(reference, zone)]
+    if section:
+        import trimesh
+        mesh = trimesh.Trimesh(*_indexed(triangles), process=True)
+        cut = mesh.section(plane_origin=origin, plane_normal=n)
+        if cut is None:
+            return {'polygons': [], 'note': 'the plane does not cut the zone'}
+        shapes = []
+        for path in cut.discrete:
+            points = np.asarray(path, float)
+            flat = np.column_stack([(points - origin) @ x, (points - origin) @ y])
+            if len(flat) >= 3:
+                shapes.append(Polygon(flat).buffer(0))
+        region = unary_union(shapes) if shapes else None
+    else:
+        flat = np.stack([(triangles - origin) @ x, (triangles - origin) @ y], axis=-1)
+        cross = (flat[:, 1, 0] - flat[:, 0, 0]) * (flat[:, 2, 1] - flat[:, 0, 1]) - \
+            (flat[:, 1, 1] - flat[:, 0, 1]) * (flat[:, 2, 0] - flat[:, 0, 0])
+        region = unary_union([Polygon(tri) for tri in flat[np.abs(cross) > 1e-9]])
+    polygons = []
+    for part in ([] if region is None else (list(region.geoms) if hasattr(region, 'geoms') else [region])):
+        if part.geom_type != 'Polygon' or part.area < 1e-6:
+            continue
+        part = part.simplify(simplify_mm)
+        polygons.append({'outer': [[round(float(a), 4), round(float(b), 4)] for a, b in list(part.exterior.coords)[:-1]],
+                         'holes': [[[round(float(a), 4), round(float(b), 4)] for a, b in list(ring.coords)[:-1]]
+                                   for ring in part.interiors],
+                         'area_mm2': round(float(part.area), 3)})
+    polygons.sort(key=lambda item: -item['area_mm2'])
+    return {'frame': frame, 'section': bool(section), 'polygons': polygons[:32],
+            'note': "model.outline(name, plane, [('line', a, b) ...], coords='plane') takes each outer loop and its "
+                    'holes'}
+
+
+def _indexed(triangles):
+    flat = np.asarray(triangles, float).reshape(-1, 3)
+    vertices, inverse = np.unique(np.round(flat, 6), axis=0, return_inverse=True)
+    return vertices, inverse.reshape(-1, 3)
+
+
+def _in_zone(triangles, zone):
+    """Mask of the triangles whose centroid lies inside zone ([[x0, y0, z0], [x1, y1, z1]])."""
+    centre = np.asarray(triangles, float).mean(axis=1)
+    low, high = np.asarray(zone[0], float), np.asarray(zone[1], float)
+    return np.all((centre >= low) & (centre <= high), axis=1)
 
 
 def frame_and_grid(frame, box, step_mm, direction, zone):
@@ -1087,10 +1267,11 @@ def probe_height_frame(reference, frame, grid, points, threshold_mm, directory, 
 def probe_reference(reference_mesh, mode, *, transform=None, zone=None, views=None, cameras=None, size=900,
                     sections=None, direction=None, step_mm=None, points=None, threshold_mm=None,
                     crease_angle_deg=25., max_lines=20, fit=None, inlier_mm=None, limit=30, axes=None,
-                    directory=None, image=None, model_triangles=None, meshes=None, frame=None, box=None, base='plane'):
+                    directory=None, image=None, model_triangles=None, meshes=None, frame=None, box=None, base='plane',
+                    section=False, fit_size_mm=None):
     if mode not in MODES:
         raise ProgramError('INVALID_ARGUMENT', 'mode is one of ' + ', '.join(MODES))
-    if (frame is not None or box is not None) and mode not in FRAME_MODES:
+    if (frame is not None or box is not None) and mode not in FRAME_MODES + ('outline',):
         raise ProgramError('INVALID_ARGUMENT', 'frame and box apply to mode=height_map and outermost_part_map')
     if base not in ('plane', 'quadratic'):
         raise ProgramError('INVALID_ARGUMENT', 'base is plane (the default) or quadratic (a face curved within the zone)')
@@ -1099,9 +1280,36 @@ def probe_reference(reference_mesh, mode, *, transform=None, zone=None, views=No
     # Numbers first: only render answers with images unless asked.
     image = (mode in ('render', 'outermost_part_map')) if image is None else bool(image)
     started = time.perf_counter()
+    if mode == 'nodes':
+        # R-12: the meshes of a GLB/glTF scene, to pick with meshes=[{path, node, label}].
+        nodes = scene_nodes(reference_mesh)
+        answer = {'mode': 'nodes', 'reference': str(reference_mesh), 'nodes': nodes[:200], 'count': len(nodes),
+                  'units': 'the scene\'s own (a GLB has no unit), before transform',
+                  'elapsed_ms': round((time.perf_counter() - started) * 1000)}
+        if nodes:
+            # MCP check of 6.46.0rc58: a scene in metres read as a 0.6 mm model with no word about it.
+            low = np.min([item['bbox_mm'][0] for item in nodes], axis=0)
+            high = np.max([item['bbox_mm'][1] for item in nodes], axis=0)
+            size = float(np.max(high - low))
+            answer['scene_size'] = round(size, 6)
+            if size < 20.:
+                answer['hint'] = (f'the scene is {size:g} units across: in metres it is {size * 1000:g} mm; pass '
+                                  'fit_size_mm (its real size) or transform {scale: 1000} to the other modes')
+        return answer
     parts = load_meshes(reference_mesh, transform, meshes)
+    fitted = None
+    if fit_size_mm is not None:
+        # R-12: a reference without a scale (a game scene) brought to its real size by its largest extent.
+        if isinstance(fit_size_mm, bool) or not isinstance(fit_size_mm, (int, float)) or not fit_size_mm > 0:
+            raise ProgramError('INVALID_ARGUMENT', 'fit_size_mm is the real largest extent in mm')
+        factor = fit_scale(np.concatenate([triangles for _, triangles, _ in parts]), fit_size_mm)
+        parts = [(label, triangles * factor, item) for label, triangles, item in parts]
+        fitted = {'scale': round(factor, 9), 'note': 'pass transform {scale: ...} (times any scale of transform) to '
+                                                     'compare_mesh and the other tools for the same size'}
     reference = parts[0][1] if len(parts) == 1 else np.concatenate([triangles for _, triangles, _ in parts])
     info = dict(parts[0][2])
+    if fitted:
+        info['fitted_scale'] = fitted
     if len(parts) > 1:
         info['triangles'] = int(len(reference))
         info['meshes'] = [{'label': name, 'path': item['path'], 'triangles': item['triangles']}
@@ -1135,12 +1343,18 @@ def probe_reference(reference_mesh, mode, *, transform=None, zone=None, views=No
         data = probe_fit(reference, box_zone, kinds, None if inlier_mm is None else float(inlier_mm))
     elif mode == 'components':
         data = probe_components(reference, box_zone, int(limit))
+    elif mode == 'planes':
+        data = probe_planes(reference, box_zone, int(limit))
+    elif mode == 'centerline':
+        data = probe_centerline(reference, box_zone, None if inlier_mm is None else float(inlier_mm))
+    elif mode == 'outline':
+        data = probe_outline(reference, box_zone, frame or {'plane': 'Front'}, section=bool(section))
     else:
         chosen = axes or ['X', 'Y', 'Z']
         if not isinstance(chosen, list) or any(a not in {'X', 'Y', 'Z'} for a in chosen):
             raise ProgramError('INVALID_ARGUMENT', 'axes is a list of X, Y, Z')
         data = probe_symmetry(reference, box_zone, chosen)
-    return {'mode': mode, 'reference': {key: info[key] for key in ('path', 'triangles', 'watertight', 'meshes')
+    return {'mode': mode, 'reference': {key: info[key] for key in ('path', 'triangles', 'watertight', 'meshes', 'fitted_scale')
                                         if key in info},
             **({'zone': [_round(box_zone[0]), _round(box_zone[1])]} if box_zone is not None else {}), **data,
             'elapsed_ms': round((time.perf_counter() - started) * 1000), 'cad_entities_created': 0}

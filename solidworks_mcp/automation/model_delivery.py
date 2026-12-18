@@ -131,8 +131,76 @@ def draft_contacts(record, fault):
     return (related or contacts)[:4]
 
 
+def body_colour(body, fallback=None):
+    """'#RRGGBB' most of the surface of a body shows (face colours weighted by area), else fallback (R-03)."""
+    totals = {}
+    for face in list(com_get(body, 'GetFaces', default=None) or [])[:400]:
+        face = typed(face, 'IFace2') or face
+        values = list(com_get(face, 'MaterialPropertyValues', default=None) or [])
+        if len(values) < 3 or min(float(v) for v in values[:3]) < 0:
+            continue
+        key = '#%02X%02X%02X' % tuple(int(round(float(v) * 255)) for v in values[:3])
+        totals[key] = totals.get(key, 0.) + float(com_get(face, 'GetArea', default=0.) or 0.)
+    return max(totals, key=totals.get) if totals else fallback
+
+
+def delivery_colours(doc, record, bodies, names):
+    """{body: '#RRGGBB'} for the print project: the appearance rule of the component that made the body (the program
+    record), else the colour of its faces, else the colour of the part."""
+    from .appearance import hex_color
+    components = ((record or {}).get('native') or {}).get('components') or {}
+    by_rule = {}
+    for rule in ((record or {}).get('program') or {}).get('appearances') or []:
+        if rule.get('bbox') or rule.get('surface_kind'):
+            continue
+        for name in (components.get(rule['component']) or {}).get('bodies') or [rule['component']]:
+            if name in names and (name not in by_rule or rule['component'] == name):
+                by_rule[name] = hex_color(rule['rgb']).upper()
+    part = list(com_get(doc, 'MaterialPropertyValues', default=None) or [])
+    fallback = ('#%02X%02X%02X' % tuple(int(round(float(v) * 255)) for v in part[:3])
+                if len(part) >= 3 and min(float(v) for v in part[:3]) >= 0 else None)
+    return {name: by_rule.get(name) or body_colour(body, fallback) for name, body in zip(names, bodies)}
+
+
+def print_request_options(value):
+    from ..print_project import PrintError, print_options
+    try:
+        return print_options(value)
+    except PrintError as exc:
+        raise ProgramError(exc.code, str(exc), **exc.details) from None
+
+
+def assembly_print(automation, doc, staging, manifest, options, register, progress):
+    """R-03 for an assembly: every part (its STL, in part coordinates) one object in its print orientation, coloured
+    as most of its surface, placed as its first component for the Assembly view."""
+    import numpy as np
+    from ..print_project import build_print
+    from .assembly_reading import transform_array
+    from .build_assembly import find_component
+    bodies = []
+    with read_scope(automation):
+        for part in manifest['parts']:
+            if not part.get('stl'):
+                continue
+            component = find_component(doc, (part.get('components') or [''])[0])
+            colour, placement = None, None
+            if component is not None:
+                model = com_get(component, 'GetModelDoc2', default=None)
+                solids = list(com_get(model, 'GetBodies2', 0, True, default=None) or []) if model is not None else []
+                colours = [body_colour(typed(body, 'IBody2') or body) for body in solids[:16]]
+                colour = next((value for value in colours if value), None)
+                array = transform_array(component)
+                placement = np.eye(4)
+                placement[:3, :3] = np.array(array[:9]).reshape(3, 3).T
+                placement[:3, 3] = np.array(array[9:12]) * 1000.
+            bodies.append({'name': Path(part['file']).stem, 'stl': part['stl'], 'colour': colour,
+                           **({'placement': placement} if placement is not None else {})})
+    return build_print(staging, bodies, options, None, None, Path(manifest['source']['path']).stem, register,
+                       progress)
+
+
 def export_assembly_delivery(automation, doc, source, revision, target, replacing, deviation_mm, appearance,
-                             expected_bodies, timer):
+                             expected_bodies, timer, print_options=None):
     """The delivery of an assembly (assembly_delivery.export_assembly) staged and published like a part delivery."""
     from .assembly_delivery import export_assembly
     target.parent.mkdir(parents=True, exist_ok=True)
@@ -155,6 +223,18 @@ def export_assembly_delivery(automation, doc, source, revision, target, replacin
     try:
         manifest, parts = export_assembly(automation, doc, source, revision, target, staging, progress,
                                           checked_file, files, deviation_mm, appearance, expected_bodies)
+        if print_options is not None:
+            # Print STL of every part and the Bambu Studio project.
+            progress('print_project')
+            try:
+                manifest['print'] = assembly_print(automation, doc, staging, manifest, print_options,
+                                                   lambda relative, kind, body: checked_file(relative, kind), progress)
+            except Exception as exc:
+                # The print files never block the delivery itself.
+                manifest['print'] = {'error': f'{type(exc).__name__}: {exc}'[:300]}
+            manifest['files'] = files
+            (staging / 'manifest.json').write_text(json.dumps(manifest, indent=2, ensure_ascii=False),
+                                                   encoding='utf-8')
         manifest_sha = file_hash(staging / 'manifest.json')
         for item in files:
             if file_hash(staging / item['path']) != item['sha256']:
@@ -182,6 +262,7 @@ def export_assembly_delivery(automation, doc, source, revision, target, replacin
         return {'status': 'EXPORT_VALIDATED', 'directory': str(target), 'manifest': str(target / 'manifest.json'),
                 'manifest_sha256': manifest_sha, 'files': files, 'acceptance': manifest['acceptance'],
                 'kind': 'assembly', 'component_count': len(manifest['components']), 'parts': parts,
+                **({'print': print_summary(manifest['print'])} if manifest.get('print') else {}),
                 'document_path': str(source), 'revision': revision, 'source_preserved': True,
                 'replaced_previous_delivery': replacing, 'timings_ms': timer.result()}
     except ProgramError as exc:
@@ -202,9 +283,23 @@ def export_assembly_delivery(automation, doc, source, revision, target, replacin
 DEFAULT_MAX_BODIES, MAX_BODIES_LIMIT = 64, 1000
 
 
+def print_summary(section):
+    """The print section of a delivery answer: the STL count and the project in brief."""
+    if section.get('error'):
+        return {'error': section['error']}
+    project = section.get('project') or {}
+    brief = {key: project[key] for key in ('path', 'printer', 'process', 'preview', 'notes', 'skipped', 'code',
+                                           'bambu_check') if key in project}
+    if project.get('plates'):
+        brief['plates'] = [f"{plate['number']}: {plate['name']}" for plate in project['plates']]
+        brief['filaments'] = [item['colour'] for item in project.get('filaments') or []]
+        brief['check'] = project.get('check')
+    return {'stl': len(section.get('stl') or []), 'stl_directory': 'print/stl', 'project': brief}
+
+
 def export_model(automation, document_path, expected_revision, directory,
                  expected_bodies=None, deviation_mm=.02, mesh_cleanup='none', diagnostics_directory=None,
-                 replace=False, appearance=False, max_bodies=None):
+                 replace=False, appearance=False, max_bodies=None, print_request=True):
     """Checked SLDPRT, STEP, per-body STL and manifest published in one rename.
 
     The STL meshes come from SolidWorks itself: one 3MF of all bodies, split per body, with the
@@ -214,6 +309,8 @@ def export_model(automation, document_path, expected_revision, directory,
     """
     if max_bodies is None:
         max_bodies = DEFAULT_MAX_BODIES
+    # Print files by default; print=False turns them off.
+    print_opts = print_request_options(print_request)
     if isinstance(max_bodies, bool) or not isinstance(max_bodies, int) or not 1 <= max_bodies <= MAX_BODIES_LIMIT:
         raise ProgramError('INVALID_ARGUMENT', f'max_bodies is a whole number 1..{MAX_BODIES_LIMIT}')
     timer = PhaseTimer()
@@ -260,7 +357,7 @@ def export_model(automation, document_path, expected_revision, directory,
     if is_assembly(doc):
         # STEP, STL per part, 3MF and the table of components and parts.
         return export_assembly_delivery(automation, doc, Path(document_path), revision, target, replacing,
-                                        deviation_mm, appearance, expected_bodies, timer)
+                                        deviation_mm, appearance, expected_bodies, timer, print_opts)
     source = Path(document_path)
     # The preflight reads run in one command scope: outside it every COM read of a large part costs
     # 0.1-0.4 s, and this check made 90 % of an export. Its result is cached per revision.
@@ -294,6 +391,7 @@ def export_model(automation, document_path, expected_revision, directory,
                                '(expert_tools hide_body) and save the part before export',surface_bodies=sheets[:16])
         if expected_bodies is not None and set(names)!=set(expected_bodies):
             raise ProgramError('BODY_SET_MISMATCH','Native body set differs from expected_bodies',actual=names)
+        colours = delivery_colours(doc, record, bodies, names) if print_opts is not None else {}
     facts=inspect_model(automation,document_path,revision,precision='delivery',
                         full_facts=max_bodies if max_bodies > DEFAULT_MAX_BODIES else None)
     by_name={b['name']:b for b in facts['bodies']}
@@ -482,7 +580,8 @@ def export_model(automation, document_path, expected_revision, directory,
                     write_binary_stl(path, cleaned)
                     reread = automation._load_stl_triangles(str(path), 1000000)
                     verified = inspect_mesh(reread, by_name[name]['volume'], by_name[name]['bbox'], deviation_mm,
-                                            native_points)
+                                            native_points,
+                                            allow_split_edges=bool(cleanup.get('split_nonmanifold_edges')))
                     if not verified['passed']:
                         failed_mesh(raw_path, name, triangles, mesh,
                                     ProgramError('MESH_CLEANUP_FAILED', 'Written STL failed read-back validation', inspection=verified),
@@ -498,6 +597,22 @@ def export_model(automation, document_path, expected_revision, directory,
                     files[-1]['stl_attempts']=attempts
                 if cleanup is not None:
                     files[-1]['cleanup'] = cleanup
+        print_section = None
+        if print_opts is not None:
+            # R-03: print/stl/<body>.stl in print orientation and, with Bambu Studio installed, the project.
+            from ..print_project import build_print
+            progress('print_project')
+            components_of = {name: item.get('bodies') or [] for name, item in
+                             (((record or {}).get('native') or {}).get('components') or {}).items()}
+            try:
+                print_section = build_print(
+                    staging, [{'name': name, 'stl': f'stl/{leaves[name]}.stl', 'colour': colours.get(name)}
+                              for name in names], print_opts, ((record or {}).get('program') or {}).get('print'),
+                    components_of, source.stem, lambda relative, kind, body: checked_file(relative, kind, None, body),
+                    progress)
+            except Exception as exc:
+                # The print files never block the delivery itself.
+                print_section = {'error': f'{type(exc).__name__}: {exc}'[:300]}
         unchanged();progress('manifest')
         manifest={'schema':DELIVERY_SCHEMA,'mcp_version':__version__,
             'source':{'path':str(source),'sha256':source_sha,'revision':revision,'configuration':state['configuration']},
@@ -508,6 +623,7 @@ def export_model(automation, document_path, expected_revision, directory,
                 'manufacturing_clearances':'NOT_CHECKED','wall_thickness':'NOT_CHECKED',
                 'mesh_self_intersections':'NOT_CHECKED','unity_rig':'NOT_CHECKED'},
             'native_copy':'identical_saved_bytes',
+            **({'print': print_section} if print_section is not None else {}),
             'commit_method':'replace_own_delivery_rename' if replacing else 'new_directory_rename'}
         (staging/'manifest.json').write_text(json.dumps(manifest,indent=2,ensure_ascii=False),encoding='utf-8')
         manifest_sha=file_hash(staging/'manifest.json')
@@ -537,6 +653,7 @@ def export_model(automation, document_path, expected_revision, directory,
                 'stl_backend':settings.get('backend'),**({'stl_batch':batch} if batch else {}),
                 'document_path':str(source),'revision':revision,'source_preserved':True,
                 'replaced_previous_delivery':replacing,'timings_ms':timer.result(),
+                **({'print': print_summary(print_section)} if print_section is not None else {}),
                 **({'preflight_cache':facts['delivery_check']} if facts.get('delivery_check') else {})}
     except ProgramError as exc:
         exc.details.update(delivery_committed=committed, partial_files=[item['path'] for item in files],

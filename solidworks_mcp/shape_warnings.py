@@ -39,6 +39,10 @@ def warning_id(warning):
         where = '-'.join(str(v) for v in (warning.get('stations') or warning.get('between_points') or []))
     elif code == 'COPLANAR_UNION_CONTACT':
         where = '|'.join(warning.get('planes') or [warning.get('plane') or ''])
+    elif code == 'BRANCH_FIXED_AT_BUILD':
+        # H-21: no component; the parameters of the comparison tell branches apart (MCP check of 6.46.0rc58: every
+        # branch had the id 'BRANCH_FIXED_AT_BUILD:'). Not the line: it moves with every edit above it.
+        where = '+'.join(sorted(str(name) for name in warning.get('parameters') or []))
     parts = [code, str(component)]
     if target:
         parts.append(str(target))

@@ -329,8 +329,11 @@ class DeliveryTests(unittest.TestCase):
     def test_valid_raw_mesh_bypasses_cleanup(self):
         with patch('solidworks_mcp.automation.model_delivery.bounded_cleanup',side_effect=AssertionError('Already valid')):
             result=self.export(mesh_cleanup='bounded')
-        self.assertEqual(len(result['files']),3)
-        self.assertNotIn('cleanup',result['files'][-1])
+        # The print files follow the delivery files.
+        core=[f for f in result['files'] if not f['kind'].startswith('print')]
+        self.assertEqual(len(core),3)
+        self.assertNotIn('cleanup',core[-1])
+        self.assertIn('print_stl',[f['kind'] for f in result['files']])
 
     def test_explicit_failure_diagnostics_preserve_raw_without_delivery(self):
         self.mesh=TETRA[:-1]

@@ -35,12 +35,14 @@ WORKS = frozenset({
     'observe_model', 'export_model', 'split_part_to_assembly', 'inspect_model',
     # I1 (6.46.0rc28): an import opens a new part whatever document is active.
     'import_file',
+    # The visible bodies of the components against a reference.
+    'compare_mesh', 'compare_reference',
 })
 
 # Check the document type themselves and refuse an assembly with a code of their own.
 OWN_CODE = {
     'create_checkpoint': 'PART_REQUIRED', 'delete_features': 'PART_REQUIRED',
-    'probe_model': 'PART_REQUIRED', 'compare_mesh': 'PART_REQUIRED', 'compare_reference': 'PART_REQUIRED',
+    'probe_model': 'PART_REQUIRED',
     # The tree commands of a part.
     'suppress_features': 'PART_REQUIRED', 'set_sketch_plane': 'PART_REQUIRED', 'group_features': 'PART_REQUIRED',
     'reorder_feature': 'PART_REQUIRED', 'rollback_to': 'PART_REQUIRED',
@@ -68,8 +70,9 @@ PART_ONLY = frozenset({
 # Arguments that name part bodies or features: zoom_to works on an assembly with bbox only.
 PART_ONLY_ARGUMENTS = {'zoom_to': ('bodies', 'feature')}
 
-WHAT_WORKS = ('get_model_context, observe_model, export_model, feature_health, export_file, take_screenshot, '
-              'save_document and execute_python (model_api_lookup("assembly")) work on the assembly')
+WHAT_WORKS = ('get_model_context, observe_model, export_model, inspect_model, compare_mesh, compare_reference '
+              '(source=native), feature_health, export_file, take_screenshot, save_document and execute_python '
+              '(model_api_lookup("assembly")) work on the assembly')
 
 
 def support(name):

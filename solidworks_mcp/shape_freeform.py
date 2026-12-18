@@ -538,6 +538,39 @@ def interior_point(loops, grid=32):
     raise _error('INVALID_OUTLINE', 'The outline has no area to extrude')
 
 
+def interior_points(loops, count=5, grid=32):
+    """Up to count points of the profile region well inside it and spread over it: one ray can meet an opening or merged
+    material, the median of several does not."""
+    holes = [loop['polygon'] for loop in loops if loop['depth'] == 1]
+    candidates = []
+    for loop in (l for l in loops if l['depth'] == 0):
+        polygon = loop['polygon']
+        us, vs = [p[0] for p in polygon], [p[1] for p in polygon]
+        edges = list(zip(polygon, polygon[1:] + polygon[:1]))
+        for hole in holes:
+            if point_in_polygon(hole[0], polygon):
+                edges += list(zip(hole, hole[1:] + hole[:1]))
+        for i in range(1, grid):
+            for j in range(1, grid):
+                p = (min(us) + (max(us) - min(us)) * i / grid, min(vs) + (max(vs) - min(vs)) * j / grid)
+                if not point_in_polygon(p, polygon) or any(point_in_polygon(p, hole) for hole in holes):
+                    continue
+                candidates.append((min(_point_segment(p, a, b) for a, b in edges), p))
+    if not candidates:
+        return []
+    candidates.sort(key=lambda item: -item[0])
+    floor = .3 * candidates[0][0]
+    chosen = [candidates[0][1]]
+    pool = [p for clearance, p in candidates if clearance >= floor]
+    while len(chosen) < count and pool:
+        far = max(pool, key=lambda p: min(math.dist(p, q) for q in chosen))
+        if min(math.dist(far, q) for q in chosen) < 1e-6:
+            break
+        chosen.append(far)
+        pool.remove(far)
+    return chosen
+
+
 def _point_segment(p, a, b):
     ab = (b[0] - a[0], b[1] - a[1])
     length = ab[0] ** 2 + ab[1] ** 2
@@ -816,6 +849,7 @@ def plan_extrude(name, g, planned):
     loops = [{'polygon': p['points'], 'depth': p['depth'], 'area': p['area']} for p in outline['polygons']]
     point, clearance = interior_point(loops)
     interior = to_model(frame, *point)
+    interiors = [to_model(frame, *p) for p in interior_points(loops)]
     if 'next' in roles:
         end['next'] = [seeds[i] for i in roles['next']]
     if 'body' in roles:
@@ -836,7 +870,7 @@ def plan_extrude(name, g, planned):
     return {'profile': profile, 'operation': operation, 'end': end, 'depth': depth, 'draft': draft,
             'scope': [seeds[i] for i in roles.get('scope', [])], 'normal': normal,
             'direction': scale(normal, sign), 'sign': sign, 'interior': interior,
-            'interior_clearance_mm': clearance,
+            'interior_clearance_mm': clearance, 'interiors': interiors,
             'outer_loops': sum(1 for p in outline['polygons'] if p['depth'] == 0)}
 
 

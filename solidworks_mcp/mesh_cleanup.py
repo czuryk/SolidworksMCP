@@ -82,6 +82,16 @@ def bounded_cleanup(triangles, expected_volume, native_bbox, deviation_mm):
     bodies bypass this function and retain their native inner-shell orientation.
     """
     tri, vertices, faces, tolerance = indexed_mesh(triangles)
+    # A body whose shells touch along an edge is sound once that edge is
+    # split; the facet list is written as it is.
+    split = inspect_mesh(np.asarray(triangles, float), expected_volume, native_bbox, deviation_mm,
+                         allow_split_edges=True)
+    if split['passed'] and split.get('split_edges'):
+        return np.asarray(triangles, np.float32).astype(np.float64), {
+            'policy': 'split_nonmanifold_edges', 'repair_performed': False,
+            'split_nonmanifold_edges': split['split_edges'], 'source_triangles': len(tri),
+            'output_triangles': len(tri),
+            'note': 'shells touching along an edge: each keeps its own copy of the edge (slicers take it)'}
     displacement = float(np.linalg.norm(vertices[faces]-tri, axis=2).max())
     if displacement > MAX_DISPLACEMENT_MM:
         raise ProgramError('MESH_CLEANUP_REFUSED', 'Seam displacement exceeds the fixed limit',

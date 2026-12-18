@@ -1579,7 +1579,8 @@ def owned_scope(native,changed):
     return names
 
 
-def update_native(automation,doc,record,program,*,validate=True,timer=None,rebuild_follows=False,changed=None):
+def update_native(automation,doc,record,program,*,validate=True,timer=None,rebuild_follows=False,changed=None,
+                  has_booleans=None):
     """Update the definitions of existing native features in place.
 
     rebuild_follows: the caller creates more features and then runs its own full rebuild
@@ -1588,6 +1589,8 @@ def update_native(automation,doc,record,program,*,validate=True,timer=None,rebui
     changed: components whose definition changes (with their dependents); curve checks and the
     validation after the rebuild then cover their features only. On a 1400-curve part checking
     every curve and feature took longer than the rebuild itself.
+    has_booleans: whether the whole program has Booleans (a reconcile passes a reduced program and record);
+    None: read from the record.
     """
     native=record['native']
     scope=owned_scope(native,changed)
@@ -1717,7 +1720,10 @@ def update_native(automation,doc,record,program,*,validate=True,timer=None,rebui
         from ..shape_freeform import SHEET_KINDS
         component=owners.get(name,name)
         item=native['components'].get(component) or {}
-        return (item.get('output') in {'plane','outline','curve','sheet','region'} or item.get('kind') in SHEET_KINDS
+        # Every output but a solid owns no faces of its own, a port (a
+        # coordinate system) included: an edit by a whole program that rebuilt the combines failed with "Edited
+        # feature has no faces: <port>".
+        return ((item.get('output') or 'solid')!='solid' or item.get('kind') in SHEET_KINDS or item.get('kind')=='port'
                 or component in split_hosts)
 
     def validated():
@@ -1732,10 +1738,13 @@ def update_native(automation,doc,record,program,*,validate=True,timer=None,rebui
                 raise ProgramError('NATIVE_REBUILD_FAILED','Edited feature is suppressed: '+name)
             # Planes, outlines and curves own no faces; neither do consumed upstream features.
             if faceless(name):continue
-            has_booleans=any(c['kind'] in {'combine','surface_patch','place'} or c.get('native_profile')
-                             or c.get('internal_boolean') or (c['kind']=='extrude' and c.get('operation')!='new')
-                             for c in native['components'].values())
-            if not has_booleans and com_get(feature,'GetTypeName2') not in {'MoveCopyBody','Scale'} and feature_face_count(feature)==0:
+            # H-06: a reconcile passes the preserved components only; whether the part has Booleans (whose results
+            # own the faces of their inputs) is a fact of the whole program (has_booleans from the caller).
+            booleans=has_booleans if has_booleans is not None else any(
+                c['kind'] in {'combine','surface_patch','place'} or c.get('native_profile')
+                or c.get('internal_boolean') or (c['kind']=='extrude' and c.get('operation')!='new')
+                for c in native['components'].values())
+            if not booleans and com_get(feature,'GetTypeName2') not in {'MoveCopyBody','Scale'} and feature_face_count(feature)==0:
                 raise ProgramError('NATIVE_REBUILD_FAILED','Edited feature has no faces: '+name)
         expected=sum(len(v['bodies']) for v in native['components'].values())
         found=automation._get_solid_bodies(doc)

@@ -15,9 +15,42 @@ from .shape_parametric import read_record
 from .sta_executor import failure
 
 
+# Argument files whose text decides the result. Their content hash joins
+# the request identity: the same path with another text is another request (a create from an edited code_path was
+# answered from the receipt of the old program, replayed: true, and nothing was built).
+CONTENT_ARGUMENTS = {'code_path': 'code_sha256', 'script_path': 'script_sha256'}
+
+
+def file_text_sha256(path):
+    """SHA-256 of a program or script file as the server reads it (UTF-8, LF line ends), the same value as
+    source_sha256 of the answer; None when the file cannot be read (the call itself then names the problem)."""
+    try:
+        candidate = Path(path)
+        if not candidate.is_absolute() or not candidate.is_file() or candidate.stat().st_size > 4 * 1024 * 1024:
+            return None
+        text = candidate.read_bytes().decode('utf-8-sig')
+    except (OSError, TypeError, ValueError):
+        return None
+    return hashlib.sha256(text.replace('\r\n', '\n').replace('\r', '\n').encode('utf-8')).hexdigest()
+
+
+def content_hashes(args):
+    """{code_sha256: ..., script_sha256: ...} of the argument files that exist."""
+    found = {}
+    for argument, field in CONTENT_ARGUMENTS.items():
+        value = args.get(argument)
+        if isinstance(value, str) and value:
+            checksum = file_text_sha256(value)
+            if checksum:
+                found[field] = checksum
+    return found
+
+
 def request_spec(name, arguments):
     args = copy.deepcopy(arguments)
     key = args.pop('idempotency_key', None)
+    # H-05: the text of code_path and script_path is part of the request, not only their path.
+    args.update(content_hashes(args))
     if name == 'export_model' and key is not None:
         raise RequestConflict('INVALID_ARGUMENT','export_model protects a new directory; native-only receipt replay is not valid for external files')
     shape = name == 'execute_model_code' and args.get('mode', 'analyze') in {'create','edit','revert'}
@@ -86,7 +119,17 @@ def native_state(automation, target):
             dirty = bool(com_get(doc, 'GetSaveFlag'))
             configuration = active_configuration(doc)
         if dirty:
-            raise RequestConflict('DOCUMENT_DIRTY', 'Save the assembly before an idempotent mutation')
+            # Say why the assembly is changed. After an edit of one of its
+            # parts it is dirty only because that part was rebuilt (execute_request then saves it by itself).
+            from .assembly_build import dirty_reason
+            try:
+                reason, facts = dirty_reason(automation, doc, target)
+            except Exception as exc:
+                reason, facts = 'unknown', {'read_error': str(exc)[:200]}
+            raise RequestConflict('DOCUMENT_DIRTY', 'Save the assembly before an idempotent mutation: ' +
+                                  ASSEMBLY_DIRTY_REASONS.get(reason, 'it has unsaved changes'),
+                                  dirty_reason=reason, current_revision=revision, **facts,
+                                  recommended_actions=dirty_actions(target, assembly=True))
         return revision, {'document': canonical_path(target), 'configuration': configuration, 'model_id': None,
                           'saved_file_sha256': hashlib.sha256(path.read_bytes()).hexdigest()}
     if kind != 1:
@@ -130,11 +173,51 @@ def unsaved_changes(automation, target):
     return 'UNSAVED_DISPLAY_CHANGES', {'inventory': 'INVENTORY_MATCH'}
 
 
-def dirty_actions(document):
-    """Save keeps the changes; the revision of the saved state is read again afterwards."""
+def dirty_actions(document, assembly=False):
+    """Save keeps the changes; the revision of the saved state is read again afterwards.
+
+    save_document with document_path saves THIS document in place. The
+    former filepath=document saved the ACTIVE document as that path: with a part active, a part under the path of
+    the assembly (H-01).
+    """
     from ..error_actions import action, expert
-    return [expert('save_document', 'Keeps the unsaved changes in the part', filepath=document),
-            action('get_model_context', 'Read data.revision of the saved part and repeat the call with it')]
+    what = 'assembly' if assembly else 'part'
+    return [expert('save_document', f'Keeps the unsaved changes in the {what}', document_path=document),
+            action('get_model_context', f'Read data.revision of the saved {what} and repeat the call with it',
+                   document_path=document)]
+
+
+# H-02: the reasons dirty_reason gives, as the refusal says them.
+ASSEMBLY_DIRTY_REASONS = {
+    'referenced_parts_rebuilt': 'only parts it uses were rebuilt (saved by execute_model_code itself)',
+    'unsaved_parts': 'a part it uses has unsaved changes of its own (unsaved_components)',
+    'manual_changes': 'its components, placements, mates or features differ from its program record',
+    'no_program_record': 'it has no program record to compare with',
+}
+
+
+def target_state(automation, name, target, auto_saved):
+    """native_state of the target. H-02: an assembly changed only because parts it uses were rebuilt (an edit of a
+    part program while the assembly is open) is saved first for execute_model_code, like a part with display changes
+    only; auto_saved (a dict) then receives the note for the answer."""
+    try:
+        return native_state(automation, target)
+    except RequestConflict as exc:
+        if not (exc.code == 'DOCUMENT_DIRTY' and exc.details.get('dirty_reason') == 'referenced_parts_rebuilt'
+                and name == 'execute_model_code'):
+            raise
+        from .documents import save_in_place
+        doc, _ = automation.get_active_doc()
+        outcome = save_in_place(doc)
+        if not outcome.get('ok'):
+            raise RequestConflict('DOCUMENT_DIRTY', 'The assembly is changed only by rebuilt parts, but saving it '
+                                  'failed', dirty_reason='referenced_parts_rebuilt',
+                                  save_errors=outcome.get('errors'), save_warnings=outcome.get('warnings'),
+                                  recommended_actions=dirty_actions(target, assembly=True)) from exc
+        revision, before = native_state(automation, target)
+        auto_saved.update({'reason': 'referenced_parts_rebuilt',
+                           'revision_unchanged': revision == exc.details.get('current_revision')})
+        return revision, before
 
 
 def execute_request(automation, name, arguments, callback, journal=None):
@@ -152,23 +235,28 @@ def execute_request(automation, name, arguments, callback, journal=None):
         journal = journal or RequestJournal()
         prior = journal.lookup(spec['key'], spec['request'])
         retried = state = None
+        # H-02: filled when an assembly changed only by rebuilt parts is saved before the mutation.
+        assembly_saved = {}
         if prior and create_left_nothing(prior, spec):
             retried, prior = prior, None
         if prior:
             if prior['status'] == 'RUNNING':
                 return journal.replay(prior, None)
-            state = native_state(automation, spec['target'])
+            state = target_state(automation, name, spec['target'], assembly_saved)
             if not outcome_undone(prior, state[1]):
                 result = journal.replay(prior, state[1])
                 return result
             retried, prior = prior, None
         auto_saved = None
         if spec['creating']:
-            if Path(spec['document']).exists():
+            # replace=true rebuilds a part a shape program made in place.
+            if Path(spec['document']).exists() and arguments.get('replace') is not True:
                 raise RequestConflict('OUTPUT_EXISTS', 'Create requires a new path without a previous matching receipt')
             before = None
         else:
-            revision, before = state or native_state(automation, spec['target'])
+            revision, before = state or target_state(automation, name, spec['target'], assembly_saved)
+            if assembly_saved:
+                auto_saved = dict(assembly_saved)
             if revision != arguments.get('expected_revision'):
                 # One diagnosis: the revision and whether the document is also unsaved.
                 message = 'The requested starting revision changed'

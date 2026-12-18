@@ -146,19 +146,29 @@ NEW_TOOLS = SHAPE_TOOLS + [
              "link": {"type": "string", "enum": ["none", "derived"], "default": "none"},
              "overwrite": {"type": "boolean", "default": False}}}),
     Tool(name="import_file",
-         description='Open a STEP (.step, .stp), IGES (.igs, .iges) or Parasolid (.x_t, .x_b) file as a new part and '
-                     'diagnose it: every solid body with volume, faces and kernel faults (IBody2.Check3), sheet '
-                     'bodies, the features the import made, and the repair when a body is faulty (delete_face with a '
-                     'patch). 3D Interconnect is off for the call (BaseBody features, no link to the file) unless '
-                     'interconnect=true; system options are restored. A modal dialog that stays open during the '
-                     'import is closed and named (dialogs_closed). Meshes are not imported: probe_reference and '
-                     'compare_mesh read them. save_as=<new .SLDPRT> saves the part. A failure after the file '
-                     'opened names the part that stays open (IMPORT_FAILED, document).',
+         description='Open a STEP, IGES or Parasolid file as a new part and diagnose it: every solid body with '
+                     'volume, faces and kernel faults (IBody2.Check3), sheet bodies, the features the import made, and '
+                     'the repair of a faulty body (delete_face with a patch). A STEP holding an assembly comes in as '
+                     'that assembly with its components. 3D Interconnect is off unless interconnect=true; system '
+                     'options are restored; a modal dialog left open is closed and named (dialogs_closed). A mesh '
+                     '(.stl, .3mf, .obj, .ply) is cleaned first (vertices welded, degenerate and repeated facets '
+                     'dropped, normals from the winding: cleaning) and imported silently as a graphics body (default), '
+                     'a surface or a solid (closed, up to 40000 facets); with save_as the cleaned mesh is kept '
+                     'beside the part (<part>.mesh.stl) and assembly checks measure the part by it. save_as saves the '
+                     'part (.SLDPRT) or the assembly and its parts beside it (.SLDASM) in a folder made for it. A '
+                     'failure after the file opened names what stays open (IMPORT_FAILED, SAVE_FAILED, document).',
          inputSchema={"type": "object", "additionalProperties": False, "required": ["path"], "properties": {
-             "path": {"type": "string", "description": "Absolute path of an existing STEP, IGES or Parasolid file"},
+             "path": {"type": "string", "description": "Absolute path of an existing STEP, IGES, Parasolid, STL, 3MF, "
+                                                       "OBJ or PLY file"},
              "interconnect": {"type": "boolean", "default": False,
                               "description": "Keep the part linked to the file (3D Interconnect, MBimport feature)"},
-             "save_as": {"type": "string", "description": "New absolute .SLDPRT path to save the imported part"}}}),
+             "body": {"type": "string", "enum": ["graphics", "surface", "solid"],
+                      "description": "A mesh: the body it becomes (default graphics)"},
+             "units": {"type": "string", "enum": ["mm", "cm", "m", "inch"],
+                       "description": "A mesh: the unit of its coordinates (default mm)"},
+             "save_as": {"type": "string", "description": "New absolute .SLDPRT path to save the imported part "
+                                                          "(.SLDASM for a STEP that holds an assembly: its parts are "
+                                                          "saved beside it)"}}}),
     Tool(name="list_external_references",
          description='External references of the active (or named) part: model, feature, status (broken, locked, '
                      'in_context, out_of_context, dangling). A part with references that are not broken opens with '

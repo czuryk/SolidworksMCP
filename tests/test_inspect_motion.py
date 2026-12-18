@@ -103,7 +103,9 @@ class SchemaTests(unittest.TestCase):
             tools = asyncio.run(list_tools())
         tool = next(item for item in tools if item.name == 'inspect_model')
         motion = tool.inputSchema['properties']['motion']
-        self.assertEqual(motion['required'], ['moving', 'axis'])
+        # A part takes joints instead of moving and axis.
+        self.assertNotIn('required', motion)
+        self.assertIn('joints', motion['properties'])
         self.assertLessEqual(len(tool.description), 1024)
         self.assertIn('motion=', tool.description)
         self.assertIn('motion', inspect.signature(ShapeProgramOperations.inspect_model).parameters)

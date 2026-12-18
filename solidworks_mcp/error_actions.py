@@ -33,6 +33,20 @@ def where(details):
 def program_actions(code, arguments, details):
     """What to change in the shape program for its validation errors."""
     place = where(details)
+    # The limits of a constructor name the way around them.
+    if code == 'INVALID_PATH' and details.get('kind') == 'tube':
+        return [action('model_api_lookup', f"{place} has {details.get('points')} path points; a tube takes 2-24. Drop "
+                       'the points of straight runs (a spline needs few), or build a long run from several tubes '
+                       'joined end to end; a bend of a given radius is a tube with three points on its arc',
+                       topic='model.tube')]
+    if code == 'INVALID_PROFILE' and details.get('kind') == 'prism' and (details.get('points') or 0) > 64:
+        return [action('model_api_lookup', f"{place} has {details.get('points')} outline points; a prism takes 3-64. "
+                       "model.outline (up to 256 segments, arcs and splines) on a plane and model.extrude make the "
+                       'same solid', topic='freeform')]
+    if code == 'INVALID_OUTLINE' and details.get('segments_given'):
+        return [action('model_api_lookup', f"{place} has {details.get('segments_given')} segments; an outline takes "
+                       'up to 256. Split it into several outlines (one extrude each, or several loops of one outline '
+                       'when they are separate regions), or draw curved runs as splines', topic='freeform')]
     if code == 'SECTION_ORDER':
         if details.get('kind') == 'revolve':
             return [action('model_api_lookup', f'In {place} station {details.get("station")} goes below the previous '
@@ -128,8 +142,10 @@ def recovery_actions(code, tool=None, arguments=None, details=None):
                               **({'document_path': document} if document else {})))
         if details.get('document_dirty') and document:
             # Keep the unsaved changes first; the revision read afterwards describes the saved part.
+            # document_path saves THIS document (filepath saved the active
+            # one under its path: a part as the assembly).
             actions.insert(0, expert('save_document', 'The document also has unsaved changes: save them first '
-                                     '(or close it without saving to drop them)', filepath=document))
+                                     '(or close it without saving to drop them)', document_path=document))
         return actions
     if code == 'UNSAVED_DOCUMENTS' and tool == 'restart_solidworks':
         unsaved = [item for item in details.get('unsaved_documents') or [] if isinstance(item, dict)]
@@ -143,9 +159,15 @@ def recovery_actions(code, tool=None, arguments=None, details=None):
                            **({'reopen': arguments['reopen']} if isinstance(arguments.get('reopen'), bool) else {}))]
         return []
     if code == 'DOCUMENT_DIRTY':
+        if details.get('recommended_actions'):
+            # The refusal names its own actions already (request_execution.dirty_actions).
+            return []
+        # H-02: save_document with document_path saves the document of the call, whichever document is active.
         target = document or details.get('document')
-        return ([expert('save_document', 'Keeps the unsaved changes in the part', filepath=target)] if target else []) + [
-            action('get_model_context', 'Read data.revision of the saved part and repeat the call with it')]
+        return ([expert('save_document', 'Keeps the unsaved changes in the document', document_path=target)]
+                if target else []) + [
+            action('get_model_context', 'Read data.revision of the saved document and repeat the call with it',
+                   **({'document_path': target} if target else {}))]
     if code == 'IDEMPOTENCY_STATE_CHANGED':
         return [action('get_model_context', 'This exact request ran before and the document has changed since. '
                        'data.revision is the current state; to apply the request to it pass a new idempotency_key')]
@@ -170,6 +192,21 @@ def recovery_actions(code, tool=None, arguments=None, details=None):
                            document_path=document)]
         return [action('model_api_lookup', why + ' (mode=analyze with the corrected code; create may use the same '
                        'output_path: the failed create left no file)', topic='assembly')]
+    if code == 'MATE_NOT_HELD' and tool == 'execute_model_code':
+        # The build finished but mates do not hold; no check was measured.
+        items = [item for item in ((details.get('mates') or {}).get('items') or []) if isinstance(item, dict)]
+        failing = ', '.join(f"{item.get('name')} ({item.get('off') or 'error'})" for item in items
+                            if not item.get('holds'))[:300]
+        why = (f'Mates that do not hold: {failing or "see mates.items"}. A free component on a limit mate may have '
+               'moved to the other end of its range, or a part change broke the mate geometry: correct the mates '
+               'or the placements in the program (analyze measures them on the placements first)')
+        if details.get('history') and document:
+            return [action('execute_model_code', 'revert puts the assembly back as it was before this edit',
+                           mode='revert', document_path=document),
+                    action('execute_model_code', why + ' (analyze with document_path and patch)', mode='analyze',
+                           document_path=document)]
+        return [action('model_api_lookup', why + ' (mode=analyze with the corrected code; the failed create left no '
+                       'file, create may use the same output_path)', topic='assembly')]
     if code in ('PART_BUILD_FAILED', 'PART_EDIT_FAILED') and tool == 'execute_model_code':
         # The shape program of a part of an assembly program failed; the assembly and the
         # other parts are as they were.
@@ -189,7 +226,9 @@ def recovery_actions(code, tool=None, arguments=None, details=None):
                            **{**{k: arguments[k] for k in ('document_path', 'expected_revision', 'directory')
                                  if k in arguments}, 'replace': True})]
         return [action('execute_model_code', 'create needs an output_path that does not exist yet; '
-                       'to change the existing part use mode=edit with its document_path')]
+                       'to change the existing part use mode=edit with its document_path, or (H-10) create again '
+                       'with replace=true over a part a shape program made: the old part stays in its edit history '
+                       'for mode=revert')]
     if code == 'MODAL_DIALOG_BLOCKING':
         ui = details.get('ui') if isinstance(details.get('ui'), dict) else {}
         windows = [item for item in ui.get('window_details') or [] if isinstance(item, dict) and item.get('blocking')]

@@ -104,7 +104,8 @@ class RevertTests(unittest.TestCase):
         self.assertEqual(data['revision'], 'rev-r1')
         self.assertEqual(data['history_depth'], 0)
         self.assertEqual(history_entries(self.path), [])
-        self.sw._sw_app.CloseDoc.assert_called_once_with('part')
+        # By its full path (two open documents may share a file name).
+        self.sw._sw_app.CloseDoc.assert_called_once_with(str(self.path))
         self.opened.assert_called_once_with(str(self.path))
         compact = compact_response('execute_model_code', {}, result)['data']
         self.assertEqual(compact['edit_strategy'], 'restore_saved_state')

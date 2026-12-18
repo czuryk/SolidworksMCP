@@ -106,6 +106,83 @@ def document_meshes(automation, doc, names=None, detail=False, cache_key=None):
     return result
 
 
+def assembly_meshes(automation, doc, detail=False):
+    """{label: triangles} (detail: body_mesh dicts) of the bodies of the visible components of an assembly, in its
+    coordinates (compare_mesh and compare_reference answered PART_REQUIRED,
+    and an agent compared 49 bodies of five parts with one reference by a script of its own). Labels are
+    '<component>:<body>' ('sub-1/part-1:Body' inside a subassembly); a component imported as graphics with a mesh
+    (H-08) counts by that mesh under its own name."""
+    from .assembly_reading import components as tree_components, transform_array
+    from .build_assembly import _name, find_component, labelled_copies, unmeasured_components
+    from .mesh_pairs import part_triangles, placed
+    meshes = {}
+    items = tree_components(automation, doc)
+    shown = []
+    for item in items:
+        try:
+            if int(com_get(item, 'Visible', default=1)) == 0:
+                continue
+        except Exception:
+            pass
+        shown.append(item)
+        for label, copy in labelled_copies(item):
+            key = label if ':' in label else f'{_name(item)}:{label}'
+            mesh = body_mesh(copy)
+            meshes[key] = mesh if detail else mesh['triangles']
+    for entry in unmeasured_components(automation, doc, items=shown):
+        if not entry.get('mesh'):
+            continue
+        component = find_component(doc, entry['component'])
+        triangles = part_triangles(entry['mesh']) if component is not None else None
+        if triangles is None or not len(triangles):
+            continue
+        triangles = placed(triangles, transform_array(component))
+        if detail:
+            normal = np.cross(triangles[:, 1] - triangles[:, 0], triangles[:, 2] - triangles[:, 0])
+            length = np.linalg.norm(normal, axis=1, keepdims=True)
+            normal = np.divide(normal, length, out=np.zeros_like(normal), where=length > 1e-12)
+            meshes[entry['component']] = {'triangles': triangles, 'normals': np.repeat(normal[:, None, :], 3, axis=1),
+                                          'faces': np.zeros(len(triangles), dtype=np.int32)}
+        else:
+            meshes[entry['component']] = triangles
+    if not meshes:
+        raise ProgramError('MESH_EMPTY', 'The assembly has no visible component with a solid body or a mesh')
+    return meshes
+
+
+def documents_meshes(automation, paths, detail=False):
+    """({'<part file>:<body>': triangles}, {path: revision}) of the visible bodies of several parts in one coordinate
+    system (R-07: documents=[...]); each part is opened or activated in turn (the server gives the active document
+    back after a read-only call)."""
+    from pathlib import Path
+    from .com_utils import read_scope
+    from .shape_observation import activate_target, canonical_path, document_revision
+    from .shape_parametric import read_record
+    if not isinstance(paths, list) or not 1 <= len(paths) <= 32 or not all(
+            isinstance(path, str) and Path(path).is_absolute() for path in paths):
+        raise ProgramError('INVALID_ARGUMENT', 'documents is a list of 1-32 absolute part paths')
+    stems = [Path(path).stem.lower() for path in paths]
+    if len(set(stems)) != len(stems):
+        raise ProgramError('INVALID_ARGUMENT', 'documents name two parts of the same file name: the bodies are labelled '
+                           '<file name>:<body>')
+    meshes, revisions = {}, {}
+    for path in paths:
+        activate_target(automation, path)
+        doc, error = automation.get_active_doc()
+        if error or canonical_path(automation._get_doc_path(doc)) != canonical_path(path):
+            raise ProgramError('DOCUMENT_MISMATCH', f'{path} could not be activated', document=path)
+        with read_scope(automation):
+            if int(com_get(doc, 'GetType', default=0) or 0) != 1:
+                raise ProgramError('PART_REQUIRED', f'{path} is not a part: documents lists parts (an assembly is '
+                                   'compared by its own document_path)', document=path)
+            revisions[path] = document_revision(doc, read_record(doc))
+            for name, mesh in document_meshes(automation, doc, detail=detail).items():
+                meshes[f'{Path(path).stem}:{name}'] = mesh
+    if not meshes:
+        raise ProgramError('MESH_EMPTY', 'The documents have no visible solid body')
+    return meshes, revisions
+
+
 def mesh_cache_key(doc, revision):
     """Identity of the tessellated state: document, revision and native update stamp."""
     from .shape_observation import geometry_state

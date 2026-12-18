@@ -91,10 +91,16 @@ API = {
         "model.place": "place(name, components, *, frame) -> component; consumes inputs; accepts a single component/name or a sequence",
         "model.sectioned_solid": "sectioned_solid(name, sections, *, center_xz=(0, 0), axis='Y', origin=None, spans='smooth') -> component; sections are (y, rx, rz); axis X: (x, ry, rz), axis Z: (z, rx, ry), heights from origin; a section may add the offset of its centre in the same two directions, (z, rx, ry, cx, cy): a leaning or curved loft axis; spans='linear' gives ruled spans between neighbouring sections instead of one smooth loft; spans='auto' builds one smooth loft and, where SolidWorks rejects it, smooth pieces split at the failing spans (the answer says where: components[name].split_at)",
         "model.loft": "loft(name, sections, *, axis='Z', origin=(0, 0, 0), spans='linear') -> component; polygon sections [{'at': height, 'points': [(a, b), ...]}, ...] with the same number of points, vertex k of every section joined to vertex k of the next; (a, b) are the cross directions of the axis (Z: X, Y; Y: X, Z; X: Y, Z) relative to origin; spans='linear' ruled spans (a tapering duct), 'smooth' one smooth loft",
-        "model.half_space": "half_space(name, point, normal, *, size=60) -> component; a size x size x size slab on the side of the plane through point that the constant normal points to; combine it as a difference to cut by the plane (one prism and one placement natively, parametric point)",
-        "model.plane_cut": "plane_cut(name, component, point, normal, *, size=60) -> component; component minus half_space(name + '_Cut', point, normal): cut a body by an inclined plane without a helper",
+        "model.half_space": "half_space(name, point, normal, *, size=None) -> component; a slab on the side of the plane through point that the constant normal points to; combine it as a difference to cut by the plane (one prism and one placement natively, parametric point). size=None (default): the slab covers its targets (the other inputs of the combines that take it, else every body): 2 x the distance from point to the farthest corner of their drafted box + 10 mm, written into the slab. A number: a size x size square around point, size deep (analyze warns PLANE_CUT_PARTIAL when a body reaches past it)",
+        "model.plane_cut": "plane_cut(name, component, point, normal, *, size=None) -> component; component minus half_space(name + '_Cut', point, normal): cut a body by an inclined plane without a helper. size=None (default) covers the whole component on the cut side; a number is a square of that size around point, and analyze warns PLANE_CUT_PARTIAL (remaining_mm3, needed_size_mm) when the component reaches past it",
         "model.accept_warning": "accept_warning(code, *, component=None, min_gap_mm=None, warning_id=None, reason=None); a known harmless warning leaves warnings (listed in accepted_warnings), e.g. model.accept_warning('NEAR_COINCIDENT_CUT', component='SillGroove', min_gap_mm=0.1)",
         "model.tube": "tube(name, points, radius) -> component with start/end; points are (x,y,z); two points give an analytic cylinder (1 cylindrical face, 2 planar ends), more points a swept tube",
+        "model.pipe": "pipe(name, points, radius, bend_radius) -> a tube along straight runs through points with every corner a tangent arc of bend_radius (one sweep; BEND_RADIUS_TOO_SMALL, PIPE_BEND_TOO_LONG); path_point/path_tangent as for a tube",
+        "model.helix": "helix(name, radius, pitch, turns, wire_radius, *, center=(0, 0, 0), axis='Y', handed='right', start_deg=0) -> a coil: a circle swept along an exact helix (COIL_TURNS_TOUCH when 2 x wire_radius >= pitch)",
+        "model.thread": "thread(name, host, *, radius, pitch, length, depth, center=(0, 0, 0), axis='Y', internal=False, handed='right') -> host with a round-profile thread (a coil of wire radius depth on the surface at radius, joined or, internal, cut)",
+        "model.relief": "relief(name, host, plane, *, pattern, region, depth=0.5, exclude=(), direction=None) -> host with joints cut by a few features (RELIEF_SLIVER); pattern {'kind': 'brick', 'course', 'brick', 'bed_joint', 'head_joint', 'offset'} | {'kind': 'grid', 'cell_u', 'cell_v', 'joint'} | {'kind': 'lines', 'pitch', 'width', 'angle'}; region (u0, v0, u1, v1) in plane coordinates; exclude: polygons [(u, v), ...] without joints",
+        "model.pattern_inlay": "pattern_inlay(name, host, plane, region, depth, *, pattern, colors, clearance=0.0, min_width=0.8, direction=None) -> host with the pocket of region (a box (u0, v0, u1, v1) or a polygon [(u, v), ...] in plane coordinates; pattern {'kind': 'stripes', 'pitch', 'width', 'angle'}, colors [a, b] as rgb or '#rrggbb'); the stripe bodies <name>_A<i> and <name>_B<i> fill it, each with its colour (PATTERN_ISLANDS)",
+        "model.footprint": "footprint(name, part, plane='Top', *, bodies=None, offset=0.25, tolerance=0.02) -> an outline of the bodies of another part (absolute path of a part with its .shape.json) projected on plane and grown by offset, for model.extrude; FOOTPRINT_SOURCE_CHANGED in get_model_context when that part changed",
         "model.dome": "dome(name, radius, height, *, center=(0, 0, 0), axis='Y') -> component; spherical cap, center at base, height <= radius; axis X/Y/Z or -X/-Y/-Z points from the base to the apex",
         "model.ellipsoid": "ellipsoid(name, radii, *, center=(0, 0, 0), approximate=False) -> component; exact rz/rx constant, otherwise opt in to approximate",
         "model.variable_tube": "variable_tube(name, points, radii)",
@@ -447,7 +453,9 @@ API['warnings'] = (
     'SPLIT_OUTSIDE_FACES and SPLIT_DIRECTION_AMBIGUOUS (a split region or trim whose outline meets no face, or '
     'meets the body on both sides of its plane), TRIM_REMOVES_ALL, TRIM_REMOVES_NOTHING (topic regions), '
     'RECIPE_FLOOR_OUTSIDE, RECIPE_NO_EFFECT and RECIPE_REMOVES_MOST (a recipe on the wrong side of its host or '
-    'without effect; topic recipes). '
+    'without effect; topic recipes), PLANE_CUT_PARTIAL (a half_space or plane_cut with a size whose square around '
+    'the point does not reach the whole body: remaining_mm3 stays on the cut side; needed_size_mm, or leave size '
+    'out). '
     'After a build: NATIVE_BODY_INVALID (every kernel fault with its code, entity, point, '
     'owning and neighbouring components and the plane they meet in), NATIVE_EXTENT_DISAGREES (GetExtremePoint '
     'missed an extreme; the answer already carries the corrected extents), NATIVE_EXTENT_ASYMMETRIC, '
@@ -979,6 +987,22 @@ def history_directory(path):
     return path.parent / '.solidworks-mcp-history' / path.stem
 
 
+def unpark_replaced(path, parked):
+    """H-10: put the part a failed create with replace=true moved into the history back in place (file and record);
+    its history entry goes, the history is as it was. True when the file is back."""
+    entry = Path(parked['history'])
+    try:
+        shutil.copyfile(entry, path)
+        record = json.loads(entry.with_suffix('.shape.json').read_text(encoding='utf-8'))
+        record.pop('native_file_sha256', None)
+        atomic_json_write(str(Path(path).with_suffix('.shape.json')), record)
+        for stale in (entry, entry.with_suffix('.shape.json')):
+            stale.unlink(missing_ok=True)
+        return Path(path).is_file()
+    except OSError:
+        return False
+
+
 def history_entries(path):
     """Saved earlier states of a part, oldest first; only pairs this module wrote."""
     folder = history_directory(path)
@@ -1271,6 +1295,73 @@ SYMMETRY_DRAFT_MM = 1e-3      # A draft body symmetric about X = 0 within this..
 SYMMETRY_NATIVE_MM = .01      # ...whose native |min X| and |max X| differ by more is reported.
 
 
+# Stages that are SolidWorks building the change itself; the rest is what
+# the server does around it.
+NATIVE_STAGES = ('native_update', 'rebuild', 'native_build', 'native_create')
+
+
+def overhead_hint(timings):
+    """{stage, ms, share, native_ms} when the stages around the native change took more than half of an edit: the
+    costliest of them, so the next call can skip it (observe=false, validation='fast'). None otherwise."""
+    if not isinstance(timings, dict):
+        return None
+    stages = {name: value for name, value in timings.items() if isinstance(value, (int, float)) and name != 'total'}
+    total = sum(stages.values())
+    native = sum(stages.get(name, 0) for name in NATIVE_STAGES)
+    if total < 10000 or total - native <= total / 2:
+        return None
+    stage, spent = max(((name, value) for name, value in stages.items() if name not in NATIVE_STAGES),
+                       key=lambda pair: pair[1])
+    advice = {'observe': 'observe=false', 'working_view': 'observe=false', 'checks': "validation='fast'",
+              'readback': "validation='fast'", 'appearance': 'fewer model.appearance rules'}.get(stage)
+    return {'stage': stage, 'ms': spent, 'share': round(spent / total, 2), 'native_ms': native,
+            **({'advice': advice} if advice else {})}
+
+
+def paint_scope(before, after, working):
+    """The bodies an edit repaints (R-04): those it changed, or None (every face) when the program mirrors bodies or
+    the change covers most of the part."""
+    from .appearance import _mirror_planes
+    try:
+        if _mirror_planes(working):
+            return None
+    except Exception:
+        return None
+    components = working['native'].get('components', {})
+    changed = changed_body_names(before, after, components)
+    every = {name for item in components.values() for name in item.get('bodies', [])}
+    if not changed or len(changed) * 2 >= len(every):
+        return None
+    return sorted(changed)
+
+
+def assembly_editable(path):
+    """H-22: document_editable of an assembly: true with a program record beside it (execute_model_code edits it)."""
+    from .assembly_program import read_assembly_record
+    try:
+        record = read_assembly_record(path) if path else None
+    except Exception:
+        record = None
+    return {'document_editable': bool(record),
+            'document_editable_meaning': 'assembly_program' if record else 'no_assembly_program'}
+
+
+def stale_footprints(record):
+    """[{component, part, built_with, now}] of the footprints of a part whose source program changed since the part
+    was built."""
+    found = []
+    for item in ((record or {}).get('program') or {}).get('footprints') or []:
+        try:
+            current = json.loads(Path(item['part']).with_suffix('.shape.json').read_text(encoding='utf-8'))
+            now = (current.get('program') or {}).get('program_hash')
+        except (OSError, ValueError, KeyError):
+            now = None
+        if now != item.get('program_hash'):
+            found.append({'component': item.get('component'), 'part': item.get('part'),
+                          'built_with': item.get('program_hash'), 'now': now})
+    return found
+
+
 def draft_for_checks(program, budget=20.):
     """Draft solids of a compiled program for the checks of a native answer; None when unavailable."""
     if not program:
@@ -1504,6 +1595,40 @@ def stored_recipes(record):
     return recipes
 
 
+# Errors of a program that no parameter value changes: declared_parameters does not run it again.
+VALUE_INDEPENDENT_ERRORS = {'PROGRAM_SYNTAX', 'PROGRAM_LIMIT', 'DRAFT_COMPLEXITY_LIMIT', 'DUPLICATE_COMPONENT',
+                            'DUPLICATE_PARAMETER', 'UNKNOWN_COMPONENT', 'EMPTY_PROGRAM'}
+
+
+def declared_parameters(code, attempts):
+    """The parameters a program declares, with their defaults: run at each set of values in turn (None: the defaults;
+    a callable is called when its turn comes), the unknown names of a set left out.
+
+    a patch whose program is valid only at the requested values (a window
+    sized by Extension - 65 is negative at the default 55) failed before the requested Extension=100 was applied;
+    analyze then reported the default. The error of the last set is raised when no set runs."""
+    error = None
+    for values in attempts:
+        if error is not None and error.code in VALUE_INDEPENDENT_ERRORS:
+            break
+        if callable(values):
+            try:
+                values = values()
+            except Exception:
+                break                       # the current values cannot be read: the first error stands
+        try:
+            return run_program(code, values)['parameters']
+        except ProgramError as exc:
+            error = exc
+            unknown = set(exc.details.get('names') or []) if exc.code == 'UNKNOWN_PARAMETER' else set()
+            if unknown and values:
+                try:
+                    return run_program(code, {k: v for k, v in values.items() if k not in unknown})['parameters']
+                except ProgramError as again:
+                    error = again
+    raise error
+
+
 def edited_program(record, code, patch, parameters, current_values):
     """Compile the requested revision of an embedded program.
 
@@ -1516,7 +1641,8 @@ def edited_program(record, code, patch, parameters, current_values):
     source = record['source']
     if patch is not None:
         code = apply_patch(source, patch)
-        defaults = {k: v['default'] for k, v in run_program(code)['parameters'].items()}
+        defaults = {k: v['default'] for k, v in
+                    declared_parameters(code, [None, lambda: {**current_values(), **(parameters or {})}]).items()}
         stored = {k: v['default'] for k, v in record['program']['parameters'].items()}
         keep = {k: v for k, v in current_values().items() if k in defaults and defaults[k] == stored.get(k)}
         parameters = {**keep, **(parameters or {})}
@@ -1539,11 +1665,17 @@ def edit_plan(reconcile):
 CHEATSHEET_ARGUMENTS = 90     # characters of the argument list of one constructor in the cheatsheet
 
 
+# Specialised constructors (6.46.0rc58) named in the cheatsheet without their arguments: it stays near 3.5 KB.
+CHEATSHEET_NAMES_ONLY = ('pipe', 'helix', 'thread', 'relief', 'pattern_inlay', 'footprint')
+
+
 def cheatsheet():
     """About 3.5 KB: every constructor signature, the enum values and the sandbox rules."""
     signatures = {}
     for name, text in API['constructors'].items():
         method = name.removeprefix('model.')
+        if method in CHEATSHEET_NAMES_ONLY:
+            continue
         head = text.split(' -> ')[0].split(';')[0].strip()
         # The key is the method, the value its arguments without brackets and spaces: the summary stays near 3 KB
         # as constructors are added.
@@ -1563,6 +1695,7 @@ def cheatsheet():
             'sandbox': 'no imports/classes/with; def, lambda, loops (<= 50000 steps); '
                        'range <= 10000; _names reserved; parameters: sin cos sqrt tan hypot radians degrees; '
                        'numbers: atan atan2 asin acos floor ceil exp log',
+            'also': ' '.join(CHEATSHEET_NAMES_ONLY) + ": model_api_lookup('model.<name>')",
             'more': 'topics pitfalls workflow examples templates all'}
 
 
@@ -1671,7 +1804,8 @@ class ShapeProgramOperations:
                     # their documents, and its mates.
                     from .assembly_reading import assembly_revision, assembly_state
                     state = assembly_state(self, doc)
-                    data['document_editable'] = False
+                    # An assembly with a program record is edited by it.
+                    data.update(assembly_editable(path))
                     data['revision'] = assembly_revision(self, doc, state)
                     data['feature_count'] = state['feature_count']
                     data['component_count'] = len(state['components'])
@@ -1705,8 +1839,18 @@ class ShapeProgramOperations:
                 from .assembly_reading import assembly_context
                 data['assembly'] = assembly_context(self, doc, full=True)
                 data['revision'] = data['assembly']['revision']
-                data['document_editable'] = False
-                data['document_editable_meaning'] = 'embedded_program_available'
+                data.update(assembly_editable(self._get_doc_path(doc)))
+                # H-23: the program of an assembly is in its record (.shape.json), not in the document: include_source
+                # and source_path give it (NATIVE_MAPPING_MISSING before).
+                from .assembly_program import read_assembly_record
+                try:
+                    record = read_assembly_record(self._get_doc_path(doc)) if self._get_doc_path(doc) else None
+                except Exception:
+                    record = None
+                if record and record.get('source'):
+                    data['_embedded_source'] = record['source']
+                    if include_source:
+                        data['source'] = record['source']
                 return self._result(True, "Assembly context", data=data)
             data["body_state"] = self._shape_body_state()
             if data['document']['type'] == 1:
@@ -1721,6 +1865,13 @@ class ShapeProgramOperations:
             record = read_record(doc) if str(self._get_doc_path(doc)).lower().endswith('.sldprt') else None
             # Backward-compatible capability flag, not a compatibility certificate.
             data['document_editable'] = record is not None
+            changed = stale_footprints(record)
+            if changed:
+                # A footprint source changed since this part was built.
+                data['footprint_sources_changed'] = changed
+                data.setdefault('warnings', []).append({
+                    'code': 'FOOTPRINT_SOURCE_CHANGED', 'parts': [item['part'] for item in changed],
+                    'action': 'an edit of this part (the same program) draws the pocket again from the changed part'})
             data['document_editable_meaning'] = 'embedded_program_available'
             if record:
                 if record['native'].get('placement_features'):
@@ -1952,12 +2103,15 @@ class ShapeProgramOperations:
             return self._error(getattr(exc,'code','INSPECTION_FAILED'),str(exc),details=getattr(exc,'details',{}))
 
     def export_model(self, document_path, expected_revision, directory, expected_bodies=None, deviation_mm=.02,
-                     mesh_cleanup='none', diagnostics_directory=None, replace=False, appearance=False, max_bodies=64):
+                     mesh_cleanup='none', diagnostics_directory=None, replace=False, appearance=False, max_bodies=64,
+                     print=True, print_settings=None):
+        # print: the print files; the name shadows the builtin here only.
         from .model_delivery import export_model
         try:
             return self._result(True,'Validated files published',data=export_model(
                 self,document_path,expected_revision,directory,expected_bodies,deviation_mm,mesh_cleanup,
-                diagnostics_directory,replace,appearance,max_bodies))
+                diagnostics_directory,replace,appearance,max_bodies,
+                False if print is False else (print_settings if print_settings is not None else True)))
         except Exception as exc:
             details = getattr(exc,'details',{})
             return self._error(getattr(exc,'code','EXPORT_FAILED'),str(exc),details=details,
@@ -1968,7 +2122,8 @@ class ShapeProgramOperations:
                      tolerance_mm=.3, bodies=None, exclude=None, views=None, directory=None,
                      sample_spacing_mm=None, max_clusters=None, include=None, visible_only=False,
                      ignore_interfaces=False, metrics=None, normal_threshold_deg=8., crease_angle_deg=25.,
-                     crease_step_mm=None, accept=None, sections=None, baseline=None, feature_images=None):
+                     crease_step_mm=None, accept=None, sections=None, baseline=None, feature_images=None,
+                     documents=None):
         """Deviation of the built bodies from a reference 3D mesh, both ways, in clusters.
 
         Beyond distances: surface orientation, crease lines and sub-tolerance offsets (findings),
@@ -1979,7 +2134,8 @@ class ShapeProgramOperations:
             data = compare_mesh(self, document_path, reference_mesh, expected_revision, transform, align,
                                 tolerance_mm, bodies, exclude, views, directory, sample_spacing_mm, max_clusters,
                                 include, visible_only, ignore_interfaces, metrics, normal_threshold_deg,
-                                crease_angle_deg, crease_step_mm, accept, sections, baseline, feature_images)
+                                crease_angle_deg, crease_step_mm, accept, sections, baseline, feature_images,
+                                documents)
             return self._result(True, 'Built bodies compared with the reference mesh', data=data)
         except Exception as exc:
             return self._error(getattr(exc, 'code', 'MESH_COMPARISON_FAILED'), str(exc),
@@ -1989,7 +2145,7 @@ class ShapeProgramOperations:
                         sections=None, direction=None, step_mm=None, points=None, threshold_mm=None,
                         crease_angle_deg=25., max_lines=20, fit=None, inlier_mm=None, limit=30, axes=None,
                         directory=None, image=None, document_path=None, expected_revision=None, bodies=None,
-                        meshes=None, frame=None, box=None, base='plane'):
+                        meshes=None, frame=None, box=None, base='plane', section=False, fit_size_mm=None):
         """Numbers and images of the reference mesh itself; the model beside it only for render."""
         from ..reference_probe import probe_reference
         try:
@@ -2009,7 +2165,8 @@ class ShapeProgramOperations:
                                    size=size, sections=sections, direction=direction, step_mm=step_mm, points=points,
                                    threshold_mm=threshold_mm, crease_angle_deg=crease_angle_deg, max_lines=max_lines,
                                    fit=fit, inlier_mm=inlier_mm, limit=limit, axes=axes, directory=directory,
-                                   image=image, model_triangles=model, meshes=meshes, frame=frame, box=box, base=base)
+                                   image=image, model_triangles=model, meshes=meshes, frame=frame, box=box, base=base,
+                                   section=section, fit_size_mm=fit_size_mm)
             if document_path is not None:
                 data.update(document_path=document_path, revision=revision, **hidden)
             return self._result(True, 'Reference mesh probed', data=data)
@@ -2038,6 +2195,11 @@ class ShapeProgramOperations:
         from .model_probe import probe_model
         try:
             program = None
+            chosen = None
+            if source == 'draft' and mode == 'rays' and code is None and document_path is not None:
+                # Rays are native only; a client that filled in source
+                # 'draft' for them meant the built part of document_path.
+                source, chosen = 'native', "native: mode=rays casts rays on the built part"
             if source == 'draft':
                 if (code is None) == (document_path is None):
                     raise ProgramError('INVALID_ARGUMENT',
@@ -2055,6 +2217,8 @@ class ShapeProgramOperations:
                                bodies, image, directory, base)
             if program is not None:
                 data['parameters'] = {k: v['value'] for k, v in program['parameters'].items()}
+            if chosen:
+                data['source_chosen'] = chosen
             return self._result(True, 'Model probed', data=data)
         except Exception as exc:
             return self._error(getattr(exc, 'code', 'PROBE_FAILED'), str(exc),
@@ -2101,7 +2265,8 @@ class ShapeProgramOperations:
 
     def compare_reference(self, image_path=None, view='front', code=None, parameters=None, document_path=None,
                           height_mm=None, levels=24, tolerance_mm=1.5, align='bbox', background=None,
-                          threshold=32, directory=None, source='draft', transform=None, reference_mesh=None):
+                          threshold=32, directory=None, source='draft', transform=None, reference_mesh=None,
+                          documents=None):
         """Compare the silhouette of a program or a saved part with a reference image or mesh.
 
         source='draft' predicts the silhouette from the program without COM;
@@ -2130,9 +2295,12 @@ class ShapeProgramOperations:
                                                                 document_path)
             elif transform is not None:
                 raise ProgramError('INVALID_ARGUMENT', 'transform applies to a reference mesh only')
+            if documents is not None and source != 'native':
+                raise ProgramError('INVALID_ARGUMENT', "documents compares built parts: source='native'")
             if source == 'native':
                 return self._compare_native(image_path, view, document_path, parameters, height_mm, levels,
-                                            tolerance_mm, align, background, threshold, directory, frames)
+                                            tolerance_mm, align, background, threshold, directory, frames,
+                                            documents)
             if code is not None:
                 program = run_program(code, parameters)
             else:
@@ -2178,35 +2346,30 @@ class ShapeProgramOperations:
         return str(path), frames
 
     def _compare_native(self, image_path, view, document_path, parameters, height_mm, levels, tolerance_mm,
-                        align, background, threshold, directory, frames=None):
-        """Silhouette of the bodies as built: cuts, patches and anchored features included."""
+                        align, background, threshold, directory, frames=None, documents=None):
+        """Silhouette of the bodies as built: cuts, patches and anchored features included. An assembly gives the
+        visible bodies of its components in its coordinates, documents=[...] adds parts in the same coordinate
+        system."""
         from ..mesh_checks import MeshSilhouette
         from ..reference_compare import compare_reference
-        from .native_mesh import document_meshes
-        from .shape_observation import activate_target, canonical_path, document_revision
+        from .mesh_reference import compared_model
         import numpy as np
         if document_path is None or parameters:
             raise ProgramError('INVALID_ARGUMENT',
                 "source='native' compares the saved part at document_path as built; parameters are not applied")
         if not Path(document_path).is_absolute():
             raise ProgramError('INVALID_PATH', 'document_path must be absolute')
-        activated = activate_target(self, document_path)
-        doc, error = self.get_active_doc()
-        if error or canonical_path(self._get_doc_path(doc)) != canonical_path(document_path):
-            raise ProgramError('DOCUMENT_MISMATCH', 'The requested part could not be activated')
-        with read_scope(self):
-            record = read_record(doc)
-            revision = document_revision(doc, record)
-            from .native_mesh import hidden_solid_names, mesh_cache_key
-            # The visible bodies make the silhouette, as in the native views.
-            meshes = document_meshes(self, doc, cache_key=mesh_cache_key(doc, revision))
-            hidden = hidden_solid_names(self, doc)
+        doc, record, revision, model, scope = compared_model(self, document_path, None, None, documents)
+        activated = bool(getattr(self, '_target_activated', False))
+        hidden = model.get('hidden') or []
+        meshes = {name: model['triangles'][model['body'] == index] for index, name in enumerate(model['bodies'])}
         if directory is None:
             directory = str(Path(document_path).parent / (Path(document_path).stem + '_views'))
         data = compare_reference(image_path, MeshSilhouette(np.vstack(list(meshes.values()))), view, height_mm,
                                  levels, tolerance_mm, align, background, threshold, directory, frames)
         data.update(document_path=document_path, revision=revision,
                     bodies=list(meshes), triangles=int(sum(len(m) for m in meshes.values())),
+                    **({'model_scope': scope} if scope['kind'] != 'part' else {}),
                     **({'hidden_bodies_left_out': hidden} if hidden else {}),
                     **({'activated': activated} if activated else {}))
         return self._result(True, 'Native silhouette compared with the reference', data=data)
@@ -2248,6 +2411,9 @@ class ShapeProgramOperations:
                 'source_sha256': source_sha256(new_code),
                 'embedded_source_sha256': source_sha256(record.get('source')),
                 'draft': draft, 'images': images, 'warnings': warnings,
+                # H-14: the values the draft was computed at, for the parameters the call set.
+                **({'parameters_applied': {name: program['parameters'][name]['value'] for name in parameters
+                                           if name in program['parameters']}} if parameters else {}),
                 **({'accepted_warnings': accepted} if accepted else {}),
                 **({'code_path': code_path} if code_path else {})}
         if code is not None or patch is not None:
@@ -2261,7 +2427,7 @@ class ShapeProgramOperations:
                            expected_revision=None, patch=None, draft_views=None,
                            draft_components=None, draft_directory=None, code_path=None,
                            accept_warnings=None, components=None, observe_views=None, observe_cameras=None,
-                           validation='full'):
+                           validation='auto', checks_budget_sec=None, replace=False):
         started = time.monotonic()
         committed_document = None
         program = None
@@ -2270,8 +2436,8 @@ class ShapeProgramOperations:
             # Chosen views replace the default three; observe=false still turns views off.
             chosen = list(observe_views or []) + list(observe_cameras or [])
             observe = chosen if observe is not False and chosen else observe
-        if validation not in {'full', 'fast'}:
-            return self._error('INVALID_ARGUMENT', 'validation is full or fast')
+        if validation not in {'auto', 'full', 'fast'}:
+            return self._error('INVALID_ARGUMENT', 'validation is auto, full or fast')
         try:
             if code_path is not None:
                 if code is not None or patch is not None:
@@ -2285,6 +2451,11 @@ class ShapeProgramOperations:
             from ..shape_warnings import validate_accept
             validate_accept(accept_warnings)
             from .assembly_program import is_assembly_request
+            # Replace rebuilds a part a shape program made.
+            if not isinstance(replace, bool) or (replace and (mode != 'create' or
+                                                             is_assembly_request(code, output_path, document_path))):
+                raise ProgramError('INVALID_ARGUMENT', 'replace=true is for mode=create over a part a shape program '
+                                   'made (an assembly is changed by mode=edit)', argument='replace')
             if is_assembly_request(code, output_path, document_path):
                 # An assembly program (assembly(name), asm.part, asm.check).
                 if components is not None or draft_views:
@@ -2293,7 +2464,7 @@ class ShapeProgramOperations:
                 from .assembly_build import execute_assembly_program
                 # AS6: parameters set the asm.parameter values, as they set model.parameter in a shape program.
                 data = execute_assembly_program(self, code, mode, output_path, document_path, expected_revision,
-                                                patch, parameters)
+                                                patch, parameters, checks_budget_sec)
                 passed = data.get('checks_passed', True)
                 return self._result(True, {'PROGRAM_VALIDATED': 'Assembly program validated without CAD mutation',
                                            'NATIVE_GEOMETRY_CREATED': 'Assembly created',
@@ -2302,6 +2473,10 @@ class ShapeProgramOperations:
                                     ('' if passed else '; checks failed: ' + ', '.join(
                                         item['kind'] for item in data.get('checks') or []
                                         if item.get('passed') is False)), data=data)
+            if checks_budget_sec is not None:
+                # The budget is of the checks of an assembly program.
+                raise ProgramError('INVALID_ARGUMENT', 'checks_budget_sec is for an assembly program (create or edit)',
+                                   argument='checks_budget_sec')
             if components is not None and mode != 'preview':
                 raise ProgramError('INVALID_ARGUMENT', 'components selects what mode=preview builds')
             if mode == 'revert':
@@ -2346,8 +2521,10 @@ class ShapeProgramOperations:
             path = Path(output_path or "")
             if not path.is_absolute() or path.suffix.lower() != ".sldprt":
                 raise ProgramError("INVALID_PATH", "create requires a new absolute .SLDPRT output_path")
-            if path.exists() or path.with_suffix(".shape.json").exists():
-                raise ProgramError("OUTPUT_EXISTS", "Choose a new output path; existing files are preserved")
+            replacing = path.exists() or path.with_suffix(".shape.json").exists()
+            if replacing and not replace:
+                raise ProgramError("OUTPUT_EXISTS", "Choose a new output path; existing files are preserved "
+                                   "(replace=true rebuilds a part a shape program made, keeping it for revert)")
             if not self.is_connected:
                 connected = self.connect()
                 if not connected.get("success"):
@@ -2355,6 +2532,9 @@ class ShapeProgramOperations:
             blocked = self.ui_preflight("execute_model_code", {}, mutating=True)
             if blocked:
                 return blocked
+            parked = self._park_for_replace(path) if replacing else None
+            if parked is not None:
+                execution['replaced'] = parked
             restart_note = prepare_build_memory(self)
             expect_progress(self._runtime, None, 'create')
             execution.update(native_mutation_started=True, phase='create')
@@ -2392,9 +2572,12 @@ class ShapeProgramOperations:
                 # The compiler owns only this newly-created document. Never
                 # delete features in a pre-existing user's part during recovery.
                 try:
-                    self.app.CloseDoc(self._get_doc_title(doc) or title)
+                    self.app.CloseDoc(self._get_doc_path(doc) or self._get_doc_title(doc) or title)
                 except Exception:
                     pass
+                if parked is not None:
+                    # H-10: the replaced part comes back where it was.
+                    execution['replaced'] = {**parked, 'put_back': unpark_replaced(path, parked)}
                 raise
             native["document"] = str(path)
             native["program_hash"] = program["program_hash"]
@@ -2446,6 +2629,8 @@ class ShapeProgramOperations:
                                       **({'memory': memory} if memory else {}),
                                       **({'appearance': execution['appearance']}
                                          if execution.get('appearance') else {}),
+                                      # H-10: the part this create replaced (mode=revert puts it back).
+                                      **({'replaced': execution['replaced']} if execution.get('replaced') else {}),
                                       "images": frames, "warnings": warnings,
                                       "working_view": working_view,
                                       "body_state": body_state.get("data", {}),
@@ -2477,6 +2662,47 @@ class ShapeProgramOperations:
             result['components'] = {name:{k:v for k,v in component.items() if k not in {'native_profile','native_anchor'}}
                                     for name,component in result['components'].items()}
         return result
+
+    def _park_for_replace(self, path):
+        """Before create with replace=true, the part a shape program made
+        at path goes into its edit history (mode=revert puts it back) and its document is closed. When an edit is
+        blocked (H-06 was one), the only way was to close the part, delete the file by hand and create again; the close
+        hit H-01. Refuses a file without a program record (a part not made here), an open part with unsaved changes
+        and a part another open document holds. {history, previous_sha256, closed} for the answer."""
+        sidecar = path.with_suffix('.shape.json')
+        if not path.is_file() or not sidecar.is_file():
+            raise ProgramError('REPLACE_REFUSED', 'replace=true rebuilds only a part a shape program made (a .SLDPRT '
+                               'with its .shape.json): this path holds something else; choose a new output_path',
+                               output_path=str(path))
+        try:
+            record = json.loads(sidecar.read_text(encoding='utf-8'))
+        except (OSError, ValueError) as exc:
+            raise ProgramError('REPLACE_REFUSED', f'The program record beside the part cannot be read: {exc}',
+                               output_path=str(path)) from None
+        if not isinstance(record, dict) or not record.get('program'):
+            raise ProgramError('REPLACE_REFUSED', 'The record beside the part holds no shape program',
+                               output_path=str(path))
+        closed = False
+        doc = self.open_document_at(str(path))
+        if doc is not None:
+            if bool(com_get(doc, 'GetSaveFlag', default=False)):
+                raise ProgramError('DOCUMENT_DIRTY', 'The part to replace is open with unsaved changes: save or close '
+                                   'it first (replace keeps the saved file for revert)', document=str(path))
+            self.app.CloseDoc(self._get_doc_path(doc) or self._get_doc_title(doc))
+            if self.open_document_at(str(path)) is not None:
+                raise ProgramError('REPLACE_REFUSED', 'An open assembly or drawing holds the part: close the documents '
+                                   'that use it, then create again', output_path=str(path))
+            closed = True
+        checksum = hashlib.sha256(path.read_bytes()).hexdigest()
+        checkpoint = Path(tempfile.gettempdir()) / 'SolidworksMCP' / ('shape-replace-' + uuid.uuid4().hex + '.SLDPRT')
+        checkpoint.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(path, checkpoint)
+        entry = keep_history(path, checkpoint, record, checksum)
+        path.unlink()
+        sidecar.unlink()
+        # No previous_revision: the record's revision is its own id, not the document revision the tools take
+        # (MCP check of 6.46.0rc58); history and previous_sha256 name the old part.
+        return {'history': str(entry), 'previous_sha256': checksum, 'closed': closed}
 
     def _revert_shape_program(self, document_path, expected_revision, observe, execution):
         """Restore the saved state before the last committed edit; no native rebuild."""
@@ -2525,7 +2751,7 @@ class ShapeProgramOperations:
         execution.update(native_mutation_started=True, source_preserved=None, phase='revert')
         timer.start('restore')
         try:
-            self.app.CloseDoc(self._get_doc_title(doc))
+            self.app.CloseDoc(self._get_doc_path(doc) or self._get_doc_title(doc))
             # 6.46.0rc13: an open assembly that holds the part keeps it loaded and its file locked (held_parts).
             from .held_parts import put_back
             put_back(self, path, entry)
@@ -2540,7 +2766,7 @@ class ShapeProgramOperations:
         except Exception as exc:
             restored = False
             try:
-                try: self.app.CloseDoc(path.name)
+                try: self.app.CloseDoc(str(path))
                 except Exception: pass
                 from .held_parts import put_back
                 how = put_back(self, path, safety)
@@ -2597,7 +2823,7 @@ class ShapeProgramOperations:
             'acceptance': 'EXECUTED_NOT_DELIVERY_VALIDATED'})
 
     def _edit_shape_program(self,code,parameters,document_path,expected_revision,observe,execution=None,
-                            patch=None,accept_warnings=None,validation='full'):
+                            patch=None,accept_warnings=None,validation='auto'):
         if execution is None:
             execution = {'native_mutation_started':False, 'source_preserved':None, 'phase':'preflight'}
         path=Path(document_path or '')
@@ -2663,14 +2889,18 @@ class ShapeProgramOperations:
                 working.update(program=program,source=code,revision=uuid.uuid4().hex)
                 working['native']['program_hash']=program['program_hash']
                 write_record(doc,working)
+                # The colours of the bodies this edit changed. Every face of
+                # a large part took 25.6 s for two small bodies; a program with mirrors keeps the whole repaint (the
+                # colours of the mirror copies follow their seeds).
+                painted=paint_scope(record['program'],program,working)
                 if program.get('appearances'):
                     # Rebuilt faces come back uncoloured: every rule is applied again.
                     timer.start('appearance')
                     from .appearance import apply_program_appearance
-                    execution['appearance']=apply_program_appearance(self,doc,working)
+                    execution['appearance']=apply_program_appearance(self,doc,working,bodies=painted)
                 # D6: the rules the part keeps (set_face_colors keep=true) come after the program colours.
                 from .colour_rules import apply_kept
-                kept=apply_kept(self,doc,working,include_program=False,reason='edit')
+                kept=apply_kept(self,doc,working,include_program=False,reason='edit',bodies=painted)
                 if kept:
                     execution['colour_rules']=kept
             timer.start('save')
@@ -2680,7 +2910,7 @@ class ShapeProgramOperations:
         except Exception as exc:
             restored=False
             try:
-                self.app.CloseDoc(self._get_doc_title(doc))
+                self.app.CloseDoc(self._get_doc_path(doc) or self._get_doc_title(doc))
                 # 6.46.0rc13: a part held by an open assembly is read again from its file (held_parts).
                 from .held_parts import put_back
                 how=put_back(self,path,checkpoint)
@@ -2712,8 +2942,13 @@ class ShapeProgramOperations:
         timer.start('checks')
         drafted=draft_for_checks(program)
         warnings=program_warnings(program,drafted)
-        fast=validation=='fast'
         changed_names=set(changed_body_names(record['program'],program,working['native'].get('components',{})) or [])
+        # R-04: validation='auto' (the default) checks only the changed bodies when they are fewer than half of the
+        # part; export_model checks every body before delivery.
+        all_bodies={name for item in working['native'].get('components',{}).values() for name in item.get('bodies',[])}
+        fast=validation=='fast' or (validation=='auto' and bool(changed_names) and
+                                    len(changed_names)*2<len(all_bodies))
+        validation_used=('fast' if validation=='fast' else 'fast (auto)' if fast else 'full')
         # fast: the kernel check and exact extents cover only the bodies this edit changed.
         warnings.extend(body_health_warnings(self,doc,working['native'],names=changed_names if fast else None))
         release_undo(doc)
@@ -2771,6 +3006,7 @@ class ShapeProgramOperations:
         if component_timings:
             timings['components']=component_timings
         record_timings(path,'edit',timings)
+        overhead=overhead_hint(timings)
         return self._result(True,'Native shape definitions updated',data={
             **self._public_shape_native(working['native']),**edits,'status':'NATIVE_GEOMETRY_UPDATED',
             'updated_components':updated,'changed_bodies':changed_bodies,
@@ -2783,6 +3019,7 @@ class ShapeProgramOperations:
             **({'appearance':execution['appearance']} if (execution or {}).get('appearance') else {}),
             **({'colour_rules':execution['colour_rules']} if (execution or {}).get('colour_rules') else {}),
             'history_depth':len(history_entries(path)),
-            'timings_ms':timings,
+            'timings_ms':timings,'validation':validation_used,
+            **({'overhead':overhead} if overhead else {}),
             'working_view':working_view,
             'images':images,'warnings':warnings,'acceptance':'EXECUTED_NOT_DELIVERY_VALIDATED'})

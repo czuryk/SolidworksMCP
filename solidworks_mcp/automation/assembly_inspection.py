@@ -29,6 +29,10 @@ def motion_options(motion):
     ((point), (direction)), kind, positions, min_clearance_mm, ignore [(a, b)]}; None without one."""
     if motion is None:
         return None
+    if isinstance(motion, dict) and 'joints' in motion:
+        # Joints of bodies inside a part.
+        from .part_motion import part_motion_options
+        return part_motion_options(motion)
     from .motion_rules import MotionError, positions_of
     if not isinstance(motion, dict) or set(motion) - MOTION_KEYS:
         raise ProgramError('INVALID_ARGUMENT', 'motion is {moving, axis, angles or travel, min_clearance_mm, ignore}',
@@ -73,7 +77,9 @@ def _motion(doc, motion):
     found = sweep(motion['moving'], motion['axis'], motion['positions'] if motion['kind'] == 'turn' else None,
                   motion['positions'] if motion['kind'] == 'slide' else None, motion['min_clearance_mm'],
                   motion['ignore'], doc=doc)
-    if found.get('reason'):
+    if found.get('reason') and 'positions' not in found:
+        # A sweep that could not be made (no axis, no bodies). A sweep that ran keeps its reason in the answer
+        # (UNMEASURED components, BUDGET).
         details = {key: value for key, value in found.items() if key not in ('passed', 'reason', 'message')}
         raise ProgramError(found['reason'], f"motion: {found.get('message')}", **details)
     return {'motion': motion['kind'], **found, 'min_clearance_mm': motion['min_clearance_mm'],
@@ -105,9 +111,18 @@ def _clearance_check(query, volume, distance):
     return check
 
 
+def _joined(copies):
+    """One tessellation {triangles, normals} of body copies (H-18: zone and local_minima of components)."""
+    import numpy as np
+    from .native_mesh import body_mesh
+    meshes = [body_mesh(copy) for _, copy in copies]
+    return {'triangles': np.vstack([mesh['triangles'] for mesh in meshes]),
+            'normals': np.vstack([mesh['normals'] for mesh in meshes])}
+
+
 def _pairs(automation, doc, queries):
     from .assembly_reading import components
-    from .build_assembly import _pair_evidence, _placed_copies
+    from .build_assembly import _pair_evidence, _placed_copies, find_component
     found = {str(com_get(item, 'Name2')): item for item in components(automation, doc)}
     results, cache = [], {}
 
@@ -116,8 +131,14 @@ def _pairs(automation, doc, queries):
             raise ProgramError('ASSEMBLY_NOT_SUPPORTED', 'An endpoint of body_pairs on an assembly is {"component": '
                                'name}: a component of the assembly', endpoint=ref)
         name = ref['component']
+        if name not in found and '/' in name:
+            # A part inside a subassembly, 'sub-1/part-1'.
+            nested = find_component(doc, name)
+            if nested is not None:
+                found[name] = nested
         if name not in found:
-            raise ProgramError('UNKNOWN_COMPONENT', f'No component named {name}', known=sorted(found)[:64])
+            raise ProgramError('UNKNOWN_COMPONENT', f'No component named {name} (a part inside a subassembly is '
+                               "'sub-1/part-1')", known=sorted(found)[:64])
         if name not in cache:
             cache[name] = _placed_copies(found[name])
             if not cache[name]:
@@ -126,8 +147,6 @@ def _pairs(automation, doc, queries):
         return name, cache[name]
 
     for query in queries:
-        if query.get('zone') or query.get('local_minima'):
-            raise ProgramError('ASSEMBLY_NOT_SUPPORTED', 'zone and local_minima of body_pairs measure part bodies')
         a, first = copies(query['a'])
         b, second = copies(query['b'])
         if a == b:
@@ -154,6 +173,13 @@ def _pairs(automation, doc, queries):
                     fits.extend(coaxial_fits(analytic_faces(body_a), analytic_faces(body_b)))
             item['fit_check'] = {'fits': fits, 'method': 'analytic cylinders of the body copies, coaxial within '
                                                          '0.25 mm and 1 deg; radial = hole minus pin radius'}
+        if query.get('zone') or query.get('local_minima'):
+            # H-18: zone and local_minima on the tessellation of the body copies in assembly coordinates.
+            from .body_relations import _failure, zone_and_minima
+            try:
+                item.update(zone_and_minima(query, _joined(first), _joined(second)))
+            except Exception as exc:
+                item['local_error'] = _failure('local', exc)
         results.append(item)
     return results
 
@@ -191,7 +217,7 @@ def inspect_assembly(automation, doc, document_path, revision, components=None, 
             from .build_assembly import component_interference
             answer['interference'] = component_interference(
                 automation, doc, interference.get('bodies'), interference['min_clearance_mm'],
-                interference['max_pairs'])
+                interference['max_pairs'], internal=bool(interference.get('include_internal')))
         if body_pairs:
             answer['body_pairs'] = _pairs(automation, doc, body_pairs)
         if interference is None and not body_pairs and motion is None:
