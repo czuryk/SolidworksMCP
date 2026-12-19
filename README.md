@@ -17,9 +17,10 @@ from the first draft to the final delivery.
   parameters. A draft predicts its extents and silhouettes in about a second,
   without SOLIDWORKS; one build then creates named solids, native features and
   equations. An edit patches the program or changes parameters, a failed edit
-  restores the saved model, and revert undoes the last edit. Printed details are one
-  line each: pipes with bends, coils and threads, brick and tile relief, striped
-  multi-colour inlays and pockets shaped by the footprint of another part.
+  restores the saved model, and revert undoes the last edit; an edit drafts again only
+  the components it changed. Printed details are one line each: pipes with bends,
+  coils, round and 60-degree threads (or a cosmetic thread), brick and tile relief,
+  striped multi-colour inlays and pockets shaped by the footprint of another part.
 - **Scripts for parts without a program.** A part built by hand, imported or grown
   past its program is changed by `execute_python` scripts: files with arguments, a
   session namespace, output while they run and a checkpoint first if asked. Scripts
@@ -46,7 +47,9 @@ from the first draft to the final delivery.
   parts follow shared parameters or a skeleton part top down. Scripts place, move,
   fix and mate the components of any open assembly. Overlaps name their pairs of
   bodies, signed hinge ranges become angle limit mates, and bought parts imported as
-  meshes are measured by their mesh. Joints of bodies inside one part are swept too. A
+  meshes are measured by their mesh; an edit that moves one that no check measures says
+  so. `asm.pocket` cuts the footprint of one part into another and cuts it again when
+  that part changes or moves. Joints of bodies inside one part are swept too. A
   multibody part splits into part files and an assembly in place, and an assembly is
   delivered as STEP, one STL per part and 3MF.
 - **Inspection and verification.** `probe_model` measures the part or its draft:
@@ -54,15 +57,16 @@ from the first draft to the final delivery.
   `inspect_model` checks body health, fits, the interference of every pair of bodies
   or components, printability (overhangs, undercuts, thin walls), curvature and
   smoothness. `compare_reference` and `compare_mesh` measure a part, an assembly or
-  several parts against reference images or a 3D mesh; `probe_reference` also reads
-  GLB scenes.
+  several parts against reference images or a 3D mesh (touching bodies read as the one
+  skin a mesh has); `probe_reference` also reads GLB scenes.
 - **Import and export.** STEP, IGES and Parasolid files open as new parts (an
   assembly STEP as an assembly) with a diagnosis of their bodies; STL, 3MF, OBJ and
   PLY meshes are cleaned and imported without dialogs. `export_model` delivers SLDPRT,
   STEP, STL from the SOLIDWORKS tessellation and 3MF with a manifest of checks and
   file hashes, also for parts of more than 64 bodies and for assemblies, and print
   files: STL in print orientation and a checked Bambu Studio project with plates by
-  colour.
+  colour, multi-colour groups on AMS plates and options on plates of their own; an
+  assembly prints body by body, and shades of one colour share a filament.
 - **Session reliability.** Documents open silently, without the external references
   dialog. Long calls report progress, and their results survive an MCP reconnect. A
   session lease keeps restarts away from a long job; `restart_solidworks` saves the
@@ -70,6 +74,21 @@ from the first draft to the final delivery.
   it leaves behind touches nothing. Before a build, SOLIDWORKS is restarted when it
   holds more than half the physical memory (4–24 GB) and at most one document is
   open.
+
+### New in 6.46.0rc60–rc65
+
+- **Assembly print by bodies.** Every body of every part is an object of the Bambu
+  Studio project, coloured and ruled by the program of its part. Options share plates,
+  replace bodies of other parts and print with the side they name down; shades of one
+  colour share a filament.
+- **Pockets and threads.** `asm.pocket` cuts the footprint of one part into another and
+  follows it when it moves; threads come with 60-degree flanks or as cosmetic threads.
+- **Faster edits.** Only the changed components are drafted again; the edit of a part
+  of 328 masonry extrudes went from 92 s to 29 s.
+- **Safer assemblies.** An edit that moves a bought part (a mesh) that no check
+  measures says so: `MESH_COMPONENT_UNCHECKED`.
+- **Truer mesh comparison.** `compare_mesh` reads touching bodies as one skin, so their
+  contacts no longer show as missing or extra edges.
 
 [Full release notes](CHANGELOG.md)
 
