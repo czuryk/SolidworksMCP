@@ -262,7 +262,8 @@ Read `model_api_lookup("assembly")` before working on one.
   it. A component imported as graphics is measured by that mesh in `clearance`, `no_interference` and `motion`
   (`method: mesh`; closed meshes exactly, open ones by crossing surfaces, `UNKNOWN` when they cross); answers list
   it in `mesh_components` (a check: `measured_by_mesh`), not as unmeasured. `asm.part(..., mesh='file.stl')` binds a
-  mesh of your own.
+  mesh of your own. An edit (and `analyze` with `document_path`) that moves a mesh component no check measures (left out
+  of `no_interference`, named by no `clearance`) answers `MESH_COMPONENT_UNCHECKED` with how far it moved.
 - What a check cannot measure is not a pass. A component with no solid body and no mesh to measure (a graphics
   part without its mesh file: `graphics_only`; a part whose files did not load: `no_bodies`; a `lightweight` one)
   fails every check that needs it (`passed: false`, `reason: UNMEASURED`, `unmeasured` names it), and every create
@@ -310,7 +311,12 @@ Read `model_api_lookup("assembly")` before working on one.
   `baseline` names what changed since the last run (`clearance_mm` before and after, `new_overlaps`); `revert`
   puts back the assembly and the part files together. A part can be edited and reverted by its own program while its
   assembly is open; then an `edit` of the assembly with nothing changed measures again
-  (`PART_CHANGED_OUTSIDE` for a part program). In-context editing is
+  (`PART_CHANGED_OUTSIDE` for a part program). A pocket for one part in another, top down:
+  `asm.pocket(host, tool, depth, clearance=0.25, up='Y')` with host a part of `asm.part_from_program` and tool placed
+  where it sits, `depth` into host: the footprint of tool's draft seen along `up`, grown by `clearance`, is cut from
+  the lowest point of tool up into the bodies of host it meets, written into host's program, so an edit that changes
+  tool or its place cuts it again (`pockets` in the answer; the cut body takes the pocket's name;
+  `POCKET_NO_EFFECT` when tool does not reach into host). In-context editing is
   a raw script path only: `with edit_component(c) as edit:` makes features through `edit.part` and always leaves
   the part again; `edit.result` names external references it made. Prefer part programs: they make none.
 - A master part with the skeleton: keep the shared parameters, planes and ports in a shape program with
@@ -370,8 +376,8 @@ Read `model_api_lookup("assembly")` before working on one.
 - `compare_mesh` and `compare_reference(source="native")` take an assembly (the visible bodies of its components in
   its coordinates; graphics components by their meshes) or a part with `documents=[more parts]` in one coordinate
   system: bodies are labelled `<component>:<body>` (`<file>:<body>`), clusters name the `component`. Where bodies
-  touch, `ignore_interfaces=true` keeps their contact faces out of the distances, but `CREASE_MISSING` /
-  `CREASE_EXTRA` along the contact still come from the separate bodies: read them there as no finding.
+  touch, `ignore_interfaces=true` keeps their contact faces out of the distances; creases are read on the outline of
+  the touching bodies together (a turret on its base, an inlay flush in its pocket), as the reference shows it.
 - `get_model_context` lists the components in tree order with `at`, `rotate` and `fixed`, the mates,
   `free_components` (neither fixed nor fully defined) and the revision; a script answer names `components_added`,
   `components_moved`, `components_fixed`, `mates_added`, `mates_failing`.
@@ -622,7 +628,9 @@ overview.
 - Constructors for printed details (each a few native features, drafted exactly): `model.pipe(name, points,
   radius, bend_radius)` (straight runs with tangent bends: no capsules at the corners), `model.helix(name, radius,
   pitch, turns, wire_radius, axis=)` (a coil) and `model.thread(name, host, radius=, pitch=, length=, depth=,
-  internal=)` (a round-profile thread on a rod or in a hole), `model.relief(name, host, plane, pattern={'kind':
+  internal=, profile=)` (on a rod or in a hole: `'round'` a knuckle profile, `'v60'` the 60-degree flanks of a metric
+  thread with a pitch/8 crest, `THREAD_FLANKS_TOUCH` when too deep for the pitch; `'cosmetic'` a SolidWorks
+  cosmetic thread on the round edge of host at `center`, no geometry, for drawings), `model.relief(name, host, plane, pattern={'kind':
   'brick' | 'grid' | 'lines', ...}, region=(u0, v0, u1, v1), depth=, exclude=[polygons])` (joints over a flat face),
   `model.pattern_inlay(name, host, plane, region, depth, pattern={'kind': 'stripes', ...}, colors=[a, b])` (region a
   box `(u0, v0, u1, v1)` or a polygon `[(u, v), ...]`; a pocket and the coloured stripe bodies that fill it), `model.footprint(name, part, plane, offset=0.25)` (the outline of the
@@ -724,16 +732,19 @@ Print files come with every `export_model` (`print=false` turns them off):
 `print/stl/<body>.stl` in print orientation (bottom on z = 0, centred, long side along X) and,
 when Bambu Studio is installed, `print/<name>.3mf` for the printer chosen in it (another nozzle of a bundled
 printer gets a template derived from that printer's; `print.project.skipped` and `code` say why there is none):
-one filament per colour (`model.appearance`),
-plates by colour, multi-colour objects on AMS plates with the prime tower corner kept free,
+one filament per colour (`model.appearance`; shades closer than `colour_tolerance`, RGB distance 12, share one:
+`colours_merged`), plates by colour, multi-colour objects on AMS plates with the prime tower corner kept free,
 options on plates of their own, the assembled position for the Assembly view, read back and
 checked before the delivery is published; `print/plates.png` shows the plates. In the program:
 `model.print_settings(component, down=(0, -1, 0), supports='tree', brim_mm=4)` (without `down`
 the flat face with the least overhang is chosen), `model.print_group('Hazard insert', [yellow,
 black])` (one multi-colour object), `model.print_option('Door_AMS', [door, emblem],
-replaces=['Door'])`. `print_settings={printer, process, filament, gap_mm, template_3mf,
-bambu_check, title}`; the answer's `print.project.skipped` says why there is no project. An
-assembly gives one object per part (its colour is that of most of its surface). Never run
+replaces=['Door'], plate='AMS', down=(1, 0, 0))` (one object, `down` as in `print_group`; options with one `plate`
+share an OPTION plate, `replaces` may name bodies of other parts of an assembly). `print_settings={printer, process, filament, gap_mm, template_3mf,
+bambu_check, title, colour_tolerance}`; the answer's `print.project.skipped` says why there is no project. An
+assembly gives an object per body of every component (`<component>:<body>`, a `print_group` of a part one object
+per instance), coloured and ruled by the program of its part and placed as its instance for the Assembly view; the STL
+of a part whose bodies touch (inlays) is checked body by body. Never run
 the console Bambu Studio with `--load-settings` or `--load-filaments` (it took 64 GB and hung
 the computer); `bambu_check=true` opens and saves the project in it under a 4 GB / 180 s job.
 

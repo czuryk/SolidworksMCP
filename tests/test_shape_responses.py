@@ -211,7 +211,9 @@ class BoundaryTests(unittest.TestCase):
         self.assertTrue(compact['success'])
         self.assertNotIn('nodes', compact['data'])
         # 1.6k for the summary itself plus about 0.6k of predicted extents.
-        self.assertLessEqual(size(compact), 3100)   # Includes warnings (with warning_id), source_sha256 and three numerical budget fields.
+        # Includes warnings (with warning_id), source_sha256, three numerical budget fields and, when an earlier test drafted
+        # this program, draft.reused_components (6.46.0rc61).
+        self.assertLessEqual(size(compact), 3140)
         verbose = dispatch_new_tool(server.sw_automation, 'execute_model_code', {'code': code, 'verbose': True})
         self.assertEqual(len(verbose['data']['nodes']), 88)
         self.assertGreater(size(verbose), 20000)

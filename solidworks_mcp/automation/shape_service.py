@@ -97,7 +97,7 @@ API = {
         "model.tube": "tube(name, points, radius) -> component with start/end; points are (x,y,z); two points give an analytic cylinder (1 cylindrical face, 2 planar ends), more points a swept tube",
         "model.pipe": "pipe(name, points, radius, bend_radius) -> a tube along straight runs through points with every corner a tangent arc of bend_radius (one sweep; BEND_RADIUS_TOO_SMALL, PIPE_BEND_TOO_LONG); path_point/path_tangent as for a tube",
         "model.helix": "helix(name, radius, pitch, turns, wire_radius, *, center=(0, 0, 0), axis='Y', handed='right', start_deg=0) -> a coil: a circle swept along an exact helix (COIL_TURNS_TOUCH when 2 x wire_radius >= pitch)",
-        "model.thread": "thread(name, host, *, radius, pitch, length, depth, center=(0, 0, 0), axis='Y', internal=False, handed='right') -> host with a round-profile thread (a coil of wire radius depth on the surface at radius, joined or, internal, cut)",
+        "model.thread": "thread(name, host, *, radius, pitch, length, depth, center=(0, 0, 0), axis='Y', internal=False, handed='right', profile='round') -> host with a thread along a helix of radius (the rod or hole surface), depth deep, joined (external) or cut (internal): profile 'round' a coil of wire radius depth (knuckle), 'v60' the 60-degree flanks of a metric thread with a pitch/8 crest (THREAD_FLANKS_TOUCH when too deep for the pitch), 'cosmetic' a SolidWorks cosmetic thread on the round edge of host at center (no geometry, for drawings; THREAD_EDGE_MISSING)",
         "model.relief": "relief(name, host, plane, *, pattern, region, depth=0.5, exclude=(), direction=None) -> host with joints cut by a few features (RELIEF_SLIVER); pattern {'kind': 'brick', 'course', 'brick', 'bed_joint', 'head_joint', 'offset'} | {'kind': 'grid', 'cell_u', 'cell_v', 'joint'} | {'kind': 'lines', 'pitch', 'width', 'angle'}; region (u0, v0, u1, v1) in plane coordinates; exclude: polygons [(u, v), ...] without joints",
         "model.pattern_inlay": "pattern_inlay(name, host, plane, region, depth, *, pattern, colors, clearance=0.0, min_width=0.8, direction=None) -> host with the pocket of region (a box (u0, v0, u1, v1) or a polygon [(u, v), ...] in plane coordinates; pattern {'kind': 'stripes', 'pitch', 'width', 'angle'}, colors [a, b] as rgb or '#rrggbb'); the stripe bodies <name>_A<i> and <name>_B<i> fill it, each with its colour (PATTERN_ISLANDS)",
         "model.footprint": "footprint(name, part, plane='Top', *, bodies=None, offset=0.25, tolerance=0.02) -> an outline of the bodies of another part (absolute path of a part with its .shape.json) projected on plane and grown by offset, for model.extrude; FOOTPRINT_SOURCE_CHANGED in get_model_context when that part changed",
@@ -896,6 +896,12 @@ API['assembly'] = (
     'new_overlaps, gone_overlaps, mass_kg, margin_mm, first_contact}], unchanged}: what changed against the last '
     'run. An edit with no change measures again after a part was edited by its own program (PART_CHANGED_OUTSIDE '
     'for a part program). revert puts back the assembly and the part files the edit rebuilt (parts_restored). '
+    'asm.pocket(host, tool, depth, clearance=0.25, up=\'Y\', name=None) (6.46.0rc60): a pocket in host (a part of '
+    'asm.part_from_program) for tool: the footprint of the draft of tool seen along up (assembly axes), grown by '
+    'clearance, cut from the lowest point of tool up depth mm (and 1 mm on) into the bodies of host it meets; place '
+    'tool where it sits, depth into host. The outline and the cut go into the program of host, so an edit that '
+    'changes tool or its place cuts again (pockets [{name, bodies, removed_mm3, floor_mm, renamed}] in the answer: '
+    'the cut body of host takes the name of the pocket); POCKET_NO_EFFECT when tool does not reach into host. '
     'Master part (6.46.0rc16): m = asm.master(name, code_path | code=, output_path) places, fixed at the '
     'origin, a part its shape program builds that holds the skeleton (model.parameter, model.plane, model.port, curves '
     'and sheets; MASTER_HAS_SOLIDS for a solid): its parameters are the shared parameters of the assembly '
@@ -2813,8 +2819,8 @@ class ShapeProgramOperations:
                         'parameters': global_values(doc, restored_record), 'body_state': self._shape_body_state()}
         warnings.extend(extent_warnings(readback['body_state'], restored_record['native']))
         return self._result(True, 'Restored the state before the last edit', data={
-            **self._public_shape_native(restored_record['native']), 'status': 'NATIVE_GEOMETRY_REVERTED',
-            'committed_document': str(path), 'native_file_preserved': True, 'native_mutation_started': True,
+            **self._public_shape_native(restored_record['native']), 'document': str(path),
+            'status': 'NATIVE_GEOMETRY_REVERTED', 'committed_document': str(path), 'native_file_preserved': True, 'native_mutation_started': True,
             **readback,
             'preserved_components': list(restored_record['native'].get('components', {})),
             'rebuilt_components': [], 'added_components': [], 'removed_components': [],
@@ -2888,6 +2894,9 @@ class ShapeProgramOperations:
                 timer.start('record')
                 working.update(program=program,source=code,revision=uuid.uuid4().hex)
                 working['native']['program_hash']=program['program_hash']
+                # The record names the part where it is now: a copied or moved part kept the path it was created at,
+                # and the edit answered that (the user's original) as its document (6.46.0rc62, a copy of a game model).
+                working['native']['document']=str(path)
                 write_record(doc,working)
                 # The colours of the bodies this edit changed. Every face of
                 # a large part took 25.6 s for two small bodies; a program with mirrors keeps the whole repaint (the
@@ -3008,7 +3017,7 @@ class ShapeProgramOperations:
         record_timings(path,'edit',timings)
         overhead=overhead_hint(timings)
         return self._result(True,'Native shape definitions updated',data={
-            **self._public_shape_native(working['native']),**edits,'status':'NATIVE_GEOMETRY_UPDATED',
+            **self._public_shape_native(working['native']),**edits,'document':str(path),'status':'NATIVE_GEOMETRY_UPDATED',
             'updated_components':updated,'changed_bodies':changed_bodies,
             'committed_document':str(path),'native_file_preserved':True,'native_mutation_started':True,
             'revision':revision,'parameters':values,'body_state':body_state,

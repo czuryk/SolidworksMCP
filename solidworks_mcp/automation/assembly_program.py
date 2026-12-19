@@ -325,6 +325,9 @@ PARAMETER_NAME = r'[A-Za-z][A-Za-z0-9_]{0,47}'
 MAX_PARAMETERS = 256
 MAX_PART_PROGRAMS = 64
 MAX_PART_CODE = 150000
+POCKET_UP = {'X': (1., 0., 0.), 'Y': (0., 1., 0.), 'Z': (0., 0., 1.), '-X': (-1., 0., 0.), '-Y': (0., -1., 0.),
+             '-Z': (0., 0., -1.)}
+POCKET_THROUGH_MM = 1.         # the cut of a pocket runs this far past depth, through the face of host
 
 
 def _finite(value, what, code='INVALID_PARAMETER'):
@@ -356,6 +359,7 @@ class AssemblyProgram:
         self.ports, self.joints = {}, {}
         self.parameters, self.parts, self.overrides = {}, {}, dict(overrides or {})
         self.folder, self.master_part = folder, None
+        self.pockets = []
         self.check = Checks(self)
         self.mate = Mates(self)
 
@@ -604,6 +608,38 @@ class AssemblyProgram:
                                                                                        'z_axis')}}
         return name
 
+    def pocket(self, host, tool, depth, clearance=.25, up='Y', name=None):
+        """R-10: a pocket in host for tool, top down. host is a part this assembly builds by its program
+        (asm.part_from_program); tool any placed component with a draft (a part program, or a part with a mesh). The
+        pocket is the footprint of tool seen along up (assembly axes), grown by clearance a side, cut into the bodies
+        of host it meets from the lowest point of tool up depth mm (and 1 mm on, through the face of host): place
+        tool where it sits, depth into host. The outline and the cut go into the program of host, so an edit that
+        changes tool or its place cuts the pocket again; POCKET_NO_EFFECT when tool does not reach into host."""
+        host_name = host.name if isinstance(host, Ref) else host
+        tool_name = tool.name if isinstance(tool, Ref) else tool
+        for label, value in (('host', host_name), ('tool', tool_name)):
+            if value not in self.components:
+                raise ProgramError('UNKNOWN_COMPONENT', f'pocket: {label} {value!r} is no placed component',
+                                   component=value)
+        if host_name == tool_name:
+            raise ProgramError('INVALID_POCKET', 'pocket: host and tool are two different components')
+        if host_name not in self.parts:
+            raise ProgramError('POCKET_HOST', f'pocket: {host_name} is not built by its program here: the pocket goes '
+                               'into the program of host (asm.part_from_program)', component=host_name)
+        depth = _finite(depth, 'pocket depth')
+        clearance = _finite(clearance, 'pocket clearance')
+        if depth <= 0 or clearance < 0:
+            raise ProgramError('INVALID_POCKET', 'pocket: depth is above 0 mm, clearance 0 mm or more')
+        if up not in POCKET_UP:
+            raise ProgramError('INVALID_POCKET', 'pocket: up is X, Y, Z, -X, -Y or -Z (assembly axes)')
+        label = name if name is not None else f'Pocket_{tool_name}'
+        if not isinstance(label, str) or not re.fullmatch(r'[A-Za-z][A-Za-z0-9_]{0,47}', label) or \
+                any(item['name'] == label for item in self.pockets):
+            raise ProgramError('INVALID_POCKET', f'pocket: name {label!r} is 1-48 letters, digits or _ from a letter, '
+                               'once per assembly (default Pocket_<tool>)')
+        self.pockets.append({'name': label, 'host': host_name, 'tool': tool_name, 'depth': depth,
+                             'clearance': clearance, 'up': up})
+
     def joint(self, name, moving, axis, kind='turn'):
         """A joint: the moving components (a placed component or a list) turn about axis (kind='turn') or slide
         along it ('slide'). axis is c.axis(name) or c.port(name) of a placed component (its Z axis, where the
@@ -771,7 +807,8 @@ class AssemblyProgram:
                                                           (self.master_part or {}).get('parameters', {}).items()}}}
                    if self.parameters or self.master_part else {}),
                 **({'master': self.master_part['component']} if self.master_part else {}),
-                **({'parts': list(self.parts.values())} if self.parts else {})}
+                **({'parts': list(self.parts.values())} if self.parts else {}),
+                **({'pockets': self.pockets} if self.pockets else {})}
 
 
 def run_assembly_program(code, parameters=None, folder=None):
@@ -904,6 +941,7 @@ def resolve(program, folder):
         raise ProgramError('COMPONENT_FILE_NOT_FOUND', 'Files of components do not exist: ' +
                            ', '.join(item['component'] for item in missing[:8]), missing=missing[:32])
     resolve_hinges(program)
+    resolve_pockets(program)
     return program
 
 
@@ -1006,6 +1044,98 @@ def resolve_hinges(program):
         mate.update(b=chosen['b'], value=round(chosen['value'], 9), min=round(chosen['min'], 9),
                     max=round(chosen['max'], 9), resolved_hinge={'plane': chosen['b'], 'offset_deg': chosen['offset_deg'],
                                                                  'signed': [hinge['min'], hinge['max']]})
+
+
+def resolve_pockets(program):
+    """R-10: append every asm.pocket to the program text of its host part: a floor plane at the lowest point of
+    tool, the footprint of tool (its draft in host coordinates, projected along up and grown by clearance) as an
+    outline in model coordinates, and a cut of depth + POCKET_THROUGH_MM up from the floor, scoped to the bodies of
+    host the pocket meets. The text changes with tool and its place, so the host part is rebuilt (its sha256 and
+    program hash follow the text). Each pocket gets result: bodies, floor_mm, removed_mm3, or POCKET_NO_EFFECT."""
+    pockets = program.get('pockets') or []
+    if not pockets:
+        return
+    import numpy as np
+    from manifold3d import JoinType
+    from .motion_rules import affine
+    components = {item['name']: item for item in program['components']}
+
+    def square(array):
+        return np.vstack([np.array(affine(array or [1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0]), float),
+                          [0., 0., 0., 1.]])
+    for pocket in pockets:
+        host, tool = components[pocket['host']], components[pocket['tool']]
+        part = part_of(program, host.get('path'))
+        if part is None or part.get('text') is None:
+            raise ProgramError('POCKET_HOST', f"{pocket['name']}: {host['name']} has no part program here",
+                               component=host['name'])
+        found = draft_of(program, tool)
+        if found is None or found.get('solid') is None:
+            raise ProgramError('POCKET_TOOL_UNKNOWN', f"{pocket['name']}: {tool['name']} has no draft (no shape program "
+                               'and no mesh): its footprint is not known before the build', component=tool['name'])
+        host_matrix = square(host.get('matrix'))
+        relative = np.linalg.inv(host_matrix) @ square(tool.get('matrix'))
+        normal = np.linalg.inv(host_matrix[:3, :3]) @ np.array(POCKET_UP[pocket['up']])
+        normal /= np.linalg.norm(normal)
+        seed = np.array([0., 0., -1.]) if abs(normal[0]) > .9 else np.array([1., 0., 0.])
+        x = seed - seed.dot(normal) * normal
+        x /= np.linalg.norm(x)
+        y = np.cross(normal, x)
+        frame = np.vstack([x, y, normal])                          # host mm -> (u, v, height)
+        to_frame = np.hstack([frame, np.zeros((3, 1))]) @ relative
+        placed = found['solid'].transform(to_frame[:3, :].tolist())
+        floor = float(placed.bounding_box()[2])
+        shadow = placed.project()
+        if pocket['clearance']:
+            shadow = shadow.offset(pocket['clearance'], JoinType.Round, 2., 32)
+        rings = [ring for ring in shadow.simplify(.02).to_polygons() if len(ring) >= 3]
+        height = pocket['depth'] + POCKET_THROUGH_MM
+        prism = shadow.extrude(height).translate([0., 0., floor])
+        back = np.hstack([frame.T, np.zeros((3, 1))])               # (u, v, height) -> host mm
+        cutter = prism.transform(back.tolist())
+        from ..shape_draft import draft_components
+        drafted = draft_components(_compiled(part['text'], part.get('parameters') or {}))
+        hit, removed = [], 0.
+        for key, item in drafted.items():
+            if item.get('solid') is None or item.get('consumed_by') is not None or item.get('helper') or \
+                    item.get('output') == 'sheet':
+                continue
+            volume = (item['solid'] ^ cutter).volume()
+            if volume > 1e-6:
+                hit.append(key)
+                removed += volume
+        result = {'floor_mm': [round(float(v), 4) for v in floor * normal], 'up_in_host': [round(float(v), 6)
+                  for v in normal], 'outline_points': sum(len(ring) for ring in rings)}
+        if not hit:
+            pocket['result'] = {**result, 'removed_mm3': 0., 'warning': 'POCKET_NO_EFFECT'}
+            continue
+        point = lambda u, v: tuple(round(float(c), 4) for c in u * x + v * y + floor * normal)
+        segments = []
+        for ring in rings:
+            corners = [point(u, v) for u, v in ring]
+            segments += [("('line', %r, %r)" % (a, b)) for a, b in zip(corners, corners[1:] + corners[:1]) if a != b]
+        origin = tuple(round(float(c), 4) for c in floor * normal)
+        vector = lambda values: tuple(round(float(c), 9) for c in values)
+        code = (f"\n# asm.pocket {pocket['name']}: the footprint of {tool['name']} (clearance {pocket['clearance']:g} mm), "
+                f"{pocket['depth']:g} mm deep; written by the assembly program, an edit of it writes it again\n"
+                f"model.extrude({pocket['name']!r}, model.outline({pocket['name'] + '_Outline'!r}, "
+                f"model.plane({pocket['name'] + '_Floor'!r}, origin={origin!r}, normal={vector(normal)!r}, "
+                f"x_dir={vector(x)!r}), [{', '.join(segments)}], coords='model'), operation='cut', "
+                f"direction={vector(normal)!r}, depth={height:g}, scope={sorted(hit)!r})\n"
+                # The cut ends 1 mm past the face of host on purpose: no face there for the end check to find.
+                f"model.accept_warning('EXTRUDE_END_CHECK_AMBIGUOUS', component={pocket['name']!r}, "
+                "reason='asm.pocket: the cut runs 1 mm past the face of host')\n")
+        text = part['text'].rstrip('\n') + '\n' + code
+        if len(text) > MAX_PART_CODE:
+            raise ProgramError('POCKET_TOO_COMPLEX', f"{pocket['name']}: the outline makes the program of "
+                               f"{host['name']} longer than {MAX_PART_CODE} characters", component=host['name'])
+        part['text'] = text
+        # A cut of a shape program names its result after itself: the body of host is called after the pocket.
+        pocket['result'] = {**result, 'bodies': sorted(hit), 'removed_mm3': round(removed, 4),
+                            'renamed': {body: pocket['name'] for body in sorted(hit)}}
+    for part in program.get('parts') or []:
+        if part.get('text') is not None:
+            part['sha256'] = hashlib.sha256(part['text'].encode('utf-8')).hexdigest()
 
 
 def part_of(program, path):
@@ -1514,7 +1644,24 @@ def draft(program):
         answer['mates'] = mate_drafts(program, warnings)
     if program.get('parameters'):
         answer['parameters'] = {name: item['value'] for name, item in program['parameters'].items()}
+    if program.get('pockets'):
+        answer['pockets'] = pocket_answers(program)
+        warnings += pocket_warnings(program)
     return answer
+
+
+def pocket_answers(program):
+    """The pockets of an assembly program as answers report them (R-10)."""
+    return [{key: item[key] for key in ('name', 'host', 'tool', 'depth', 'clearance', 'up')} | (item.get('result') or {})
+            for item in program.get('pockets') or []]
+
+
+def pocket_warnings(program):
+    return [{'code': 'POCKET_NO_EFFECT', 'pocket': item['name'], 'host': item['host'], 'tool': item['tool'],
+             'message': f"{item['tool']} does not reach into {item['host']}: its lowest point is the floor of the "
+                        f"pocket, so place it {item['depth']:g} mm into {item['host']} (where it sits); nothing is "
+                        'cut until then'}
+            for item in program.get('pockets') or [] if (item.get('result') or {}).get('warning') == 'POCKET_NO_EFFECT']
 
 
 def parts_answer(actions):
@@ -1968,6 +2115,48 @@ def part_actions(program, old=None, mode='create'):
             entry['changed_outside'] = True
         found.append(entry)
     return found
+
+
+def moved_mesh_warnings(old, new, plan):
+    """Components drawn by a mesh (a bought part: asm.part mesh=, the <part>.mesh.stl of import_file, the kept
+    tessellation of a part without a program) that this edit moves while no check measures them. The module of a printer
+    accessory moved over the beam of its bracket and its 4-pin plug hit it on the printer: the module was a mesh left
+    out of every check, and nothing said so.
+
+    A component is measured by a no_interference it is not excluded from, by a clearance that names it and by the
+    motion of a joint that moves it (a motion check measures only what turns or slides against the rest)."""
+    from .assembly_transforms import difference
+    moved = [name for name in plan.get('move') or []]
+    if not moved:
+        return []
+    after = {item['name']: item for item in new['components']}
+    before = {item['name']: item for item in old['components']}
+    covered = set()
+    for check in new.get('checks') or []:
+        if check['kind'] == 'no_interference':
+            covered |= set(after) - set(check.get('exclude') or ())
+        elif check['kind'] == 'clearance':
+            covered |= {check.get('a'), check.get('b')}
+        elif check['kind'] == 'motion':
+            covered |= set(((new.get('joints') or {}).get(check.get('joint')) or {}).get('moving') or ())
+    warnings = []
+    for name in moved:
+        if name in covered or name not in after or name not in before:
+            continue
+        found = draft_of(new, after[name])
+        if not found or not found.get('mesh'):
+            continue
+        change = difference(before[name]['matrix'], after[name]['matrix'])
+        warnings.append({'code': 'MESH_COMPONENT_UNCHECKED', 'component': name, 'mesh': str(found['mesh']),
+                         'moved_mm': round(change['moved_mm'], 3), 'turned_deg': round(change['turned_deg'], 3),
+                         'message': f"{name} is drawn by a mesh (a bought part) and this edit moves it "
+                                    f"{change['moved_mm']:.3g} mm" +
+                                    (f" and {change['turned_deg']:.3g} degrees" if change['turned_deg'] > 1e-3 else '') +
+                                    ', but no check measures it: its pairs with the parts around it are not checked. '
+                                    'Leave it in asm.check.no_interference() or add asm.check.clearance(it, part, '
+                                    'min=...) for the parts it comes near; model its plugs, cables and buttons as '
+                                    'solids (they are not in a mesh of the outer shell).'})
+    return warnings
 
 
 def plan_edit(old, new, actions=None):

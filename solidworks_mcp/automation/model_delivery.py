@@ -170,33 +170,111 @@ def print_request_options(value):
         raise ProgramError(exc.code, str(exc), **exc.details) from None
 
 
-def assembly_print(automation, doc, staging, manifest, options, register, progress):
-    """R-03 for an assembly: every part (its STL, in part coordinates) one object in its print orientation, coloured
-    as most of its surface, placed as its first component for the Assembly view."""
+def instance_rules(prefix, rules, components):
+    """The print rules and the component map of a part program for one component instance of an assembly: every
+    component and body name prefixed (<component>:<name>) so that the instances of a part and the parts stay apart
+    in one print project (R-03, the leftover of 6.46.0rc58)."""
+    rules = rules or {}
+    named = lambda name: f'{prefix}:{name}'
+    local = set(components or {}) | {body for members in (components or {}).values() for body in members}
+    found = {'settings': {named(name): dict(rule) for name, rule in (rules.get('settings') or {}).items()},
+             'groups': [{**rule, 'name': f"{prefix} {rule['name']}",
+                         'components': [named(name) for name in rule.get('components') or []]}
+                        for rule in rules.get('groups') or []],
+             # A replaced body of another part keeps its name here; resolve_replaces names its object.
+             'options': [{**rule, 'name': f"{prefix} {rule['name']}",
+                          'components': [named(name) for name in rule.get('components') or []],
+                          'replaces': [named(name) if name in local else name for name in rule.get('replaces') or []],
+                          **({'plate': f"{prefix} {rule['plate']}"} if rule.get('plate') else {})}
+                         for rule in rules.get('options') or []]}
+    return found, {named(name): [named(body) for body in members] for name, members in (components or {}).items()}
+
+
+def resolve_replaces(rules, bodies):
+    """An option's replaced body of another part (a plain name) as the object of the assembly print it names: the one
+    body of that name among the instances, else the name as given."""
+    names = [body['name'] for body in bodies]
+    for rule in rules.get('options') or []:
+        resolved = []
+        for name in rule.get('replaces') or []:
+            found = [full for full in names if ':' not in name and full.split(':', 1)[-1] == name]
+            resolved.append(found[0] if len(found) == 1 else name)
+        rule['replaces'] = resolved
+    return rules
+
+
+def placement_matrix(component):
+    """Part -> assembly (mm) of a component, a 4x4 array."""
     import numpy as np
-    from ..print_project import build_print
     from .assembly_reading import transform_array
+    array = transform_array(component)
+    placement = np.eye(4)
+    placement[:3, :3] = np.array(array[:9]).reshape(3, 3).T
+    placement[:3, 3] = np.array(array[9:12]) * 1000.
+    return placement
+
+
+def assembly_print(automation, doc, staging, manifest, options, register, progress):
+    """R-03 for an assembly, by bodies: every body of every part an object (a print_group of a part program one
+    object of its bodies), coloured and ruled by that part's program, once per component instance and placed as it
+    for the Assembly view. The bodies of a part come from one 3MF SaveAs of its document (NativeStlSession), in part
+    coordinates. Before 6.46.0rc60 an assembly gave one object per part, so its multi-colour parts had to be
+    delivered one by one."""
+    from ..print_project import build_print, safe_leaf
     from .build_assembly import find_component
-    bodies = []
-    with read_scope(automation):
-        for part in manifest['parts']:
-            if not part.get('stl'):
+    from .native_stl import NativeStlSession
+    from .shape_parametric import read_record
+    scratch = Path(tempfile.mkdtemp(prefix='.solidworks-mcp-print-bodies-', dir=str(staging.parent)))
+    bodies, rules, components_of = [], {'settings': {}, 'groups': [], 'options': []}, {}
+    try:
+        for index, part in enumerate(manifest['parts']):
+            instances = [name for name in part.get('components') or [] if name]
+            with read_scope(automation):
+                first = find_component(doc, instances[0]) if instances else None
+                model = com_get(first, 'GetModelDoc2', default=None) if first is not None else None
+                solids = {}
+                for body in list(com_get(model, 'GetBodies2', 0, True, default=None) or []) if model is not None else []:
+                    body = typed(body, 'IBody2') or body
+                    solids[str(com_get(body, 'Name'))] = body
+                record = read_record(model) if model is not None and solids else None
+                colours = delivery_colours(model, record, list(solids.values()), list(solids)) if solids else {}
+                placements = {name: placement_matrix(found) for name in instances
+                              for found in [find_component(doc, name)] if found is not None}
+            if not solids:
                 continue
-            component = find_component(doc, (part.get('components') or [''])[0])
-            colour, placement = None, None
-            if component is not None:
-                model = com_get(component, 'GetModelDoc2', default=None)
-                solids = list(com_get(model, 'GetBodies2', 0, True, default=None) or []) if model is not None else []
-                colours = [body_colour(typed(body, 'IBody2') or body) for body in solids[:16]]
-                colour = next((value for value in colours if value), None)
-                array = transform_array(component)
-                placement = np.eye(4)
-                placement[:3, :3] = np.array(array[:9]).reshape(3, 3).T
-                placement[:3, 3] = np.array(array[9:12]) * 1000.
-            bodies.append({'name': Path(part['file']).stem, 'stl': part['stl'], 'colour': colour,
-                           **({'placement': placement} if placement is not None else {})})
-    return build_print(staging, bodies, options, None, None, Path(manifest['source']['path']).stem, register,
-                       progress)
+            if progress:
+                progress('print_bodies', part=part['file'], bodies=len(solids))
+            folder = scratch / f'{index:03d}_{safe_leaf(Path(part["file"]).stem)}'
+            written = {}
+            with NativeStlSession(automation, model, manifest['stl_settings'], bodies=solids) as session:
+                for number, (name, body) in enumerate(solids.items()):
+                    target = folder / f'{number:03d}.stl'
+                    result = session.export(body, str(target))
+                    if result.get('ok') and target.is_file():
+                        written[name] = target
+            missing = sorted(set(solids) - set(written))
+            if missing:
+                raise ProgramError('STL_EXPORT_FAILED', f"No STL for the bodies {', '.join(missing[:6])} of "
+                                   f"{part['file']}", part=part['file'], bodies=missing)
+            program = (record or {}).get('program') or {}
+            members = {name: item.get('bodies') or [] for name, item in
+                       (((record or {}).get('native') or {}).get('components') or {}).items()}
+            for instance in instances:
+                if instance not in placements:
+                    continue
+                found, mapped = instance_rules(instance, program.get('print'), members)
+                rules['settings'].update(found['settings'])
+                rules['groups'] += found['groups']
+                rules['options'] += found['options']
+                components_of.update(mapped)
+                for name in solids:
+                    bodies.append({'name': f'{instance}:{name}', 'stl': str(written[name]),
+                                   'colour': colours.get(name), 'placement': placements[instance]})
+        resolve_replaces(rules, bodies)
+        return build_print(staging, bodies, options, rules, components_of, Path(manifest['source']['path']).stem,
+                           register, progress)
+    finally:
+        shutil.rmtree(scratch, ignore_errors=True)
 
 
 def export_assembly_delivery(automation, doc, source, revision, target, replacing, deviation_mm, appearance,
@@ -293,6 +371,8 @@ def print_summary(section):
     if project.get('plates'):
         brief['plates'] = [f"{plate['number']}: {plate['name']}" for plate in project['plates']]
         brief['filaments'] = [item['colour'] for item in project.get('filaments') or []]
+        if project.get('colours_merged'):
+            brief['colours_merged'] = project['colours_merged']
         brief['check'] = project.get('check')
     return {'stl': len(section.get('stl') or []), 'stl_directory': 'print/stl', 'project': brief}
 

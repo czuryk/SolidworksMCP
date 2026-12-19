@@ -142,8 +142,9 @@ def interpolate_normals(triangles, corners, owner, points):
 # Oriented sections
 # ---------------------------------------------------------------------------------------------
 
-def axis_section(triangles, axis, offset, normals=None):
-    """Oriented 2D segments (S, 2, 2) where the plane axis = offset cuts the triangles.
+def axis_section(triangles, axis, offset, normals=None, return_index=False):
+    """Oriented 2D segments (S, 2, 2) where the plane axis = offset cuts the triangles (return_index: and the index of
+    the triangle of every segment).
 
     Coordinates are the two other model axes (X: y, z; Y: x, z; Z: x, y). Each segment runs
     with the solid on its left when the triangle normals point outward, so chained loops of
@@ -157,7 +158,8 @@ def axis_section(triangles, axis, offset, normals=None):
     side = np.where(np.abs(side) < 1e-9, 1e-9, side)
     crossing = (side.min(axis=1) < 0) & (side.max(axis=1) > 0)
     if not crossing.any():
-        return np.zeros((0, 2, 2))
+        return (np.zeros((0, 2, 2)), np.zeros(0, int)) if return_index else np.zeros((0, 2, 2))
+    index_of = np.flatnonzero(crossing)
     tri, d, nrm = triangles[crossing], side[crossing], normals[crossing]
     points = []
     for i, j in ((0, 1), (1, 2), (2, 0)):
@@ -167,7 +169,7 @@ def axis_section(triangles, axis, offset, normals=None):
     stacked = np.stack(points, axis=1)                                   # (S, 3 edges, 3)
     valid = ~np.isnan(stacked[..., 0])
     ok = valid.sum(axis=1) >= 2
-    stacked, valid, nrm = stacked[ok], valid[ok], nrm[ok]
+    stacked, valid, nrm, index_of = stacked[ok], valid[ok], nrm[ok], index_of[ok]
     # The first two valid edge points of every row.
     order = np.argsort(~valid, axis=1, kind='stable')[:, :2]
     rows = np.arange(len(stacked))[:, None]
@@ -179,6 +181,8 @@ def axis_section(triangles, axis, offset, normals=None):
     flip = (direction[:, 1] * outward[:, 0] - direction[:, 0] * outward[:, 1]) < 0
     ends[flip] = ends[flip][:, ::-1]
     length = np.linalg.norm(ends[:, 1] - ends[:, 0], axis=1)
+    if return_index:
+        return ends[length > 1e-9], index_of[length > 1e-9]
     return ends[length > 1e-9]
 
 
@@ -220,6 +224,74 @@ def chain_segments(segments, tolerance=1e-5):
             result.append((points, closed))
     result.sort(key=lambda item: -polyline_length(*item))
     return result
+
+
+# The union of the bodies of a section is closed by this much (mm) to join faces that coincide up to rounding: an inlay
+# flush in its pocket, two bodies sharing a face tessellated apart.
+UNION_EPS_MM = 1e-4
+
+
+def section_loops(triangles, axis, offset, normals=None, bodies=None):
+    """[(points (n, 2), closed)] of one section, longest first, as chain_segments gives them.
+
+    With bodies (a label per triangle), a section across two or more bodies whose loops all close is the outline of
+    their union: where bodies touch (a turret on its base, an inlay flush in its pocket) it is the outer skin a
+    reference mesh shows, not the contour of each body. compare_mesh read every such contact as a missing and an extra
+    crease (6.46.0rc64: 12 false findings on a model equal to its reference)."""
+    if bodies is None:
+        return chain_segments(axis_section(triangles, axis, offset, normals))
+    segments, index = axis_section(triangles, axis, offset, normals, return_index=True)
+    labels = np.asarray(bodies)[index]
+    present = np.unique(labels)
+    if len(present) < 2:
+        return chain_segments(segments)
+    per_body = {}
+    for label in present:
+        loops = chain_segments(segments[labels == label])
+        if not loops or not all(closed for _, closed in loops):
+            return chain_segments(segments)
+        per_body[label] = [points for points, _ in loops]
+    united = _union_loops(per_body)
+    return chain_segments(segments) if united is None else united
+
+
+def _union_loops(per_body):
+    """[(ring (n, 2), True)] of the union of the bodies of a section, each body its loops filled even-odd: outer rings
+    counter-clockwise, holes clockwise (solid on the left, as chained section loops run); None when shapely cannot
+    form it."""
+    try:
+        import shapely
+        from shapely.geometry import Polygon
+        from shapely.geometry.polygon import orient
+        regions = []
+        for rings in per_body.values():
+            region = None
+            for ring in rings:
+                if len(ring) < 3:
+                    continue
+                polygon = Polygon(ring)
+                if not polygon.is_valid:
+                    polygon = shapely.make_valid(polygon)
+                region = polygon if region is None else region.symmetric_difference(polygon)
+            if region is not None and not region.is_empty:
+                regions.append(region)
+        if not regions:
+            return None
+        union = shapely.union_all(regions)
+        union = union.buffer(UNION_EPS_MM, join_style='mitre').buffer(-UNION_EPS_MM, join_style='mitre')
+        polygons = [item for item in getattr(union, 'geoms', [union])
+                    if item.geom_type == 'Polygon' and item.area > 100 * UNION_EPS_MM ** 2]
+        loops = []
+        for polygon in polygons:
+            polygon = orient(polygon, 1.0)
+            for ring in [polygon.exterior] + list(polygon.interiors):
+                points = np.asarray(ring.coords, float)[:-1, :2]
+                if len(points) >= 3 and abs(Polygon(points).area) > 100 * UNION_EPS_MM ** 2:
+                    loops.append((points, True))
+        loops.sort(key=lambda item: -polyline_length(*item))
+        return loops
+    except Exception:
+        return None
 
 
 def polyline_length(points, closed=False):
@@ -488,7 +560,7 @@ def _empty_creases():
 
 
 def crease_points(triangles, low, high, *, axes=AXES, step_mm=1.0, min_turn_deg=25., window_mm=2.,
-                  normals=None, max_slices=240):
+                  normals=None, max_slices=240, bodies=None):
     """Crease points of a mesh inside a box, found on sections along each axis.
 
     Returns a dict of arrays: point (N, 3), axis (N,), offset (N,), uv (N, 2) in the section
@@ -501,6 +573,8 @@ def crease_points(triangles, low, high, *, axes=AXES, step_mm=1.0, min_turn_deg=
     if not len(triangles):
         return _empty_creases()
     normals = triangle_normals(triangles)[0] if normals is None else np.asarray(normals)[kept]
+    # bodies: a label per triangle; sections across several bodies are read on the outline of their union.
+    bodies = None if bodies is None else np.asarray(bodies)[kept]
     for axis in axes:
         index = AXES.index(axis)
         a, b = PLANE_AXES[axis]
@@ -509,8 +583,9 @@ def crease_points(triangles, low, high, *, axes=AXES, step_mm=1.0, min_turn_deg=
             near = np.flatnonzero((tmin <= offset) & (tmax >= offset))
             if not len(near):
                 continue
-            segments = axis_section(triangles[near], axis, offset, normals[near])
-            for points, closed in chain_segments(segments):
+            loops = section_loops(triangles[near], axis, offset, normals[near],
+                                  None if bodies is None else bodies[near])
+            for points, closed in loops:
                 for corner in polyline_corners(points, closed, min_turn_deg=min_turn_deg, window_mm=window_mm):
                     u, v = corner['at']
                     point = np.zeros(3)

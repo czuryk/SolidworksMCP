@@ -754,7 +754,8 @@ def compare_meshes(model, reference, tolerance_mm=.2, exclude=None, spacing_mm=N
         crease_result = compare_creases(model_triangles, reference, model_points[keep_model],
                                         reference_points[keep_reference], crease_angle_deg, crease_step_mm,
                                         tolerance_mm, model_normals=model_normals,
-                                        reference_normals=reference_normals, scale=scale)
+                                        reference_normals=reference_normals, scale=scale,
+                                        model_bodies=model.get('body'))
         if crease_result is not None:
             summary, crease_findings, crease_points = crease_result
             result['creases'] = summary
@@ -768,7 +769,8 @@ def compare_meshes(model, reference, tolerance_mm=.2, exclude=None, spacing_mm=N
             findings.extend(crease_findings)
             result['_creases'] = crease_points
     if sections:
-        result['sections'] = compare_sections(model_triangles, reference, sections, crease_angle_deg, scale)
+        result['sections'] = compare_sections(model_triangles, reference, sections, crease_angle_deg, scale,
+                                              model_bodies=model.get('body'))
     result['finding_counts'] = dict(Counter(item['kind'] for item in findings))
     result['findings'] = interleave_findings(findings, max_findings)
     field_points = reference_points[keep_reference]
@@ -907,7 +909,8 @@ def _crease_bounds(*point_sets):
 
 
 def compare_creases(model_triangles, reference, model_points, reference_points, crease_angle_deg, step_mm,
-                    tolerance_mm, *, model_normals=None, reference_normals=None, window_mm=None, scale=None):
+                    tolerance_mm, *, model_normals=None, reference_normals=None, window_mm=None, scale=None,
+                    model_bodies=None):
     """Crease lines of the reference against those of the model inside the compared region.
 
     scale (detail_scale of the region) sets the default step, the crease window (2 scale), the
@@ -923,7 +926,8 @@ def compare_creases(model_triangles, reference, model_points, reference_points, 
     window_mm = window_mm or 2. * scale
     shared = dict(step_mm=step, min_turn_deg=crease_angle_deg, window_mm=window_mm)
     ref = features.crease_points(reference, low, high, normals=reference_normals, **shared)
-    mod = features.crease_points(model_triangles, low, high, normals=model_normals, **shared)
+    # The model's bodies are read as one outer skin where they touch, as the reference shows them.
+    mod = features.crease_points(model_triangles, low, high, normals=model_normals, bodies=model_bodies, **shared)
     # Creases of excluded regions (outside the kept samples) are not compared.
     for item, samples in ((ref, reference_points), (mod, model_points)):
         if len(item['point']) and len(samples):
@@ -971,7 +975,7 @@ def compare_creases(model_triangles, reference, model_points, reference_points, 
 SECTION_KEYS = frozenset({'axis', 'from', 'to', 'step', 'offsets', 'zone', 'window_mm', 'min_turn_deg'})
 
 
-def compare_sections(model_triangles, reference, spec, crease_angle_deg, scale=1.):
+def compare_sections(model_triangles, reference, spec, crease_angle_deg, scale=1., model_bodies=None):
     """Profiles of both meshes on planes of one axis: creases and straight runs station by station.
 
     Step and crease window default to 2 scale (detail_scale of the zone, else of the compared region).
@@ -1006,8 +1010,8 @@ def compare_sections(model_triangles, reference, spec, crease_angle_deg, scale=1
     rows = []
     for offset in offsets:
         row = {'at': round(offset, 4)}
-        for name, triangles in (('reference', reference), ('model', model_triangles)):
-            row[name] = section_features(triangles, axis, offset, low, high, window, min_turn)
+        for name, triangles, bodies in (('reference', reference, None), ('model', model_triangles, model_bodies)):
+            row[name] = section_features(triangles, axis, offset, low, high, window, min_turn, bodies=bodies)
         row['creases'] = _pair_creases(row['reference']['creases'], row['model']['creases'], 1.5 * window)
         rows.append(row)
     a, b = features.PLANE_AXES[axis]
@@ -1016,17 +1020,20 @@ def compare_sections(model_triangles, reference, spec, crease_angle_deg, scale=1
             'stations': rows}
 
 
-def section_features(triangles, axis, offset, low=None, high=None, window=2., min_turn=25., max_runs=8):
-    """Creases and straight runs of one section of a mesh (optionally inside a box)."""
+def section_features(triangles, axis, offset, low=None, high=None, window=2., min_turn=25., max_runs=8, bodies=None):
+    """Creases and straight runs of one section of a mesh (optionally inside a box); bodies (a label per triangle): a
+    section across touching bodies is read on the outline of their union."""
     index = AXES.index(axis)
     a, b = features.PLANE_AXES[axis]
     tri = triangles
+    labels = None if bodies is None else np.asarray(bodies)
     if low is not None:
-        tri, _ = features.crop_triangles(triangles, low, high, margin=window)
+        tri, kept = features.crop_triangles(triangles, low, high, margin=window)
+        labels = None if labels is None else labels[kept]
     near = (tri[:, :, index].min(axis=1) <= offset) & (tri[:, :, index].max(axis=1) >= offset)
-    segments = features.axis_section(tri[near], axis, offset)
+    loops = features.section_loops(tri[near], axis, offset, None, None if labels is None else labels[near])
     creases, runs = [], []
-    for points, closed in features.chain_segments(segments):
+    for points, closed in loops:
         corners = features.polyline_corners(points, closed, min_turn_deg=min_turn, window_mm=window)
         for corner in corners:
             if low is not None and not _in_plane_box(corner['at'], low, high, a, b):

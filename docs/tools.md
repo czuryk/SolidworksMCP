@@ -1,6 +1,6 @@
 # Tool reference
 
-Generated from SolidworksMCP **6.46.0rc59**: **124 tools**, **17 in the default profile**, **107 expert operations**, including **7 deprecated compatibility calls**.
+Generated from SolidworksMCP **6.46.0rc65**: **124 tools**, **17 in the default profile**, **107 expert operations**, including **7 deprecated compatibility calls**.
 
 [Project overview](../README.md) · [Companion skill](../skills/solidworks-mcp/SKILL.md) · [Complete JSON schemas](tool-schemas.json)
 
@@ -307,7 +307,7 @@ Publish checked SLDPRT, STEP, per-body STL (stl/&lt;BodyName&gt;.stl, stable acr
 | `replace` | boolean | No | `false` | Atomically replace a directory holding only an earlier export_model delivery; any other is refused (OUTPUT_EXISTS) |
 | `expected_bodies` | array | No | — | minItems: `1` maxItems: `1000` uniqueItems: `true` Nested definition: see complete JSON schema. |
 | `print` | boolean | No | `true` | Print files: print/stl/&lt;body&gt;.stl in print orientation (bottom on z=0) and, with Bambu Studio installed, print/&lt;name&gt;.3mf with plates by colour, AMS plates for model.print_group, OPTION plates, the read check and plates.png; false writes none |
-| `print_settings` | object | No | — | {project (false: print STL only), printer, process, filament (Bambu system presets), gap_mm, template_3mf (a project saved by Bambu Studio), bambu_check (open and save it with the Bambu Studio command line in a 4 GB / 180 s job), title} Nested definition: see complete JSON schema. |
+| `print_settings` | object | No | — | {project (false: print STL only), printer, process, filament (Bambu system presets), gap_mm, template_3mf (a project saved by Bambu Studio), bambu_check (open and save it with the Bambu Studio command line in a 4 GB / 180 s job), title, colour_tolerance (12: shades closer than this RGB distance print with one filament, colours_merged names them; 0 keeps every shade apart)} Nested definition: see complete JSON schema. |
 | `max_bodies` | integer | No | `64` | Raise the body limit for a part of more than 64 bodies (every body is checked and written) minimum: `1` maximum: `1000` |
 | `deviation_mm` | number | No | `0.02` | minimum: `0.001` maximum: `0.1` |
 | `mesh_cleanup` | string | No | `"none"` | bounded: after strict validation fails, weld seams, fix local winding and drop duplicate or zero-area facets, only if the result is closed and manifold; never fills holes; raw STL and audit kept enum: `["none", "bounded"]` |

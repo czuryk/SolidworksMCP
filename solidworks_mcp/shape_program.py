@@ -617,11 +617,7 @@ class ShapeProgram:
         name = target.name if isinstance(target, Component) else identifier(target)
         rule = {}
         if down is not None:
-            try:
-                rule['down'] = [float(scalar(v).evaluate(self.values)) for v in down]
-                assert len(rule['down']) == 3 and math.sqrt(sum(v * v for v in rule['down'])) > 1e-9
-            except Exception as exc:
-                raise ProgramError('INVALID_PRINT', 'down is a direction (x, y, z) in model coordinates') from exc
+            rule['down'] = self._print_down(down)
         if supports is not None:
             if supports not in ('tree', 'normal', 'none'):
                 raise ProgramError('INVALID_PRINT', "supports is 'tree', 'normal' or 'none'")
@@ -633,6 +629,15 @@ class ShapeProgram:
             rule['brim_mm'] = value
         self.print_rules['settings'][name] = {**self.print_rules['settings'].get(name, {}), **rule}
 
+    def _print_down(self, down):
+        """The direction a print rule turns onto the bed, in model coordinates: three numbers, not all zero."""
+        try:
+            values = [float(scalar(v).evaluate(self.values)) for v in down]
+            assert len(values) == 3 and math.sqrt(sum(v * v for v in values)) > 1e-9
+        except Exception as exc:
+            raise ProgramError('INVALID_PRINT', 'down is a direction (x, y, z) in model coordinates') from exc
+        return values
+
     def print_group(self, name, members, *, down=None):
         """Print several components as one multi-colour object (an AMS plate): model.print_group('Hazard insert',
         [yellow, black]). down as in print_settings, for the group as a whole."""
@@ -642,18 +647,29 @@ class ShapeProgram:
             raise ProgramError('INVALID_PRINT', 'print_group takes a name and a list of components')
         group = {'name': label, 'components': names}
         if down is not None:
-            group['down'] = [float(scalar(v).evaluate(self.values)) for v in down]
+            group['down'] = self._print_down(down)
         self.print_rules['groups'].append(group)
 
-    def print_option(self, name, members, *, replaces=()):
-        """Components printed instead of others, on a plate of their own named OPTION: model.print_option(
-        'Door_AMS', [door_ams, emblem_ams], replaces=['Door', 'Emblem'])."""
+    def print_option(self, name, members, *, replaces=(), plate=None, down=None):
+        """Components printed instead of others as one object, on a plate of their own named OPTION: model.print_option(
+        'Door_AMS', [door_ams, emblem_ams], replaces=['Door', 'Emblem']). Options with the same plate share one
+        OPTION plate (two objects of one variant, plate='AMS'). replaces may name bodies of other parts of an
+        assembly: the plate label names them. down as in print_group, for the object as a whole (without it the
+        orientation is chosen as for any object)."""
         label = str(name).strip()
         names = [item.name if isinstance(item, Component) else identifier(item) for item in members]
         replaced = [item.name if isinstance(item, Component) else identifier(item) for item in replaces]
         if not label or len(label) > 64 or not names:
             raise ProgramError('INVALID_PRINT', 'print_option takes a name and a list of components')
-        self.print_rules['options'].append({'name': label, 'components': names, 'replaces': replaced})
+        rule = {'name': label, 'components': names, 'replaces': replaced}
+        if plate is not None:
+            shared = str(plate).strip()
+            if not shared or len(shared) > 64:
+                raise ProgramError('INVALID_PRINT', 'plate of print_option is a name of at most 64 characters')
+            rule['plate'] = shared
+        if down is not None:
+            rule['down'] = self._print_down(down)
+        self.print_rules['options'].append(rule)
 
     def accept_warning(self, code, *, component=None, min_gap_mm=None, warning_id=None, reason=None):
         """Accept a known, harmless warning: it leaves warnings and is listed in accepted_warnings.
@@ -931,23 +947,77 @@ class ShapeProgram:
         if 2 * values['wire'] >= values['pitch']:
             raise ProgramError('COIL_TURNS_TOUCH', f"helix '{name}': the turns touch (2 x wire_radius "
                                f"{2 * values['wire']:g} >= pitch {values['pitch']:g})", component=name)
+        return self._helix_node(name, values, center, axis, handed, scalar(wire_radius))
+
+    def _cosmetic_thread(self, name, host, *, radius, pitch, length, depth, center, axis, internal):
+        """The node of thread(profile='cosmetic'): a SolidWorks cosmetic thread on the round edge of host of radius
+        on the axis through center (the nearest one), length long; its diameter is radius - depth (external, the
+        minor diameter) or radius + depth (internal, the major one). A helper: no body; returns host."""
+        identifier(name)
+        host_key = self._host(host)
+        if axis not in ('X', 'Y', 'Z'):
+            raise ProgramError('INVALID_THREAD', f"thread '{name}': axis is 'X', 'Y' or 'Z'", component=name)
+        values = {key: float(scalar(value).evaluate(self.values)) for key, value in
+                  (('radius', radius), ('pitch', pitch), ('length', length), ('depth', depth))}
+        if not all(value > 0 for value in values.values()) or (not internal and values['depth'] >= values['radius']):
+            raise ProgramError('INVALID_THREAD', f"thread '{name}': radius, pitch, length and depth are positive and an "
+                               'external depth is below the radius', component=name)
+        self._add(name, 'cosmetic_thread', seeds=[host_key], roles={'host': 0}, **values, axis=axis,
+                  center=[float(scalar(v).evaluate(self.values)) for v in vector(center)], internal=bool(internal))
+        return host
+
+    def _helix_node(self, name, values, center, axis, handed, wire, section=None):
+        """The tube node of a helix: its exact path and, by default, a circle of wire swept along it; section
+        [(radial, along), ...] mm is a polygon instead, in the plane normal to the helix at its start (radial: away
+        from the axis, along: the binormal, close to the axis), the profile of a 60-degree thread."""
         center = vector(center)
         geometry = {'radius': values['radius'], 'pitch': values['pitch'], 'turns': values['turns'],
                     'center': [float(scalar(v).evaluate(self.values)) for v in center], 'axis': axis,
                     'handed': handed, 'start_deg': values['start']}
         from .shape_pipe import helix_point
         start, end = helix_point(geometry, 0.), helix_point(geometry, 1.)
+        extra = {'section': [[float(a), float(b)] for a, b in section]} if section is not None else {}
         self._add(name, 'tube', points=(tuple(scalar(v) for v in start), tuple(scalar(v) for v in end)),
-                  radius=scalar(wire_radius), helix=geometry)
+                  radius=wire, helix=geometry, **extra)
         return Component(name, tuple(scalar(v) for v in start), tuple(scalar(v) for v in end))
 
     def thread(self, name, host, *, radius, pitch, length, depth, center=(0, 0, 0), axis='Y', internal=False,
-               handed='right'):
-        """A thread on host (H-20): a coil of wire radius depth along a helix of radius (the rod or hole surface)
-        joined to host (external) or cut from it (internal=True), over length from center along axis. The profile is
-        round (a knuckle thread): print threads of M6 and larger this way; a 60-degree profile is not built."""
+               handed='right', profile='round'):
+        """A thread on host (H-20): along a helix of radius (the surface of the rod, or of the hole with
+        internal=True) over length from center along axis, depth deep, joined to host (external) or cut from it
+        (internal). profile 'round': a coil of wire radius depth (a knuckle thread, kind to the printer); 'v60': the
+        60-degree flanks of a metric thread with a crest flat of pitch/8, swept along the helix; 'cosmetic': no
+        geometry, a SolidWorks cosmetic thread on the round edge of host at center (for drawings), the host stays
+        as it is and is returned."""
+        if profile not in ('round', 'v60', 'cosmetic'):
+            raise ProgramError('INVALID_THREAD', f"thread '{name}': profile is 'round', 'v60' or 'cosmetic'",
+                               component=name)
+        if profile == 'cosmetic':
+            return self._cosmetic_thread(name, host, radius=radius, pitch=pitch, length=length, depth=depth,
+                                         center=center, axis=axis, internal=internal)
         turns = float(scalar(length).evaluate(self.values)) / float(scalar(pitch).evaluate(self.values))
-        coil = self.helix(name + '_Coil', radius, pitch, turns, depth, center=center, axis=axis, handed=handed)
+        if profile == 'round':
+            coil = self.helix(name + '_Coil', radius, pitch, turns, depth, center=center, axis=axis, handed=handed)
+            return self.combine(name, [host, coil], operation='difference' if internal else 'union')
+        values = {key: float(scalar(value).evaluate(self.values)) for key, value in
+                  (('radius', radius), ('pitch', pitch), ('depth', depth))}
+        if axis not in ('X', 'Y', 'Z') or handed not in ('right', 'left'):
+            raise ProgramError('INVALID_HELIX', "axis is 'X', 'Y' or 'Z'; handed is 'right' or 'left'", component=name)
+        if not (values['radius'] > 0 and values['pitch'] > 0 and values['depth'] > 0 and 0 < turns <= 200):
+            raise ProgramError('INVALID_THREAD', f"thread '{name}': radius, pitch, length and depth are positive, at most "
+                               '200 turns', component=name)
+        # The flanks meet the surface a little inside it (overlap), so the union or cut never ends on its faces.
+        overlap = min(.05 * values['depth'], .05)
+        crest = values['pitch'] / 8.
+        half = crest / 2. + (values['depth'] + overlap) * math.tan(math.radians(30.))
+        if 2 * half >= values['pitch'] or (not internal and values['depth'] >= values['radius']):
+            raise ProgramError('THREAD_FLANKS_TOUCH', f"thread '{name}': a 60-degree profile {values['depth']:g} mm deep "
+                               f"is {2 * half:g} mm wide at its root, not below the pitch {values['pitch']:g}: make it "
+                               f"at most {(values['pitch'] * 7 / 8) / (2 * math.tan(math.radians(30.))) - overlap:.3g} mm "
+                               'deep', component=name)
+        section = [(-overlap, -half), (-overlap, half), (values['depth'], crest / 2.), (values['depth'], -crest / 2.)]
+        coil = self._helix_node(name + '_Coil', {**values, 'turns': turns, 'start': 0.}, center, axis, handed,
+                                scalar(values['depth']), section=section)
         return self.combine(name, [host, coil], operation='difference' if internal else 'union')
 
     def _path_recipe(self, name):
@@ -2129,8 +2199,9 @@ class ShapeProgram:
         known = {node['id'] for node in self.nodes}
         named = set(self.print_rules['settings'])
         for item in self.print_rules['groups'] + self.print_rules['options']:
+            # replaces is left out: the replaced bodies of an assembly's option may be in another part (the AMS
+            # variants of a game model replace a door of the building and an arm of the crane).
             named.update(item['components'])
-            named.update(item.get('replaces') or [])
         unknown = sorted(named - known)
         if unknown:
             raise ProgramError('UNKNOWN_COMPONENT', 'model.print_* names no component: ' + ', '.join(unknown),
@@ -2297,6 +2368,11 @@ class ShapeProgram:
         if kind == 'split_region':
             if body_counts[plan['host']] != 1:
                 raise ProgramError('SPLIT_BODY_SCOPE', f"split_region '{name}': the host {plan['host']} has "
+                                   f"{body_counts[plan['host']]} bodies; it must have one", host=plan['host'])
+            return 0
+        if kind == 'cosmetic_thread':
+            if body_counts[plan['host']] != 1:
+                raise ProgramError('THREAD_BODY_SCOPE', f"thread '{name}': the host {plan['host']} has "
                                    f"{body_counts[plan['host']]} bodies; it must have one", host=plan['host'])
             return 0
         if kind in HELPER_KINDS:

@@ -45,21 +45,23 @@ def activate_target(automation, document_path):
     whether the active document had to change.
     """
     active, _ = automation.get_active_doc()
-    if active is not None and canonical_path(automation._get_doc_path(active) or '') == canonical_path(document_path):
-        if getattr(automation, '_target_activated', None) is None:
-            automation._target_activated = False
-        return False
-    if not Path(document_path).is_file():
-        raise ProgramError('DOCUMENT_NOT_FOUND', 'The requested document does not exist: ' + str(document_path))
     if active is not None and getattr(automation, '_previous_active', None) is None:
-        # D5: the document the call found active; read-only tools activate it again when they are done. Noting it
-        # must never stop the activation itself.
+        # D5: the document the call found active, the target too; read-only tools, edits and reverts activate it
+        # again when they are done. Noted only at the first switch, an assembly edit that rebuilt its parts gave a
+        # part back instead of its assembly: it closes the assembly first and SolidWorks makes another open part
+        # active (6.46.0rc60, through MCP). Noting it must never stop the activation itself.
         try:
             title = getattr(automation, '_get_doc_title', None)
             automation._previous_active = {'path': str(automation._get_doc_path(active) or ''),
                                            'title': str(title(active) or '') if callable(title) else ''}
         except Exception:
             automation._previous_active = None
+    if active is not None and canonical_path(automation._get_doc_path(active) or '') == canonical_path(document_path):
+        if getattr(automation, '_target_activated', None) is None:
+            automation._target_activated = False
+        return False
+    if not Path(document_path).is_file():
+        raise ProgramError('DOCUMENT_NOT_FOUND', 'The requested document does not exist: ' + str(document_path))
     opened = automation.open_document(str(document_path))
     if not opened.get('success'):
         raise ProgramError('DOCUMENT_ACTIVATION_FAILED',

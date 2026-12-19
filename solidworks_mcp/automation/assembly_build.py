@@ -297,6 +297,39 @@ def _save(doc):
         raise ProgramError('SAVE_FAILED', 'SolidWorks did not save the assembly')
 
 
+# Above this many faces a part's mesh comes from one 3MF of its document (NativeStlSession) instead of a tessellation
+# read face by face: the flipper arms of a printer accessory (16 178 faces, a mesh imported as solids) took 73 s face by
+# face and 7.8 s as a 3MF; small parts stay faster face by face (6.46.0rc62).
+NATIVE_MESH_FACES = 300
+DRAFT_MESH_DEVIATION_MM = .05
+
+
+def native_part_mesh(automation, model, bodies):
+    """[triangles of each body] in part coordinates from one 3MF of the part document, or None when it fails."""
+    import numpy as np
+    import shutil
+    import tempfile
+    from .native_stl import NativeStlSession
+    folder = Path(tempfile.mkdtemp(prefix='solidworks-mcp-part-mesh-'))
+    try:
+        settings = automation._resolve_stl_settings({'quality': 'custom', 'binary': True, 'preserve_origin': True,
+                                                     'deviation_mm': DRAFT_MESH_DEVIATION_MM,
+                                                     'angle_tolerance_deg': 10, 'max_triangles': 1000000}, 'mm')
+        pieces = []
+        with NativeStlSession(automation, model, settings,
+                              bodies={str(com_get(body, 'Name')): body for body in bodies}) as session:
+            for number, body in enumerate(bodies):
+                target = folder / f'{number:03d}.stl'
+                if not session.export(body, str(target)).get('ok') or not target.is_file():
+                    return None
+                pieces.append(np.asarray(automation._load_stl_triangles(str(target), 2000000), float).reshape(-1, 3, 3))
+        return pieces or None
+    except Exception:
+        return None
+    finally:
+        shutil.rmtree(folder, ignore_errors=True)
+
+
 def keep_part_meshes(automation, doc, limit=64):
     """The tessellation of every part of the assembly without a shape
     program and without a mesh beside it, kept by part path (assembly_program.part_mesh_cache) for the drafts of the
@@ -320,12 +353,16 @@ def keep_part_meshes(automation, doc, limit=64):
                 continue
             model = com_get(item, 'GetModelDoc2', default=None)
             bodies = list(com_get(model, 'GetBodies2', 0, True, default=None) or []) if model is not None else []
-            pieces = []
-            for body in bodies:
-                try:
-                    pieces.append(body_mesh(typed(body, 'IBody2') or body)['triangles'])
-                except Exception:
-                    continue
+            bodies = [typed(body, 'IBody2') or body for body in bodies]
+            pieces = native_part_mesh(automation, model, bodies) \
+                if sum(int(com_get(body, 'GetFaceCount', default=0) or 0) for body in bodies) > NATIVE_MESH_FACES else None
+            if pieces is None:
+                pieces = []
+                for body in bodies:
+                    try:
+                        pieces.append(body_mesh(body)['triangles'])
+                    except Exception:
+                        continue
             if not pieces:
                 continue
             stl, facts = part_mesh_cache(path)
@@ -343,7 +380,7 @@ def _finish(automation, doc, path, code, program, names, status, started, extra=
     """Save, measure the checks and the mates, write the record. baseline: the check results of the last run (an
     edit), compared with this run's (answer baseline)."""
     from .assembly_reading import assembly_revision
-    from .assembly_program import check_label, unmeasured_of
+    from .assembly_program import check_label, pocket_answers, unmeasured_of
     from .build_assembly import split_unmeasured, unmeasured_components
     clock = clock or _Clock()
     _save(doc)
@@ -396,6 +433,7 @@ def _finish(automation, doc, path, code, program, names, status, started, extra=
             'name': program['name'], 'components': components, 'checks': checks,
             **({'mates': mates} if mates else {}), 'checks_passed': passed,
             'unmeasured_components': unmeasured_of(split_unmeasured(unmeasured)[0], inverse),
+            **({'pockets': pocket_answers(program)} if program.get('pockets') else {}),
             **({'mesh_components': unmeasured_of(split_unmeasured(unmeasured)[1], inverse)}
                if split_unmeasured(unmeasured)[1] else {}),
             **({'baseline': compared} if compared is not None else {}), **(extra or {}),
@@ -502,6 +540,17 @@ def _create_assembly(automation, code, program, output_path, started, clock, par
         raise
 
 
+def moved_mesh_warnings(old, new, plan):
+    """assembly_program.moved_mesh_warnings (A-1), imported when called: a server process that loaded an older
+    assembly_program before this file changed on disk gives no warning instead of failing every assembly call (the
+    MCP check of 6.46.0rc64 hit ImportError on a module-level import)."""
+    try:
+        from .assembly_program import moved_mesh_warnings as warnings_of
+    except ImportError:
+        return []
+    return warnings_of(old, new, plan)
+
+
 def _active_assembly(automation, document_path):
     from .assembly_reading import is_assembly
     from .shape_observation import activate_target, canonical_path
@@ -545,7 +594,9 @@ def _edit(automation, code, program, record, document_path, expected_revision, s
         from .assembly_parts import update_parts
         doc, reports = update_parts(automation, program, actions, document_path, doc, entry)
         clock.lap('parts')
-    warnings = [{'code': 'PART_CHANGED_OUTSIDE', 'component': item['component'], 'file': item['file'],
+    # A-1: a bought part (a mesh) this edit moves while no check measures it.
+    unchecked = moved_mesh_warnings(record['program'], program, plan)
+    warnings = unchecked + [{'code': 'PART_CHANGED_OUTSIDE', 'component': item['component'], 'file': item['file'],
                  'message': 'the part was changed since this assembly built it; ' +
                             ('it was rebuilt from the assembly program (revert puts the change back)'
                              if item['action'] == 'rebuild' else 'it is kept as it is')}
@@ -745,6 +796,8 @@ def execute_assembly_program(automation, code=None, mode='analyze', output_path=
             answer['parts'] = parts_answer(actions)
         if record is not None:
             answer['edit_plan'] = plan_edit(record['program'], program, actions)
+            answer['warnings'] = list(answer.get('warnings') or []) + moved_mesh_warnings(
+                record['program'], program, answer['edit_plan'])
         return answer
     if mode == 'create':
         return _create(automation, code, program, output_path, started, checks_budget_sec)

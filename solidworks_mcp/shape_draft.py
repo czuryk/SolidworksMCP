@@ -10,7 +10,10 @@ extents of its target, and components whose shape depends on native faces
 
 from __future__ import annotations
 
+import hashlib
+import json
 import math
+from collections import OrderedDict
 from pathlib import Path
 
 import numpy as np
@@ -315,6 +318,50 @@ def _plane_cut(target, cut):
 
 DRAFT_CACHE_SIZE = 2          # complete drafts kept per process
 _draft_cache = {}
+# The draft solid of every component, by the hash of the program up to it (R-04 p. 3, the per-node part): an edit that
+# changes component k drafts only k and what follows; the components before it come from here with what their solid
+# added to the draft (skins, contacts, errors, estimates). The prefix makes the builder state before k the same.
+NODE_CACHE_SIZE = 4096
+_node_cache = OrderedDict()
+
+
+def _node_key(prefix, node):
+    return hashlib.sha1((prefix + json.dumps(node, sort_keys=True, default=repr)).encode('utf-8')).hexdigest()
+
+
+def _builder_marks(builder):
+    return {'skins': len(builder.skins), 'contacts': len(builder.contacts), 'owners': set(builder.owners),
+            'primitives': set(builder.primitives)}
+
+
+def _node_delta(builder, name, marks, solid):
+    """What drafting one component added to the builder, to be added again when the component is reused."""
+    return {'solid': solid, 'skins': [dict(item) for item in builder.skins[marks['skins']:]],
+            'contacts': [dict(item) for item in builder.contacts[marks['contacts']:]],
+            'owners': {key: value for key, value in builder.owners.items() if key not in marks['owners']},
+            'primitives': {key: value for key, value in builder.primitives.items() if key not in marks['primitives']},
+            'failed': builder.failed.get(name), 'errors': builder.errors.get(name),
+            'contact_error': (getattr(builder, 'contact_errors', None) or {}).get(name),
+            'estimated': name in builder.estimated, 'sheet': builder.sheets.get(name), 'mesh': builder.meshes.get(name)}
+
+
+def _restore_node(builder, name, delta):
+    builder.skins.extend(dict(item) for item in delta['skins'])
+    builder.contacts.extend(dict(item) for item in delta['contacts'])
+    builder.owners.update(delta['owners'])
+    builder.primitives.update(delta['primitives'])
+    for target, value in ((builder.failed, delta['failed']), (builder.errors, delta['errors']),
+                          (builder.sheets, delta['sheet']), (builder.meshes, delta['mesh'])):
+        if value is not None:
+            target[name] = value
+    if delta['contact_error'] is not None:
+        builder.contact_errors = getattr(builder, 'contact_errors', {})
+        builder.contact_errors[name] = delta['contact_error']
+    if delta['estimated']:
+        builder.estimated.add(name)
+    if delta['solid'] is not None:
+        builder.solids[name] = delta['solid']
+    return delta['solid']
 
 
 def draft_components(program, solids=True, time_budget=None):
@@ -351,6 +398,7 @@ def _draft_components(program, solids=True, time_budget=None):
     from .shape_freeform import (FREEFORM_KINDS, HELPER_KINDS, SHEET_KINDS, freeform_consumes, node_outputs,
                                  plan_freeform)
     builder = DraftSolids(time_budget) if solids and available() else None
+    prefix, caching, reused = 'draft-nodes-v1', builder is not None, 0
     result, consumed = {}, {}
     retained_points = 0
     retained_piece_ids = set()
@@ -360,6 +408,8 @@ def _draft_components(program, solids=True, time_budget=None):
     for node in program['nodes']:
         name, kind, g = node['id'], node['kind'], node['geometry']
         seeds = g.get('seeds') or []
+        if caching:
+            prefix = _node_key(prefix, node)
         if kind in FREEFORM_KINDS:
             plans[name] = plan_freeform(kind, name, g, plans)
         if kind in HELPER_KINDS:
@@ -468,7 +518,22 @@ def _draft_components(program, solids=True, time_budget=None):
             pieces, estimated = [], True
         # Only a plain box acts as a plane cut or an exact intersection mask.
         box = kind == 'rounded_prism' and g['corner_radius'] < 1e-9
-        solid = builder.add(node) if builder is not None else None
+        solid = None
+        if builder is not None:
+            delta = _node_cache.get(prefix) if caching else None
+            if delta is not None:
+                solid = _restore_node(builder, name, delta)
+                _node_cache.move_to_end(prefix)
+                reused += 1
+            else:
+                marks = _builder_marks(builder)
+                solid = builder.add(node)
+                if caching and builder.timed_out:
+                    caching = False           # a solid the budget left out is no draft of this component
+                elif caching:
+                    _node_cache[prefix] = _node_delta(builder, name, marks, solid)
+                    while len(_node_cache) > NODE_CACHE_SIZE:
+                        _node_cache.popitem(last=False)
         if solid is not None:
             # Booleans evaluated on meshes: the extents are those of the built part, not a bound.
             # An extrude that stops at native geometry stays an estimate (rays against the draft); so does a
@@ -508,6 +573,7 @@ def _draft_components(program, solids=True, time_budget=None):
         # Draft-wide facts travel with the components without being one of them.
         meta = {'skins': builder.skins, 'contacts': builder.contacts, 'failed': builder.failed,
                 'errors': builder.errors, 'timed_out': builder.timed_out, 'engine': 'manifold3d',
+                'reused_components': reused,
                 **({'contact_errors': builder.contact_errors} if getattr(builder, 'contact_errors', None) else {})}
     else:
         meta = {'skins': [], 'contacts': [], 'failed': {}, 'errors': {}, 'timed_out': False, 'engine': None}
@@ -589,6 +655,10 @@ def draft_extents(program, components=None):
         result['solid_failures'] = dict(list(meta['failed'].items())[:8])
     if meta.get('timed_out'):
         result['solid_time_limit'] = True
+    if meta.get('reused_components'):
+        # R-04: components an earlier draft of the same program up to them gave; this draft computed only the rest
+        # (6.46.0rc60 kept the count out of the answer, so the cache could not be seen through MCP).
+        result['reused_components'] = meta['reused_components']
     return result
 
 

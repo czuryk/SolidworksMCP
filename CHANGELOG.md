@@ -2,6 +2,41 @@
 
 [Project overview](README.md) · [Current tool reference](docs/tools.md)
 
+## 6.46.0rc60–rc65: assembly print by bodies, pockets and 60-degree threads, faster edits
+
+- Print projects: an assembly prints body by body. Every body of every component
+  instance is an object coloured and ruled by the program of its part (a `print_group`
+  is one object per instance), placed as its instance for the Assembly view.
+  `model.print_option(..., plate=)` puts several options on one OPTION plate,
+  `replaces` may name bodies of other parts of an assembly, and `down=(x, y, z)` sets
+  the side of an option object that goes onto the bed, as in `print_group`.
+  `print_settings.colour_tolerance` (12, an RGB distance) prints shades of one colour
+  with one filament (`colours_merged`). A part whose bodies touch (an inlay, striped
+  inlays) is checked and written body by body in an assembly export.
+- Shape programs: `model.thread(..., profile='v60')` sweeps 60-degree flanks
+  (`THREAD_FLANKS_TOUCH` names the deepest profile that fits) and `profile='cosmetic'`
+  adds a SOLIDWORKS cosmetic thread. In an assembly program `asm.pocket(host, tool,
+  depth, clearance=0.25, up='Y')` cuts the footprint of a tool part into the bodies of
+  a host part and cuts it again when the tool changes or moves (`pockets`,
+  `POCKET_NO_EFFECT`).
+- Faster edits: the draft keeps the solid of every component by the program up to it,
+  so an edit drafts again only what changed and what follows
+  (`draft.reused_components`); the interior scans and outline checks of large parts are
+  vectorized and kept, and the edit of a part of 328 masonry extrudes took 29 s instead
+  of 92 s. The meshes that draft parts without a program are kept from one 3MF of their
+  document: 9 s instead of 97 s for a part of 16 000 faces.
+- Assemblies: an edit, or `analyze` with `document_path`, that moves a component drawn
+  by a mesh (a bought part) while no check measures it answers
+  `MESH_COMPONENT_UNCHECKED` with how far it moved. The document a call finds active is
+  active again after an assembly edit that rebuilds its parts.
+- `compare_mesh`: where model bodies touch, a section is read on the outline of their
+  union, as the reference skin shows them, so a turret on its base or a flush inlay no
+  longer reports `CREASE_MISSING` and `CREASE_EXTRA` at edges the skin does not have.
+- Fixes: a definition edit of a part built before 6.46.0rc58 no longer fails with
+  `TOPOLOGY_CHANGE_REQUIRED`; the edit and revert of a copied part answer and record
+  the path the part is at, not the one it was created at; a server process that loaded
+  an older module before the code changed on disk keeps answering assembly programs.
+
 ## 6.46.0rc56–rc59: print files, meshes in the checks, new constructors for printed details
 
 - Print files with every delivery: `export_model` writes `print/stl/<body>.stl` in print

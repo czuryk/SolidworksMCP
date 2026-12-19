@@ -95,6 +95,22 @@ class ActiveDocumentRestoreTests(unittest.TestCase):
         self.assertIsNone(restore_previous_active(self.sw))
         self.assertEqual(app.ActivateDoc3.call_count, 0)
 
+    def test_the_document_found_active_comes_back_after_later_switches(self):
+        """An assembly edit found its assembly active, closed it while a part was rebuilt (SolidWorks then made another
+        open part active) and switched to the next part: the assembly is the document to give back, not that part
+        (6.46.0rc60, through MCP)."""
+        from solidworks_mcp.automation.shape_observation import activate_target, restore_previous_active
+        gear = SimpleNamespace(path=str(Path(self.body.path).with_name('Gear.SLDPRT')), title='Gear.SLDPRT')
+        Path(gear.path).write_bytes(b'fixture')
+        app = FakeApp([self.body, self.wheel, gear], self.body)
+        self.sw._sw_app = app
+        self.assertFalse(activate_target(self.sw, self.body.path))
+        app.ActiveDoc = self.wheel                  # the assembly closed: SolidWorks activates another window
+        self.assertTrue(activate_target(self.sw, gear.path))
+        self.assertIs(app.ActiveDoc, gear)
+        self.assertEqual(restore_previous_active(self.sw), {'active_restored': self.body.path})
+        self.assertIs(app.ActiveDoc, self.body)
+
     def test_an_unsaved_document_is_found_by_its_title(self):
         from solidworks_mcp.automation.shape_observation import activate_target, restore_previous_active
         app = self.use(self.draft)

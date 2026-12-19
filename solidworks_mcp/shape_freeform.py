@@ -22,14 +22,15 @@ import math
 # Helpers make no body. A split region (S6, shape_regions) is one too: it splits the faces of its host, which keeps
 # its body and name. A port is a coordinate system with its Z axis and the
 # plane through its origin normal to that axis: what an assembly mates the part by.
-HELPER_KINDS = frozenset({'plane', 'outline', 'curve', 'surface_curve', 'split_region', 'port'})
+# A cosmetic thread (H-20) is a SolidWorks annotation on a round edge of its host: no geometry, the host keeps its body.
+HELPER_KINDS = frozenset({'plane', 'outline', 'curve', 'surface_curve', 'split_region', 'port', 'cosmetic_thread'})
 # Surfaces (S5, shape_sheets): sheets, knits and thickened or cut solids; trim_sheet (S6) is a sheet as well.
 SHEET_KINDS = frozenset({'boundary_surface', 'loft_surface', 'planar_surface', 'offset_surface', 'knit', 'thicken',
                          'cut_with_surface', 'trim_sheet'})
 # A groove (S7, shape_recipes) cuts a tube along a line projected onto its host at every build.
 FREEFORM_KINDS = HELPER_KINDS | {'extrude', 'groove'} | SHEET_KINDS
 OUTPUTS = {'plane': 'plane', 'outline': 'outline', 'curve': 'curve', 'surface_curve': 'curve', 'split_region': 'region',
-           'port': 'port'}
+           'port': 'port', 'cosmetic_thread': 'thread'}
 # The native features of a port besides its coordinate system <name>: the Z axis, the plane normal to it through the
 # origin and the 3D sketch they are built from (points and lines 10 mm long).
 PORT_SUFFIXES = ('_Axis', '_Plane', '_Points')
@@ -390,7 +391,32 @@ def _crossing(edges_a, edges_b, same, labels):
     return None
 
 
+# Checked loops of outlines already planned, by their segments (6.46.0rc62): an edit plans the program five or six times.
+_LOOP_CACHE = {}
+LOOP_CACHE_SIZE = 2048
+
+
 def outline_loops(segments, name='outline'):
+    """Check plane-coordinate segments and group them into closed loops (outline_loops_checked); a valid outline is
+    kept by its segments, so planning the same program again does not check it again. Errors are never kept: they
+    name the outline."""
+    import json
+    try:
+        key = json.dumps(segments, sort_keys=True, default=repr)
+    except (TypeError, ValueError):
+        key = None
+    loops = _LOOP_CACHE.get(key) if key is not None else None
+    if loops is None:
+        loops = outline_loops_checked(segments, name)
+        if key is not None:
+            if len(_LOOP_CACHE) >= LOOP_CACHE_SIZE:
+                _LOOP_CACHE.pop(next(iter(_LOOP_CACHE)))
+            _LOOP_CACHE[key] = loops
+    return [{**loop, 'polygon': list(loop['polygon']), 'edge_segments': list(loop['edge_segments']),
+             'segments': [dict(segment) for segment in loop['segments']]} for loop in loops]
+
+
+def outline_loops_checked(segments, name='outline'):
     """Check plane-coordinate segments and group them into closed loops.
 
     segments: [{'kind': 'line'|'arc'|'spline'|'circle', 'points' | 'center', 'radius', 'closed'}] with
@@ -492,8 +518,15 @@ def outline_loops(segments, name='outline'):
                          'encloses no area', component=name, segment=loop[0]['index'])
         result.append({'segments': loop, 'polygon': polygon, 'edge_segments': edge_segments, 'area': abs(area),
                        'edges': edges})
+    # Loops whose boxes are apart cannot cross (the same 1e-12 as the edge test): a masonry outline of hundreds of
+    # brick loops checked every pair one numpy call at a time (6.46.0rc62).
+    boxes = [(min(p[0] for p in loop['polygon']), min(p[1] for p in loop['polygon']),
+              max(p[0] for p in loop['polygon']), max(p[1] for p in loop['polygon'])) for loop in result]
     for k, loop in enumerate(result):
-        for other in result[k + 1:]:
+        for m in range(k + 1, len(result)):
+            other, a, b = result[m], boxes[k], boxes[m]
+            if a[2] < b[0] - 1e-12 or b[2] < a[0] - 1e-12 or a[3] < b[1] - 1e-12 or b[3] < a[1] - 1e-12:
+                continue
             found = _crossing(loop['edges'], other['edges'], False, None)
             if found:
                 i, j, at = found
@@ -513,49 +546,91 @@ def outline_loops(segments, name='outline'):
     return result
 
 
+# The clearance grids of outlines already planned, by their geometry (6.46.0rc62): an edit plans the program five or six
+# times (patched program, reconcile, update, draft, warnings), and the building of a game model (328 masonry outlines)
+# spent 90 s of a 98 s edit scanning the same grids in Python.
+_SCAN_CACHE = {}
+SCAN_CACHE_SIZE = 4096
+
+
+def _loop_scan(polygon, holes, grid):
+    """(points [(u, v)], clearance array) of the grid points of one outer loop that lie inside it and outside the
+    holes, in the order of the original scan (i outer, j inner; the same floating point as point_in_polygon)."""
+    import numpy as np
+    us, vs = [p[0] for p in polygon], [p[1] for p in polygon]
+    u0, u1, v0, v1 = min(us), max(us), min(vs), max(vs)
+    edges = list(zip(polygon, polygon[1:] + polygon[:1]))
+    inner = [hole for hole in holes if point_in_polygon(hole[0], polygon)]
+    for hole in inner:
+        edges += list(zip(hole, hole[1:] + hole[:1]))
+    grid_points = [(u0 + (u1 - u0) * i / grid, v0 + (v1 - v0) * j / grid)
+                   for i in range(1, grid) for j in range(1, grid)]
+    px = np.array([p[0] for p in grid_points])
+    py = np.array([p[1] for p in grid_points])
+
+    def inside(poly):
+        ring = np.asarray(poly, float)
+        x1, y1 = ring[:, 0][:, None], ring[:, 1][:, None]
+        x2, y2 = np.roll(ring[:, 0], -1)[:, None], np.roll(ring[:, 1], -1)[:, None]
+        with np.errstate(divide='ignore', invalid='ignore'):
+            crossing = ((y1 > py) != (y2 > py)) & (px < x1 + (py - y1) * (x2 - x1) / (y2 - y1))
+        return (np.count_nonzero(crossing, axis=0) % 2) == 1
+    keep = inside(polygon)
+    for hole in holes:
+        keep &= ~inside(hole)
+    points = [p for p, kept in zip(grid_points, keep) if kept]
+    if not points:
+        return [], np.zeros(0), edges
+    qx, qy = px[keep][:, None], py[keep][:, None]
+    a = np.array([e[0] for e in edges], float)
+    b = np.array([e[1] for e in edges], float)
+    ab = b - a
+    length = (ab ** 2).sum(axis=1)
+    with np.errstate(divide='ignore', invalid='ignore'):
+        t = np.where(length < 1e-24, 0., ((qx - a[:, 0]) * ab[:, 0] + (qy - a[:, 1]) * ab[:, 1]) / length)
+    t = np.clip(t, 0., 1.)
+    clearance = np.hypot(qx - (a[:, 0] + t * ab[:, 0]), qy - (a[:, 1] + t * ab[:, 1])).min(axis=1)
+    return points, clearance, edges
+
+
+def _scans(loops, grid):
+    """The scan of every outer loop, kept by the geometry of the loops."""
+    key = (grid, tuple((loop['depth'], tuple(map(tuple, loop['polygon']))) for loop in loops))
+    found = _SCAN_CACHE.get(key)
+    if found is None:
+        holes = [loop['polygon'] for loop in loops if loop['depth'] == 1]
+        found = [(loop, _loop_scan(loop['polygon'], holes, grid)) for loop in loops if loop['depth'] == 0]
+        if len(_SCAN_CACHE) >= SCAN_CACHE_SIZE:
+            _SCAN_CACHE.pop(next(iter(_SCAN_CACHE)))
+        _SCAN_CACHE[key] = found
+    return found
+
+
 def interior_point(loops, grid=32):
     """A point of the profile region far from its edges, in plane coordinates: inside an outer loop, outside
     its holes. Rays from it check where an extrusion ends."""
-    best, best_distance = None, -1.
-    holes = [loop['polygon'] for loop in loops if loop['depth'] == 1]
-    for loop in sorted((l for l in loops if l['depth'] == 0), key=lambda l: -l['area']):
-        polygon = loop['polygon']
-        us, vs = [p[0] for p in polygon], [p[1] for p in polygon]
-        edges = list(zip(polygon, polygon[1:] + polygon[:1]))
-        for hole in holes:
-            if point_in_polygon(hole[0], polygon):
-                edges += list(zip(hole, hole[1:] + hole[:1]))
-        for i in range(1, grid):
-            for j in range(1, grid):
-                p = (min(us) + (max(us) - min(us)) * i / grid, min(vs) + (max(vs) - min(vs)) * j / grid)
-                if not point_in_polygon(p, polygon) or any(point_in_polygon(p, hole) for hole in holes):
-                    continue
-                distance = min(_point_segment(p, a, b) for a, b in edges)
-                if distance > best_distance:
-                    best, best_distance = p, distance
-        if best is not None:
-            return best, best_distance
+    for loop, scan in sorted(_scans(loops, grid), key=lambda item: -item[0]['area']):
+        points, clearance = scan[0], scan[1]
+        if not points:
+            continue
+        # The point the original scan chose: among the near-best (numpy rounds the last bit differently) the exact
+        # distances decide in scan order, so an end face found from this point stays where it was.
+        best, best_distance = None, -1.
+        for index in [int(i) for i in (clearance >= clearance.max() - 1e-9).nonzero()[0]]:
+            p = points[index]
+            distance = min(_point_segment(p, a, b) for a, b in scan[2])
+            if distance > best_distance:
+                best, best_distance = p, distance
+        return best, best_distance
     raise _error('INVALID_OUTLINE', 'The outline has no area to extrude')
 
 
 def interior_points(loops, count=5, grid=32):
     """Up to count points of the profile region well inside it and spread over it: one ray can meet an opening or merged
     material, the median of several does not."""
-    holes = [loop['polygon'] for loop in loops if loop['depth'] == 1]
     candidates = []
-    for loop in (l for l in loops if l['depth'] == 0):
-        polygon = loop['polygon']
-        us, vs = [p[0] for p in polygon], [p[1] for p in polygon]
-        edges = list(zip(polygon, polygon[1:] + polygon[:1]))
-        for hole in holes:
-            if point_in_polygon(hole[0], polygon):
-                edges += list(zip(hole, hole[1:] + hole[:1]))
-        for i in range(1, grid):
-            for j in range(1, grid):
-                p = (min(us) + (max(us) - min(us)) * i / grid, min(vs) + (max(vs) - min(vs)) * j / grid)
-                if not point_in_polygon(p, polygon) or any(point_in_polygon(p, hole) for hole in holes):
-                    continue
-                candidates.append((min(_point_segment(p, a, b) for a, b in edges), p))
+    for loop, scan in _scans(loops, grid):
+        candidates += [(float(value), p) for value, p in zip(scan[1], scan[0])]
     if not candidates:
         return []
     candidates.sort(key=lambda item: -item[0])
@@ -646,6 +721,9 @@ def plan_freeform(kind, name, g, planned):
         return {'frame': plane_frame(g, name)}
     if kind == 'port':
         return {'frame': port_frame(g, name)}
+    if kind == 'cosmetic_thread':
+        return {'host': g['seeds'][g['roles']['host']], **{key: g[key] for key in ('radius', 'pitch', 'length', 'depth',
+                                                                                   'center', 'axis', 'internal')}}
     if kind == 'outline':
         frame, plane = outline_frame(g, planned)
         segments = outline_segments(g, frame, name)
@@ -885,8 +963,10 @@ def freeform_key(kind, freeform):
         return rounded({key: freeform.get(key) for key in ('host', 'points', 'direction', 'max_jump_mm',
                                                            'host_state')})
     if kind == 'extrude':
+        # The points of the end check are no definition of the feature (interiors came with 6.46.0rc58: kept in the
+        # key, they failed every definition edit of a part built before it, TOPOLOGY_CHANGE_REQUIRED).
         return rounded({key: value for key, value in freeform.items()
-                        if key not in ('interior', 'interior_clearance_mm')})
+                        if key not in ('interior', 'interior_clearance_mm', 'interiors')})
     return rounded(freeform)
 
 
@@ -1048,7 +1128,7 @@ def freeform_hosts(kind, freeform):
     if kind in SHEET_KINDS:
         from .shape_sheets import sheet_hosts
         return sheet_hosts(kind, freeform)
-    if kind in ('surface_curve', 'split_region', 'groove'):
+    if kind in ('surface_curve', 'split_region', 'groove', 'cosmetic_thread'):
         return [freeform['host']]
     if kind != 'extrude':
         return []
@@ -1080,7 +1160,7 @@ def freeform_reads(kind, freeform):
     """Hosts whose shape a component is fixed to when it is built: the host of a surface curve, the end body
     and the host of the end face of an extrude (not its scope: a cut follows its scope natively); a split region
     selects the faces of its host; a groove follows the line projected onto its host."""
-    if kind in ('surface_curve', 'split_region', 'groove'):
+    if kind in ('surface_curve', 'split_region', 'groove', 'cosmetic_thread'):
         return [freeform['host']]
     if kind != 'extrude':
         return []

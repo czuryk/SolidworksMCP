@@ -158,3 +158,44 @@ def helix_sample(geometry, step_deg=6.):
         a, b = points[max(0, k - 1)], points[min(steps, k + 1)]
         directions.append(_unit(_sub(b, a)))
     return points, directions
+
+
+def helix_section_frame(geometry, point, direction):
+    """(radial, binormal) unit vectors at a point of the helix: radial away from its axis, binormal = direction x
+    radial (close to the axis); the frame a section polygon of a thread is given in."""
+    u, v, w = helix_frame(geometry['axis'])
+    offset = _sub(point, geometry['center'])
+    along = sum(a * b for a, b in zip(offset, w))
+    radial = _unit([o - along * e for o, e in zip(offset, w)])
+    d = direction
+    binormal = _unit([d[1] * radial[2] - d[2] * radial[1], d[2] * radial[0] - d[0] * radial[2],
+                      d[0] * radial[1] - d[1] * radial[0]])
+    return radial, binormal
+
+
+def helix_tangent(geometry, t):
+    """Unit tangent of the helix at t (0..1)."""
+    u, v, w = helix_frame(geometry['axis'])
+    sign = 1 if geometry.get('handed', 'right') == 'right' else -1
+    turn = 2 * math.pi * geometry['turns'] * sign
+    angle = turn * t + math.radians(geometry.get('start_deg', 0.))
+    r = geometry['radius']
+    return _unit([r * turn * (-math.sin(angle) * a + math.cos(angle) * b) + geometry['pitch'] * geometry['turns'] * e
+                  for a, b, e in zip(u, v, w)])
+
+
+def helix_section_points(geometry, section, t=0.):
+    """Model points (mm) of a section polygon [(radial, binormal), ...] at t of the helix (the start by default)."""
+    point, direction = helix_point(geometry, t), helix_tangent(geometry, t)
+    radial, binormal = helix_section_frame(geometry, point, direction)
+    return [[p + a * r + b * n for p, r, n in zip(point, radial, binormal)] for a, b in section]
+
+
+def helix_section_rings(geometry, section, points, directions):
+    """The section polygon at every sampled point of the helix (numpy arrays for the hulls of a draft)."""
+    import numpy as np
+    rings = []
+    for point, direction in zip(points, directions):
+        radial, binormal = helix_section_frame(geometry, list(point), list(direction))
+        rings.append(np.array([[p + a * r + b * n for p, r, n in zip(point, radial, binormal)] for a, b in section]))
+    return rings

@@ -1,5 +1,5 @@
 {
-  "server_version": "6.46.0rc59",
+  "server_version": "6.46.0rc65",
   "default_profile": [
     "get_model_context",
     "model_api_lookup",
@@ -3750,7 +3750,7 @@
           "print_settings": {
             "type": "object",
             "additionalProperties": false,
-            "description": "{project (false: print STL only), printer, process, filament (Bambu system presets), gap_mm, template_3mf (a project saved by Bambu Studio), bambu_check (open and save it with the Bambu Studio command line in a 4 GB / 180 s job), title}",
+            "description": "{project (false: print STL only), printer, process, filament (Bambu system presets), gap_mm, template_3mf (a project saved by Bambu Studio), bambu_check (open and save it with the Bambu Studio command line in a 4 GB / 180 s job), title, colour_tolerance (12: shades closer than this RGB distance print with one filament, colours_merged names them; 0 keeps every shade apart)}",
             "properties": {
               "project": {
                 "type": "boolean"
@@ -3777,6 +3777,11 @@
               },
               "title": {
                 "type": "string"
+              },
+              "colour_tolerance": {
+                "type": "number",
+                "minimum": 0,
+                "maximum": 64
               }
             }
           },

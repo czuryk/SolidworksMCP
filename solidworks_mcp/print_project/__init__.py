@@ -29,7 +29,11 @@ from .geometry import Bed, hull2d, orientation, pack, plate_origin
 
 Q = np.array([[1., 0., 0.], [0., 0., -1.], [0., 1., 0.]])     # model (Y up) -> Bambu world (Z up)
 DEFAULT_COLOUR = '#BFBFBF'
-OPTION_KEYS = {'project', 'printer', 'process', 'filament', 'gap_mm', 'template_3mf', 'bambu_check', 'title'}
+OPTION_KEYS = {'project', 'printer', 'process', 'filament', 'gap_mm', 'template_3mf', 'bambu_check', 'title',
+               'colour_tolerance'}
+# Shades of one colour closer than this (RGB distance, 0-255 per channel) print with one filament: the parts of a game
+# model coloured its blacks #1E1E20 and #222225, its steels #787B80 and #76797E, and got 15 plates instead of 12.
+COLOUR_TOLERANCE = 12.
 SUPPORTS = {'tree': {'enable_support': '1', 'support_type': 'tree(auto)', 'support_on_build_plate_only': '1'},
             'normal': {'enable_support': '1', 'support_type': 'normal(auto)', 'support_on_build_plate_only': '1'},
             'none': {'enable_support': '0'}}
@@ -43,22 +47,30 @@ class PrintError(ValueError):
 
 def print_options(value):
     """export_model print: True (default), False, or {project, printer, process, filament, gap_mm, template_3mf,
-    bambu_check, title}."""
+    bambu_check, title, colour_tolerance}."""
     if value is None or value is True:
         return {}
     if value is False:
         return None
     if not isinstance(value, dict) or set(value) - OPTION_KEYS:
         raise PrintError('INVALID_ARGUMENT', 'print is true, false or {project, printer, process, filament, gap_mm, '
-                         'template_3mf, bambu_check, title}')
+                         'template_3mf, bambu_check, title, colour_tolerance}')
     gap = value.get('gap_mm', 15.)
     if isinstance(gap, bool) or not isinstance(gap, (int, float)) or not 2 <= gap <= 50:
         raise PrintError('INVALID_ARGUMENT', 'print gap_mm is 2 to 50')
+    tolerance = value.get('colour_tolerance', COLOUR_TOLERANCE)
+    if isinstance(tolerance, bool) or not isinstance(tolerance, (int, float)) or not 0 <= tolerance <= 64:
+        raise PrintError('INVALID_ARGUMENT', 'print colour_tolerance is 0 to 64 (RGB distance; 0: every shade apart)')
     template = value.get('template_3mf')
     if template is not None and (not isinstance(template, str) or not Path(template).is_absolute()
                                  or not Path(template).is_file()):
         raise PrintError('INVALID_PATH', 'print template_3mf is an absolute path of a project saved by Bambu Studio')
     return dict(value)
+
+
+def _colour_distance(a, b):
+    """RGB distance of two '#rrggbb' colours."""
+    return math.dist(*[[int(colour[i:i + 2], 16) for i in (1, 3, 5)] for colour in (a, b)])
 
 
 def safe_leaf(name):
@@ -97,7 +109,7 @@ def plan_objects(bodies, rules, components_of=None):
             used.update(members)
             objects.append({'name': ('OPTION ' if kind == 'options' else '') + rule['name'], 'bodies': members,
                             'down': rule.get('down'), 'settings': {},
-                            **({'option': rule['name'], 'replaces': rule.get('replaces') or []}
+                            **({'option': rule.get('plate') or rule['name'], 'replaces': rule.get('replaces') or []}
                                if kind == 'options' else {})})
     settings = rules.get('settings') or {}
     by_body = {}
@@ -214,13 +226,20 @@ def _project(staging, objects, by_name, meshes, options, title, register, progre
     process = (options.get('process') or chosen or template.get('default_process')
                or config.get('print_settings_id'))
     bed = _bed(config)
-    colours = []
+    colours, merged = [], {}
+    tolerance = float(options.get('colour_tolerance', COLOUR_TOLERANCE))
     for entry in objects:
         entry['filaments'] = []
         for name in entry['bodies']:
             colour = (by_name[name].get('colour') or DEFAULT_COLOUR).upper()
+            colour = merged.get(colour, colour)
             if colour not in colours:
-                colours.append(colour)
+                near = next((known for known in colours if _colour_distance(known, colour) <= tolerance), None)
+                if near is None:
+                    colours.append(colour)
+                else:
+                    merged[colour] = near
+                    colour = near
             entry['filaments'].append(colours.index(colour) + 1)
     if len(colours) > 32:
         raise PrintError('TOO_MANY_COLOURS', f'{len(colours)} colours: a project takes at most 32 filaments')
@@ -256,10 +275,12 @@ def _project(staging, objects, by_name, meshes, options, title, register, progre
         names = ', '.join(plate['objects'])
         label = (colours[plate['key'][1] - 1] if kind == 'colour' else 'AMS' if kind == 'ams' else
                  'OPTION ' + plate['key'][1])
-        option = next((entry for entry in objects if entry.get('option') == plate['key'][1]), None) \
-            if kind == 'option' else None
-        if option and option.get('replaces'):
-            label += ' (instead of ' + ', '.join(option['replaces']) + ')'
+        replaced = []
+        for entry in objects if kind == 'option' else []:
+            if entry.get('option') == plate['key'][1]:
+                replaced += [name for name in entry.get('replaces') or [] if name not in replaced]
+        if replaced:
+            label += ' (instead of ' + ', '.join(replaced) + ')'
         plate['name'] = (label + ' - ' + names)[:120]
     towers = {index: bed.tower_at for index, plate in enumerate(plates) if plate['multi']}
     project_config, notes = bambu.project_config(template, colours, len(plates), towers, presets, process,
@@ -310,6 +331,7 @@ def _project(staging, objects, by_name, meshes, options, title, register, progre
               **({'bambu_version': found['version']} if found.get('version') else {}),
               'process': project_config.get('print_settings_id'),
               'filaments': [{'number': i + 1, 'colour': colour} for i, colour in enumerate(colours)],
+              **({'colours_merged': merged} if merged else {}),
               'plates': [{'number': i + 1, 'name': plate['name'], 'objects': plate['objects']}
                          for i, plate in enumerate(plates)],
               'objects': [{'name': entry['name'], 'bodies': entry['bodies'], 'plate': entry['plate'] + 1,

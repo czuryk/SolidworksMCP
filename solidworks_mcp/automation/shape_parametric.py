@@ -78,9 +78,29 @@ def write_record(doc, record):
         manager.Add3(f'ShapeProgramData{i:03d}',30,chunk,2)
     header=json.dumps({'version':2,'chunks':len(chunks),'sha256':hashlib.sha256(raw).hexdigest()})
     manager.Add3('ShapeProgramRecord',30,header,2)
-    # The round trip is proven on the native properties themselves, never on the cache.
-    if read_record(doc,use_cache=False)!=json.loads(raw):
+    # The round trip is proven on the native properties themselves, never on the cache: the bytes read back are the
+    # bytes written (6.46.0rc62: parsing and comparing a 9 MB record of the building of a game model twice cost the edit
+    # time).
+    if read_record_bytes(doc)!=raw:
         raise ProgramError('RECORD_WRITE_FAILED','Native metadata did not round-trip')
+
+
+def read_record_bytes(doc):
+    """The JSON bytes of the embedded record as stored, checked against the checksum of its header; None without
+    one. Read from the document properties, never from the cache; remembered for the next read_record."""
+    manager=property_manager(doc)
+    result=manager.Get6('ShapeProgramRecord',False)
+    if not result[1]: return None
+    try:
+        header=json.loads(result[1]);n=int(header['chunks'])
+        if header['version']!=2 or not 1<=n<=256: raise ValueError('Unsupported native record')
+        encoded=''.join(manager.Get6(f'ShapeProgramData{i:03d}',False)[1] for i in range(n))
+        raw=zlib.decompress(base64.b64decode(encoded))
+        if hashlib.sha256(raw).hexdigest()!=header['sha256']: raise ValueError('Checksum mismatch')
+    except Exception as exc:
+        raise ProgramError('NATIVE_RECORD_INVALID',str(exc)) from exc
+    _remember_record(doc,result[1],raw)
+    return raw
 
 
 def read_record(doc, use_cache=True):
@@ -510,6 +530,16 @@ class ParametricCompiler(NativeCompiler):
             finally: sm.AddToDB=False
             self.require(axis is not None,'Cannot create native revolve axis')
         native_dimensions={}
+        if spec.get('polygon_model'):
+            # H-20: a polygon given in model mm (the section of a 60-degree thread) drawn in this sketch's frame. Its
+            # lines are no equation curves: they stay out of objects (the curves an edit updates in place).
+            corners=[self.local(point) for point in spec['polygon_model']]
+            sm.AddToDB=True
+            try:
+                for a,b in zip(corners,corners[1:]+corners[:1]):
+                    line=sm.CreateLine(a[0],a[1],0.,b[0],b[1],0.)
+                    self.require(line is not None,'Cannot draw the section polygon')
+            finally:sm.AddToDB=False
         if spec.get('circle_through_tip'):self.circle_through_tip(objects)
         if spec.get('chord'):self.chord(objects)
         if spec.get('circle'):native_dimensions=self.native_circle(spec['circle'])
@@ -1563,6 +1593,16 @@ class ParametricCompiler(NativeCompiler):
                 'status':'NATIVE_GEOMETRY_CREATED'}
 
 
+def comparable_topology(entry):
+    """A recipe topology entry without the end-check points of an extrude: 6.46.0rc58-rc61 kept them (interiors) in
+    the key, so every definition edit of a part built before rc58 failed with TOPOLOGY_CHANGE_REQUIRED (the parts of
+    a game model on rc61), and the parts those releases built still carry them."""
+    freeform=entry.get('freeform')
+    if isinstance(freeform,dict) and 'interiors' in freeform:
+        entry={**entry,'freeform':{k:v for k,v in freeform.items() if k!='interiors'}}
+    return entry
+
+
 def owned_scope(native,changed):
     """Feature and sketch names owned by the changed components, or None for the whole part.
 
@@ -1605,8 +1645,8 @@ def update_native(automation,doc,record,program,*,validate=True,timer=None,rebui
     if any(bindings[k]['unit']!=v['unit'] for k,v in program['parameters'].items()):
         raise ProgramError('TOPOLOGY_CHANGE_REQUIRED','Parameter units cannot change during an edit')
     specs=plan_recipes(program,{k:v['dimension'] for k,v in bindings.items()})
-    current_topology={s['id']:s for s in topology(specs)}
-    stored_topology={s['id']:s for s in native['recipe_topology']}
+    current_topology={s['id']:comparable_topology(s) for s in topology(specs)}
+    stored_topology={s['id']:comparable_topology(s) for s in native['recipe_topology']}
     if json.dumps(current_topology,sort_keys=True)!=json.dumps(stored_topology,sort_keys=True):
         raise ProgramError('TOPOLOGY_CHANGE_REQUIRED','This release updates existing definitions; component topology must remain unchanged')
     curves={(s['name'],i):c for node in specs for s in node['sketches'] for i,c in enumerate(s['curves'])}

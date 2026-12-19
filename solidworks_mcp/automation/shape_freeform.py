@@ -41,6 +41,9 @@ def build_freeform(c, spec):
     if spec['kind'] == 'groove':
         from .shape_recipes import build_groove
         return build_groove(c, spec)
+    if spec['kind'] == 'cosmetic_thread':
+        from .shape_threads import build_cosmetic_thread
+        return build_cosmetic_thread(c, spec)
     if spec['kind'] in SHEET_KINDS:
         from .shape_sheets import build_sheet
         return build_sheet(c, spec)

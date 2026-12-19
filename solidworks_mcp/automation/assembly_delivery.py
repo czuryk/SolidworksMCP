@@ -56,6 +56,52 @@ def _part_facts(item):
     return volume, box, len(bodies)
 
 
+def per_body_mesh(automation, doc, part, settings, scratch, deviation_mm):
+    """The STL of a part of several bodies checked body by body: (triangles of every body in part coordinates,
+    inspection) or None when the bodies cannot be read or written.
+
+    The STL SolidWorks writes for a component holds all its bodies in one mesh. Bodies that touch (an inlay flush in its
+    pocket, the stripes of pattern_inlay) share edges and faces there, which the check of one closed mesh rejects
+    although every body is closed: the export of the option parts of a game model (6.46.0rc61) found 291 shared edges
+    and 6 coincident facets between stripes and arm. Each body comes from one 3MF of the part document
+    (NativeStlSession) and is checked against its own volume and exact box."""
+    from .build_assembly import find_component
+    from .model_inspection import exact_bbox
+    from .native_stl import NativeStlSession
+    with read_scope(automation):
+        found = find_component(doc, part['first'])
+        model = com_get(found, 'GetModelDoc2', default=None) if found is not None else None
+        bodies = {}
+        for body in list(com_get(model, 'GetBodies2', 0, True, default=None) or []) if model is not None else []:
+            body = typed(body, 'IBody2') or body
+            bodies[str(com_get(body, 'Name'))] = body
+    if model is None or len(bodies) < 2:
+        return None
+    folder = Path(tempfile.mkdtemp(prefix='bodies-', dir=str(scratch)))
+    written = {}
+    with NativeStlSession(automation, model, settings, bodies=bodies) as session:
+        for number, (name, body) in enumerate(bodies.items()):
+            target = folder / f'{number:03d}.stl'
+            result = session.export(body, str(target))
+            if result.get('ok') and target.is_file():
+                written[name] = target
+    if set(written) != set(bodies):
+        return None
+    triangles, checks = [], {}
+    with read_scope(automation):
+        for name, body in bodies.items():
+            props = list(com_get(body, 'GetMassProperties', 1.0) or [])
+            volume = float(props[3]) * 1e9 if len(props) > 3 else 0.
+            mesh = automation._load_stl_triangles(str(written[name]), 1000000)
+            checks[name] = inspect_mesh(mesh, volume, exact_bbox(body), deviation_mm)
+            triangles.extend(mesh)
+    keys = ('passed', 'triangles', 'boundary_edges', 'nonmanifold_edges', 'duplicate_triangles',
+            'relative_volume_error')
+    return triangles, {'passed': all(check['passed'] for check in checks.values()), 'validated': 'per_body',
+                       'triangles': len(triangles),
+                       'bodies': {name: {key: check.get(key) for key in keys} for name, check in checks.items()}}
+
+
 def step_instances(path):
     """Component instances of an assembly STEP: its NEXT_ASSEMBLY_USAGE_OCCURRENCE records."""
     import re
@@ -224,13 +270,22 @@ def export_assembly(automation, doc, source, revision, target, staging, progress
             mesh = inspect_mesh(triangles, part['volume_mm3'], part['bbox_mm'], deviation_mm)
             if len(kept) != len(raw):
                 mesh['point_triangles_dropped'] = len(raw) - len(kept)
+            per_body = None
+            if not mesh['passed'] and part['bodies'] > 1:
+                # Bodies that touch fail the check of one mesh; every body closed on its own is a valid part STL.
+                per_body = per_body_mesh(automation, doc, part, settings, scratch, deviation_mm)
+                if per_body is not None and per_body[1]['passed']:
+                    merged = {key: mesh.get(key) for key in ('nonmanifold_edges', 'split_edges', 'nonmanifold_vertices',
+                                                             'duplicate_triangles')}
+                    triangles, mesh = per_body[0], {**per_body[1], 'merged_mesh': merged}
             leaf = _leaf(Path(part['file']).stem, used)
             relative = f'stl/{leaf}.stl'
             (staging / 'stl').mkdir(exist_ok=True)
             write_binary_stl(staging / relative, triangles)
             if not mesh['passed']:
                 raise ProgramError('STL_VALIDATION_FAILED', f"The mesh of {part['file']} failed structural checks",
-                                   part=part['file'], inspection=mesh)
+                                   part=part['file'], inspection=mesh,
+                                   **({'per_body': per_body[1]} if per_body is not None else {}))
             checked_file(relative, 'stl', mesh)
             files[-1]['part'] = part['file']
             part['stl'] = relative

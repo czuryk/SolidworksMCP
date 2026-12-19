@@ -506,9 +506,22 @@ def plan_recipes(program, dimensions):
             sketch('_Path1',[(xyz,0.,1.)])
             sketches[-1]['role']='path'
             variant.append('helix_v1')
-            circle=[g['radius']*cos(T),g['radius']*sin(T),scalar(0)]
-            sketch('_Section',[(circle,0.,math.pi),(circle,math.pi,2*math.pi)],mode='normal')
-            sketches[-1].update(path=name+'_Path1',origin=helix_point(h,0.))
+            if g.get('section'):
+                # H-20: the polygon of a 60-degree thread in the plane normal to the helix at its start; its corners
+                # go in model mm and the builder draws them in the frame of that plane.
+                import hashlib
+                from .shape_pipe import helix_section_points
+                corners=helix_section_points(h,g['section'])
+                # The corners are numbers, not equations: any change of them is a new topology (a rebuild), never an
+                # update of curve expressions in place.
+                stamp=hashlib.sha1(repr([[round(c,6) for c in p] for p in corners]).encode()).hexdigest()[:12]
+                variant.append('thread_v60_'+stamp)
+                sketch('_Section',[],mode='normal')
+                sketches[-1].update(path=name+'_Path1',origin=helix_point(h,0.),polygon_model=corners)
+            else:
+                circle=[g['radius']*cos(T),g['radius']*sin(T),scalar(0)]
+                sketch('_Section',[(circle,0.,math.pi),(circle,math.pi,2*math.pi)],mode='normal')
+                sketches[-1].update(path=name+'_Path1',origin=helix_point(h,0.))
         elif kind=='tube' and g.get('bend_radius') is not None and len(g['points'])>2:
             # A pipe: lines and circular arcs (numeric at these values),
             # one composite path and one circle swept along it.

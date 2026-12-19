@@ -186,6 +186,10 @@ def primitive_solid(node):
         else:
             stations = np.linspace(0, len(radii) - 1, len(path))
             radius = np.interp(stations, range(len(radii)), radii)
+        if kind == 'tube' and g.get('helix') and g.get('section'):
+            # H-20: the polygon of a 60-degree thread, (radial, binormal) mm in the plane normal to the helix.
+            from .shape_pipe import helix_section_rings
+            return _hull_chain(helix_section_rings(g['helix'], g['section'], path, directions), directions)
         rings = [_ring(p, d, r, SEGMENTS) for p, d, r in zip(path, directions, radius)]
         dense = kind == 'tube' and (g.get('helix') or g.get('bend_radius') is not None)
         return _hull_chain(rings, directions if dense else None)
