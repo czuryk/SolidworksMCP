@@ -18,7 +18,8 @@ from the first draft to the final delivery.
   without SOLIDWORKS; one build then creates named solids, native features and
   equations. An edit patches the program or changes parameters, a failed edit
   restores the saved model, and revert undoes the last edit; an edit drafts again only
-  the components it changed. Printed details are one line each: pipes with bends,
+  the components it changed and builds every new or rebuilt component at its place in
+  the feature tree. Printed details are one line each: pipes with bends,
   coils, round and 60-degree threads (or a cosmetic thread), brick and tile relief,
   striped multi-colour inlays and pockets shaped by the footprint of another part.
 - **Scripts for parts without a program.** A part built by hand, imported or grown
@@ -37,9 +38,12 @@ from the first draft to the final delivery.
   sheets. `edges()` finds edges by face loop, convexity or tangent chain; a fillet
   takes a radius at every vertex and is measured, and a fillet or chamfer that
   cannot be built names the largest size that can.
-- **Feature tree folders.** `group_features` puts the features of a detail into a
-  folder; `get_feature_status`, `delete_features` and `suppress_features` treat a
-  folder as a folder, and deleting one keeps its features. Suppress, reorder, roll
+- **Feature tree folders.** A shape program declares its folders and subfolders
+  (`model.folder('Body')`, `'Wheels/Front'`): create makes them and every edit keeps
+  them, so a detail stays in its folder however the program changes. In a part
+  without a program `group_features` puts the features of a detail into a folder;
+  `get_feature_status`, `delete_features` and `suppress_features` treat a folder as a
+  folder, and deleting one keeps its features. Suppress, reorder, roll
   back or move a sketch to another plane, each with a checkpoint, a body comparison
   and an undo call; `delete_features` refuses a cascade.
 - **Assemblies.** Assembly programs declare parts, ports and mates (each checked and
@@ -75,20 +79,16 @@ from the first draft to the final delivery.
   holds more than half the physical memory (4–24 GB) and at most one document is
   open.
 
-### New in 6.46.0rc60–rc65
+### New in 6.46.0rc66–rc67
 
-- **Assembly print by bodies.** Every body of every part is an object of the Bambu
-  Studio project, coloured and ruled by the program of its part. Options share plates,
-  replace bodies of other parts and print with the side they name down; shades of one
-  colour share a filament.
-- **Pockets and threads.** `asm.pocket` cuts the footprint of one part into another and
-  follows it when it moves; threads come with 60-degree flanks or as cosmetic threads.
-- **Faster edits.** Only the changed components are drafted again; the edit of a part
-  of 328 masonry extrudes went from 92 s to 29 s.
-- **Safer assemblies.** An edit that moves a bought part (a mesh) that no check
-  measures says so: `MESH_COMPONENT_UNCHECKED`.
-- **Truer mesh comparison.** `compare_mesh` reads touching bodies as one skin, so their
-  contacts no longer show as missing or extra edges.
+- **Folders from the program.** `model.folder('Body')` puts the components that follow
+  into a folder of the feature tree, `'Wheels/Front'` into a subfolder, and
+  `model.folder('Lamps', [lamp_l, lamp_r])` places listed components. `analyze` lists
+  the folders and warns when one area of the program is split (`FOLDER_SPLIT`).
+- **Edits that keep the tree.** A rebuilt or new component is built at its place,
+  inside its folder, not at the end of the tree: after any edit the tree and the bodies
+  are those of a fresh build of the same program. A component that moves to another
+  folder rebuilds nothing, and a folder made by hand no longer stops an edit.
 
 [Full release notes](CHANGELOG.md)
 
