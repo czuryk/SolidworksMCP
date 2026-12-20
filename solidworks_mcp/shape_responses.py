@@ -224,6 +224,14 @@ def compact_mutation(data):
                                                             'rules_without_faces', 'error') if report.get(key)}
     if data.get('colour_rules'):
         result['colour_rules'] = data['colour_rules']
+    # model.folder and in-place edits (6.46.0rc66): where the components were built, components moved in the program
+    # order (built again at their new place), and the folders kept, made and deleted.
+    if data.get('placement'):
+        result['placement'] = data['placement']
+    if data.get('moved_components'):
+        result['moved_components'] = data['moved_components']
+    if data.get('folders'):
+        result['folders'] = data['folders']
     if data.get('added_parameters'):
         result['added_parameters'] = data['added_parameters']
     if data.get('obsolete_features_removed'):
@@ -293,6 +301,13 @@ def compact_analysis(data):
                                         f'{len(nodes)}); get_model_context(components=[...]) for any other')
     if data.get('appearances'):
         result['appearance_rules'] = len(data['appearances'])
+    if (data.get('folders') or {}).get('pieces'):
+        # model.folder (6.46.0rc66): the folders of the tree in program order, with how many components each holds.
+        result['folders'] = [{'name': piece['name'], **({'parent': piece['parent']} if piece['parent'] else {}),
+                              'components': len(piece['components']),
+                              **({'first': piece['components'][0], 'last': piece['components'][-1]}
+                                 if piece['components'] else {})}
+                             for piece in data['folders']['pieces']][:64]
     for key in ('plan', 'changed_source_lines', 'patch_applied', 'parameters_applied', 'document', 'source_sha256',
                 'embedded_source_sha256', 'code_path', 'source_diff', 'changed_components', 'accepted_warnings',
                 'draft', 'component_count', 'max_components', 'remaining_components', 'expanded_complexity'):

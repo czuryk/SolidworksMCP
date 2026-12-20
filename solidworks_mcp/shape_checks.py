@@ -678,8 +678,9 @@ def program_warnings(program, drafted=None):
     Without a draft only the checks that do not need one run (tube bends, steep lofts, limits).
     """
     found = []
+    from .shape_folders import folder_warnings
     checks = [tube_bends, steep_lofts, expansion_warnings, lambda p: wide_masks(p, drafted), boundary_ripples,
-              lambda p: list(p.get('pattern_warnings') or [])]
+              lambda p: list(p.get('pattern_warnings') or []), folder_warnings]
     if drafted is not None:
         checks += [lambda p: contact_warnings(p, drafted), lambda p: patch_curvature(p, drafted),
                    lambda p: union_connectivity(p, drafted), lambda p: edge_feature_room(p, drafted),

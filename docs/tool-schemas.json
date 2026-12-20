@@ -1,5 +1,5 @@
 {
-  "server_version": "6.46.0rc65",
+  "server_version": "6.46.0rc67",
   "default_profile": [
     "get_model_context",
     "model_api_lookup",

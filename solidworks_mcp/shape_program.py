@@ -313,6 +313,12 @@ class ShapeProgram:
         # Half spaces (model.half_space, plane_cut): {name: {point, normal, slab, size, target}}. size None: compile()
         # sizes the slab by the box of what it cuts.
         self._half_spaces = {}
+        # Feature tree folders (model.folder, 6.46.0rc66): the folder path of the section a component was made in,
+        # and the lists of model.folder(name, components); not part of the hash: folders change no geometry.
+        self._folder = None
+        self.folder_placed = {}
+        self.folder_lists = []
+        self.folder_lines = {}
 
     def appearance(self, target, rgb, *, surface_kind=None, bbox=None, transparency=None):
         """Colour the faces a component made (and the components it consumed) after every build.
@@ -671,6 +677,33 @@ class ShapeProgram:
             rule['down'] = self._print_down(down)
         self.print_rules['options'].append(rule)
 
+    def folder(self, path, components=None):
+        """Folders of the FeatureManager tree (6.46.0rc66). model.folder('Body'): the components made after this line
+        go into the folder Body, until the next model.folder; model.folder('Wheels/Front'): the subfolder Front of
+        Wheels; model.folder(None) ends the folder. model.folder('Lamps', [lamp_l, 'LampR']): those components go into
+        Lamps wherever they are made (a list wins over a section). A component outside every folder follows the
+        components that use it when they share one folder. The tree follows the program: the components of a folder
+        that do not follow one another make pieces Name, Name (2) (FOLDER_SPLIT). Folders change no geometry, and an
+        edit that changes only them rebuilds nothing."""
+        from .shape_folders import parse_path
+        names = parse_path(path)
+        line = program_lines()[0]
+        for name in names or ():
+            self.folder_lines.setdefault(name, line)
+        if components is None:
+            self._folder = names
+            return None
+        if names is None:
+            raise ProgramError('INVALID_FOLDER', 'model.folder(None) takes no components: it ends the folder')
+        if not isinstance(components, Sequence) or isinstance(components, (str, bytes)):
+            raise ProgramError('INVALID_FOLDER', "components is a list of components or their names: "
+                               "model.folder('Lamps', [lamp_l, 'LampR'])")
+        listed = [item.name if isinstance(item, Component) else identifier(item) for item in components]
+        if not listed:
+            raise ProgramError('INVALID_FOLDER', 'model.folder with a list needs at least one component')
+        self.folder_lists.append((names, listed, line))
+        return None
+
     def accept_warning(self, code, *, component=None, min_gap_mm=None, warning_id=None, reason=None):
         """Accept a known, harmless warning: it leaves warnings and is listed in accepted_warnings.
 
@@ -744,6 +777,8 @@ class ShapeProgram:
         self._outputs[name] = output_of(kind, geometry)
         self.nodes.append({"id": name, "kind": kind, "geometry": geometry})
         self.lines[name] = program_lines()
+        if self._folder:
+            self.folder_placed[name] = self._folder
         return Component(name)
 
     def _axis_options(self, axis, origin, center_xz, *, signed=False):
@@ -2116,6 +2151,8 @@ class ShapeProgram:
                 self._locate(exc, node)
                 raise
         plane_cuts = self._size_half_spaces(resolved, body_counts) if self._half_spaces else []
+        from .shape_folders import plan_folders
+        folders = plan_folders(self.nodes, self.folder_placed, self.folder_lists, self.folder_lines)
         source_graph = encode({"parameters": self.parameters, "nodes": self.nodes})
         digest = hashlib.sha256(json.dumps(
             source_graph, sort_keys=True, allow_nan=False).encode()).hexdigest()
@@ -2149,7 +2186,9 @@ class ShapeProgram:
                 **({"recipes": [dict(item) for item in self.recipes]} if self.recipes else {}),
                 # R-01: every half space with its plane, size and targets, for PLANE_CUT_PARTIAL; not part of the hash
                 # (the sizes are in the slab nodes).
-                **({"plane_cuts": plane_cuts} if plane_cuts else {})}
+                **({"plane_cuts": plane_cuts} if plane_cuts else {}),
+                # Feature tree folders (model.folder, 6.46.0rc66); not part of the hash.
+                **({"folders": folders} if folders else {})}
 
     def _size_half_spaces(self, resolved, body_counts):
         """The slabs of half spaces without size cover their targets.

@@ -134,15 +134,15 @@ class PrintOptionTests(unittest.TestCase):
     def test_an_assembly_names_the_replaced_bodies_of_other_parts(self):
         rules = run_program(OPTIONS, None)['print']
         members = {'Door_AMS': ['Door_AMS'], 'Emblem_AMS': ['Emblem_AMS'], 'Arm_AMS_Red': ['Arm_AMS_Red']}
-        found, mapped = instance_rules('CY_AMS_Options-1', rules, members)
+        found, mapped = instance_rules('Options-1', rules, members)
         self.assertEqual([(item['plate'], item['replaces']) for item in found['options']],
-                         [('CY_AMS_Options-1 AMS', ['Door', 'Emblem']), ('CY_AMS_Options-1 AMS', ['Arm'])])
-        bodies = [{'name': name} for name in ('CY_Building-1:Door', 'CY_Building-1:Emblem', 'CY_Crane-1:Arm',
-                                              'CY_AMS_Options-1:Door_AMS', 'CY_AMS_Options-1:Emblem_AMS',
-                                              'CY_AMS_Options-1:Arm_AMS_Red')]
+                         [('Options-1 AMS', ['Door', 'Emblem']), ('Options-1 AMS', ['Arm'])])
+        bodies = [{'name': name} for name in ('Building-1:Door', 'Building-1:Emblem', 'Crane-1:Arm',
+                                              'Options-1:Door_AMS', 'Options-1:Emblem_AMS',
+                                              'Options-1:Arm_AMS_Red')]
         resolve_replaces(found, bodies)
         self.assertEqual([item['replaces'] for item in found['options']],
-                         [['CY_Building-1:Door', 'CY_Building-1:Emblem'], ['CY_Crane-1:Arm']])
+                         [['Building-1:Door', 'Building-1:Emblem'], ['Crane-1:Arm']])
         # Two instances of a body name: the name stays as given.
         resolve_replaces(found := {'options': [{'replaces': ['Door']}]},
                          [{'name': 'a-1:Door'}, {'name': 'a-2:Door'}])

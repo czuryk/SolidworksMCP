@@ -516,7 +516,8 @@ class ServerSurface(unittest.TestCase):
     def test_cheatsheet_is_small(self):
         from solidworks_mcp.automation.shape_service import cheatsheet
         # 6.46.0rc58: the specialised constructors (pipe, helix, ...) are named in one line, without arguments.
-        self.assertLess(len(json.dumps(cheatsheet())), 3700)
+        # 6.46.0rc66: model.folder joined that line (3700 bytes then).
+        self.assertLess(len(json.dumps(cheatsheet())), 3750)
 
 
 class CompactAnswers(unittest.TestCase):

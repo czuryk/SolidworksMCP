@@ -21,7 +21,8 @@ def prepare_reconcile(record,program):
     dims.update({k:f'D{i+1}@{block}' for i,k in enumerate(added)})
     before=plan_recipes(record['program'],dims);after=plan_recipes(program,dims)
     # Native slots are rebuilt rather than resized in place; that needs the ownership map of compiler v3.
-    plan=reconcile_plan(before,after,rebuild_native_shapes=bool(native.get('ownership') and native.get('feature_inventory')))
+    mapped=bool(native.get('ownership') and native.get('feature_inventory'))
+    plan=reconcile_plan(before,after,rebuild_native_shapes=mapped,keep_order=mapped)
     plan.update(added_parameters=added,parameter_block=block)
     if plan['remove'] or plan['build'] or added:
         if not native.get('ownership') or not native.get('feature_inventory'):
@@ -67,12 +68,16 @@ def reconcile_native(automation,doc,record,program,timer=None):
     # for faces).
     has_booleans=program_has_booleans(native['components'],program)
     phase(timer,'validation')
-    current=feature_inventory(automation,doc)
-    if current!=native['feature_inventory']:
+    # Folders and their end tags hold no geometry: a folder made by hand or by model.folder does not stop the edit
+    # (6.46.0rc66).
+    from .shape_folders import InPlaceBuild,tree_inventory
+    current=tree_inventory(feature_inventory(automation,doc))
+    expected=tree_inventory(native['feature_inventory'])
+    if current!=expected:
         raise ProgramError('EXTERNAL_FEATURE_CHANGE',
             'Feature inventory changed outside the embedded program; automatic topology rebase is unavailable',
-            added=sorted(current.keys()-native['feature_inventory'].keys()),
-            removed=sorted(native['feature_inventory'].keys()-current.keys()))
+            added=sorted(current.keys()-expected.keys()),
+            removed=sorted(expected.keys()-current.keys()))
     # Validate definitions before deletion. Do not silently discard external edits.
     from .shape_ellipsoid import validate_guided_profiles
     validate_guided_profiles(automation,doc,native['components'])
@@ -182,7 +187,15 @@ def reconcile_native(automation,doc,record,program,timer=None):
     compiler.program=program
     compiler.progress_phase='native_update'
     building=[spec for spec in after if spec['id'] in plan['build']]
-    for index in range(len(building)):compiler.build_counted(building,index,len(building))
+    # Each component goes where a fresh create puts it: right after the component before it in the program
+    # (6.46.0rc66); the bar returns to the end before finish().
+    placer=InPlaceBuild(automation,doc,compiler,program,[spec['id'] for spec in after])
+    placer.start()
+    for index in range(len(building)):
+        placer.before(building[index])
+        compiler.build_counted(building,index,len(building))
+        placer.after(building[index])
+    placer.finish()
     updated=compiler.finish(program,after,timer=timer)
     for key in ('document','program_hash'):updated[key]=native.get(key)
     record['native']=updated
@@ -197,5 +210,7 @@ def reconcile_native(automation,doc,record,program,timer=None):
             'preserved_components':plan['preserve'],'rebuilt_components':plan['build'],
             'removed_components':plan['deleted'],'added_components':plan['added'],
             'added_parameters':plan['added_parameters'],
+            **({'moved_components':plan['moved']} if plan.get('moved') else {}),
+            'placement':placer.summary(),
             'obsolete_features_removed':sorted(removed_features|removed_support),
             'edit_strategy':'dependency_reconcile'}

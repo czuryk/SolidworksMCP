@@ -17,7 +17,14 @@ def edit_compatibility(automation, doc, record, check=False):
         result.update(status='MAPPING_UNAVAILABLE')
         return result
     try:
-        actual = feature_inventory(automation, doc)
+        # Folders hold no geometry and do not block an edit (6.46.0rc66): they are compared apart.
+        from .shape_folders import tree_inventory
+        full = feature_inventory(automation, doc)
+        folders = sorted(set(k for k, v in full.items() if v == 'FtrFolder') ^
+                         set(k for k, v in expected.items() if v == 'FtrFolder'))
+        actual, expected = tree_inventory(full), tree_inventory(expected)
+        if folders:
+            result['folders_changed'] = folders[:24]
         added = {k:v for k,v in actual.items() if k not in expected}
         removed = {k:v for k,v in expected.items() if k not in actual}
         changed = {k:{'expected':expected[k], 'actual':actual[k]}

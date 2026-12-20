@@ -44,7 +44,8 @@ def acceptance(path):
         expected_revision=sw.get_model_context()['data']['revision'],observe=False)
     assert not r['success'] and r['data']['error']['document_restored'],r
     assert path.read_bytes()==before
-    assert sw.observe_model(str(path.parent/'reconcile_views'))['success']
+    # observe_model names its part and revision since 6.4x (OBSERVATION_TARGET_REQUIRED without them).
+    assert sw.observe_model(str(path.parent/'reconcile_views'),document_path=str(path),expected_revision='current')['success']
     return {'status':'NATIVE_DEPENDENCY_RECONCILE_PASS','stages':stages,'reopen_verified':True,
             'failed_replacement_rolled_back':True,'preserved_witness_ref':witness,
             'rollback_sha256':hashlib.sha256(before).hexdigest()}

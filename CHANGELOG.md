@@ -2,6 +2,32 @@
 
 [Project overview](README.md) · [Current tool reference](docs/tools.md)
 
+## 6.46.0rc66–rc67: feature tree folders from the program, edits that keep the tree
+
+- `model.folder('Body')` puts the components made after it into the folder Body of
+  the FeatureManager tree until the next `model.folder`; `'Wheels/Front'` is a
+  subfolder, `model.folder(None)` ends it, and `model.folder('Lamps', [lamp_l,
+  'LampR'])` places listed components wherever they are made. A plane or outline no
+  folder names follows the components that use it. Folders change no geometry and no
+  program hash. `analyze` lists the folders; a folder whose components do not follow
+  one another in the program becomes pieces `Name`, `Name (2)` (`FOLDER_SPLIT`, with
+  the line), and a folder named like a component is refused (`FOLDER_NAME_TAKEN`).
+- `create` makes a folder around the features of each folder's components. After
+  every create and edit the folders follow the program without moving a feature: a
+  program folder that does not hold exactly its components is deleted (its features
+  stay) and made again (`folders: {kept, made, deleted}`), also around subfolders
+  that stay.
+- A topological edit builds every new or rebuilt component where a fresh create puts
+  it: right after the component before it in the program, inside its folder
+  (`placement`), and a component moved in the program order is built again at its
+  new place (`moved_components`; `analyze` with a patch names it in `would_move`). A
+  component that is built again keeps its name, type, place, folder, body name and
+  colour. A tree that earlier edits left out of program order keeps building at the
+  end (`placement: end_of_tree`); `create` with `replace=true` restores it.
+  `SOLIDWORKS_MCP_BUILD_IN_PLACE=off` builds at the end as before.
+- A folder made by hand no longer stops an edit: folders are left out of the
+  `EXTERNAL_FEATURE_CHANGE` check.
+
 ## 6.46.0rc60–rc65: assembly print by bodies, pockets and 60-degree threads, faster edits
 
 - Print projects: an assembly prints body by body. Every body of every component

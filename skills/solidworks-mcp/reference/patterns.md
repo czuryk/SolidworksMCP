@@ -528,6 +528,7 @@ answer = group_features(made, 'Fog lamp L')   # the folder of the detail, made o
 - Tidying a tree you did not build: save the part, read it once (`feature_index()` in a script with `post=[]`),
   show the user a map of folders over runs of features that already follow one another, then make them in one
   script with `checkpoint=true` and stop at the first answer with `moved`.
-- A part with a shape program: a folder made by hand blocks its next topology edit (`EXTERNAL_FEATURE_CHANGE`,
-  added: the folder and its end tag). Undo it at once: the `undo` call of the `expert_tools` answer, or
-  `restore_checkpoint` of the script's checkpoint.
+- A part with a shape program: its folders come from the program (`model.folder`, topic `folders`), and every
+  create and edit makes them again from it. Since 6.46.0rc66 a folder made by hand no longer blocks an edit, but
+  the next edit deletes a hand folder that has the name of a program folder and holds other features; put the
+  folder into the program instead.

@@ -58,7 +58,8 @@ def acceptance(path):
     sw.app.CloseDoc(sw._get_doc_title(doc));assert sw.open_document(str(path))['success']
     doc=sw.app.ActiveDoc;assert doc.ForceRebuild3(False);verify(sw,doc,read_record(doc))
     assert sw.save_document(str(path))['success']
-    observed=sw.observe_model(str(path.parent/'surface_views'),views=['front','right','isometric'],width=850)
+    observed=sw.observe_model(str(path.parent/'surface_views'),document_path=str(path),expected_revision='current',
+                              views=['front','right','isometric'],width=850)
     assert observed['success'],observed
     return {'status':'NATIVE_SURFACE_PATCH_PASS','native_clearances':gaps,'host_volumes':volumes,
             'definition_edit':changed,'removed':removed,'appended':appended,

@@ -63,7 +63,13 @@ class NativeCompiler:
         self.require(bool(self.standard_plane(which).Select2(False, 0)), 'Cannot select the ' + which + ' plane')
 
     def last_feature(self):
-        feature = com_get(self.doc, "FeatureByPositionReverse", 0, default=None)
+        if getattr(self, 'inserting', False):
+            # An edit builds in place (6.46.0rc66): with the rollback bar moved FeatureByPositionReverse(0) is the end
+            # of the tree, GetLastFeatureAdded the feature just made.
+            extension = typed(typed(self.doc, 'IModelDoc2').Extension, 'IModelDocExtension')
+            feature = com_get(extension, 'GetLastFeatureAdded', default=None)
+        else:
+            feature = com_get(self.doc, "FeatureByPositionReverse", 0, default=None)
         self.require(feature is not None, "No native feature was returned")
         return feature
 

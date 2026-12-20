@@ -10,7 +10,7 @@ The deterministic unit and regression suite runs without SOLIDWORKS: COM is repl
 python -m unittest discover -s tests -p "test_*.py"
 ```
 
-The 6.46.0rc65 snapshot passed all **2,369** unit and regression tests on December 20, 2026.
+The 6.46.0rc67 snapshot passed all **2,395** unit and regression tests on December 20, 2026.
 
 To check the documentation against the server without CAD:
 

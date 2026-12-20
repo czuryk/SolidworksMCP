@@ -58,7 +58,8 @@ def acceptance(path):
         assert len(sw._get_solid_bodies(doc))==2
         states.append({'H':h,'volume':volume()})
     assert sw.save_document(str(path))['success']
-    observed=sw.observe_model(str(path.parent/'surface_ops_views'),views=['isometric'],width=800)
+    observed=sw.observe_model(str(path.parent/'surface_ops_views'),document_path=str(path),expected_revision='current',
+                              views=['isometric'],width=800)
     assert observed['success'],observed
     return {'status':'NATIVE_SURFACE_BOOLEAN_PASS','cylinder_volume':base_volume,
             'cut_volume':cut_volume,'emboss_volume':emboss_volume,'emboss_edit':raised,

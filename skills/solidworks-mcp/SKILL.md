@@ -213,11 +213,16 @@ that say what each feature is.
   changes (about 6 s on a 1500-feature part, no rebuild); the next script of the same detail adds to that folder
   while it ends the tree. A later fix of a detail gets a folder of its own at the end (`Fog lamp L fix`): never
   move features up into an older folder.
-- Part with a shape program: never add folders to it, rename or reorder its features by hand. A folder changes
-  the feature inventory, and the next edit that adds or removes a component fails with `EXTERNAL_FEATURE_CHANGE`;
-  `revert` and a new `create` drop it anyway. The program is the structure: keep the nodes of one area together,
-  combines and mirrors at the end of their area (joins of several areas at the end of the program), and name
-  nodes area first (`Head_Visor`, `ArmL_Upper`).
+- Part with a shape program: the program declares the folders, one per area, named for what the area is
+  (`Body`, `Wheels`, `Chassis`; a subfolder `Wheels/Front`): `model.folder('Body')` before the nodes of the area,
+  `model.folder(None)` before nodes that belong to no area (topic `folders`). The tree follows the program order:
+  keep the nodes of one area together, combines and mirrors at the end of their area (joins of several areas at
+  the end of the program), or the area becomes `Body`, `Body (2)` (`FOLDER_SPLIT`). Name nodes area first
+  (`Head_Visor`, `ArmL_Upper`); a folder name is never a node name. Edits keep the tree as a fresh `create` makes
+  it: a rebuilt or new node is built at its place inside its folder, a folder change rebuilds nothing. Never
+  rename, move or fold its features by hand: change the program. A part an edit before 6.46.0rc66 changed may be
+  out of program order (`placement: end_of_tree`, `FOLDER_NOT_CONTIGUOUS`): one `create` with `replace=true` over it
+  restores the order and makes the folders.
 - Assembly: name every mate (`name=`), declare the components of one unit together, and make a unit with parts
   of its own a subassembly.
 - A part of under about 20 features needs no folders. When `group_features` refuses (`NO_FOLDER`,

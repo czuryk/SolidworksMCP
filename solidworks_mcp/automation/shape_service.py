@@ -93,6 +93,7 @@ API = {
         "model.loft": "loft(name, sections, *, axis='Z', origin=(0, 0, 0), spans='linear') -> component; polygon sections [{'at': height, 'points': [(a, b), ...]}, ...] with the same number of points, vertex k of every section joined to vertex k of the next; (a, b) are the cross directions of the axis (Z: X, Y; Y: X, Z; X: Y, Z) relative to origin; spans='linear' ruled spans (a tapering duct), 'smooth' one smooth loft",
         "model.half_space": "half_space(name, point, normal, *, size=None) -> component; a slab on the side of the plane through point that the constant normal points to; combine it as a difference to cut by the plane (one prism and one placement natively, parametric point). size=None (default): the slab covers its targets (the other inputs of the combines that take it, else every body): 2 x the distance from point to the farthest corner of their drafted box + 10 mm, written into the slab. A number: a size x size square around point, size deep (analyze warns PLANE_CUT_PARTIAL when a body reaches past it)",
         "model.plane_cut": "plane_cut(name, component, point, normal, *, size=None) -> component; component minus half_space(name + '_Cut', point, normal): cut a body by an inclined plane without a helper. size=None (default) covers the whole component on the cut side; a number is a square of that size around point, and analyze warns PLANE_CUT_PARTIAL (remaining_mm3, needed_size_mm) when the component reaches past it",
+        "model.folder": "folder(path, components=None); folders of the FeatureManager tree: model.folder('Body') puts the components made after it into the folder Body until the next model.folder, 'Wheels/Front' is a subfolder, model.folder(None) ends the folder; model.folder('Lamps', [lamp_l, 'LampR']) puts the listed components into Lamps wherever they are made. Planes and outlines no folder names follow the components that use them. The tree follows the program: the components of a folder that do not follow one another make pieces Name, Name (2) (FOLDER_SPLIT). A folder name is not the name of a component (FOLDER_NAME_TAKEN). Folders change no geometry and no hash: an edit that only changes them rebuilds nothing; topic folders",
         "model.accept_warning": "accept_warning(code, *, component=None, min_gap_mm=None, warning_id=None, reason=None); a known harmless warning leaves warnings (listed in accepted_warnings), e.g. model.accept_warning('NEAR_COINCIDENT_CUT', component='SillGroove', min_gap_mm=0.1)",
         "model.tube": "tube(name, points, radius) -> component with start/end; points are (x,y,z); two points give an analytic cylinder (1 cylindrical face, 2 planar ends), more points a swept tube",
         "model.pipe": "pipe(name, points, radius, bend_radius) -> a tube along straight runs through points with every corner a tangent arc of bend_radius (one sweep; BEND_RADIUS_TOO_SMALL, PIPE_BEND_TOO_LONG); path_point/path_tangent as for a tube",
@@ -512,6 +513,29 @@ API['mesh_reference'] += (
     "compare_reference(source='native') take the visible solid bodies, as the native views and rays do; a body "
     'named in bodies counts even when hidden, and hidden_bodies_left_out names the hidden ones an answer left out. '
     'A zone {body: name} may name a hidden body (its box from its own tessellation).')
+API['folders'] = (
+    'Folders of the feature tree (6.46.0rc66). model.folder(\'Body\') puts the components made after it into the '
+    'folder Body until the next model.folder; \'Wheels/Front\' is a subfolder of Wheels; model.folder(None) ends it; '
+    'model.folder(\'Lamps\', [lamp_l, \'LampR\']) puts listed components into a folder wherever they are made, and '
+    'a list wins over a section. A plane or outline no folder names follows the components that use it when they '
+    'share one folder. create makes a folder around the features of each folder\'s components; analyze lists the '
+    'folders (name, parent, components, first, last). The tree follows the program order: components of one folder '
+    'that do not follow one another make several folders Name, Name (2) (FOLDER_SPLIT names the folder and the line), '
+    'so keep each area of the program together. Edits keep the tree as a fresh create makes it: a topological edit '
+    'builds every new or rebuilt component right after the component before it in the program, inside its folder '
+    '(placement: in_place, with its rollbacks and the time the rebuild of the following features took), a '
+    'component moved in the program order is built again at its new place (moved_components), and folders follow '
+    'the program after every create and edit without moving a feature: a program folder that does not hold exactly '
+    'its components is deleted (its features stay) and made again around them (folders: kept, made, deleted). A '
+    'definition edit (sizes, positions) keeps every feature and its folder. A component that is built again keeps '
+    'its name, type, place, folder, body name and colour; only its internal SolidWorks id is new, which matters '
+    'only for references picked by hand on its faces (a mate in an assembly, a drawing dimension). Building in place '
+    'rebuilds the features after the place: on a part of 400 features a new component after the first one took 73 s '
+    'instead of 65 s at the end of the tree. A part an edit of 6.46.0rc65 or earlier changed may not be in program '
+    'order: its edits build at the end (placement: end_of_tree with the reason) and folders that would take foreign '
+    'features in are left out (FOLDER_NOT_CONTIGUOUS): create with replace=true over the part builds it in program '
+    'order with its folders. A folder made by hand no longer stops an edit (folders are left out of the '
+    'EXTERNAL_FEATURE_CHANGE check). SOLIDWORKS_MCP_BUILD_IN_PLACE=off builds at the end of the tree as before.')
 API['appearance'] = (
     'Colours are not geometry: changing them rebuilds nothing and leaves the program hash. In the program, '
     'model.appearance(target, rgb, surface_kind=None, bbox=None, transparency=None) colours the faces a component '
@@ -1662,6 +1686,8 @@ def edited_program(record, code, patch, parameters, current_values):
 def edit_plan(reconcile):
     return {'would_rebuild': [n for n in reconcile['build'] if n not in reconcile['added']],
             'would_add': reconcile['added'], 'would_remove': reconcile['deleted'],
+            # 6.46.0rc66: components moved in the program order are built again at their new place.
+            **({'would_move': reconcile['moved']} if reconcile.get('moved') else {}),
             'preserved_count': len(reconcile['preserve']),
             'added_parameters': reconcile['added_parameters'],
             'edit_strategy': ('dependency_reconcile' if reconcile['remove'] or reconcile['build'] or
@@ -1672,7 +1698,7 @@ CHEATSHEET_ARGUMENTS = 90     # characters of the argument list of one construct
 
 
 # Specialised constructors (6.46.0rc58) named in the cheatsheet without their arguments: it stays near 3.5 KB.
-CHEATSHEET_NAMES_ONLY = ('pipe', 'helix', 'thread', 'relief', 'pattern_inlay', 'footprint')
+CHEATSHEET_NAMES_ONLY = ('pipe', 'helix', 'thread', 'relief', 'pattern_inlay', 'footprint', 'folder')
 
 
 def cheatsheet():
@@ -2556,6 +2582,11 @@ class ShapeProgramOperations:
                     native = compiler.compile(program, timer=timer)
                     native['document']=str(path)
                     native['program_hash']=program['program_hash']
+                    if program.get('folders'):
+                        # model.folder (6.46.0rc66): folders around the features of their components; moves nothing.
+                        phase(timer, 'folders')
+                        from .shape_folders import sync_folders
+                        execution['folders'] = sync_folders(self, doc, program, native)
                     record={'schema_version':2,'model_id':uuid.uuid4().hex,'revision':uuid.uuid4().hex,
                             'program':program,'native':native,'source':code}
                     phase(timer, 'record')
@@ -2635,6 +2666,7 @@ class ShapeProgramOperations:
                                       **({'memory': memory} if memory else {}),
                                       **({'appearance': execution['appearance']}
                                          if execution.get('appearance') else {}),
+                                      **({'folders': execution['folders']} if execution.get('folders') else {}),
                                       # H-10: the part this create replaced (mode=revert puts it back).
                                       **({'replaced': execution['replaced']} if execution.get('replaced') else {}),
                                       "images": frames, "warnings": warnings,
@@ -2891,6 +2923,11 @@ class ShapeProgramOperations:
                     edits=update_native(self,doc,working,program,timer=timer,changed=set(updated))
                 if Path(self._get_doc_path(self.app.ActiveDoc)).resolve()!=path.resolve():
                     raise ProgramError('DOCUMENT_CHANGED','Active document changed during edit')
+                if program.get('folders') or working['native'].get('folders'):
+                    # model.folder (6.46.0rc66): the folders follow the program; no feature moves.
+                    timer.start('folders')
+                    from .shape_folders import sync_folders
+                    execution['folders']=sync_folders(self,doc,program,working['native'])
                 timer.start('record')
                 working.update(program=program,source=code,revision=uuid.uuid4().hex)
                 working['native']['program_hash']=program['program_hash']
@@ -3027,6 +3064,7 @@ class ShapeProgramOperations:
             **({'memory':memory} if memory else {}),
             **({'appearance':execution['appearance']} if (execution or {}).get('appearance') else {}),
             **({'colour_rules':execution['colour_rules']} if (execution or {}).get('colour_rules') else {}),
+            **({'folders':execution['folders']} if (execution or {}).get('folders') else {}),
             'history_depth':len(history_entries(path)),
             'timings_ms':timings,'validation':validation_used,
             **({'overhead':overhead} if overhead else {}),

@@ -34,13 +34,17 @@ def native_shape_values(spec):
             for sketch in spec.get('sketches') or [] if any(key in sketch for key in NATIVE_SHAPE_KEYS)]
 
 
-def reconcile_plan(old_specs,new_specs,rebuild_native_shapes=False):
+def reconcile_plan(old_specs,new_specs,rebuild_native_shapes=False,keep_order=False):
     """Components to remove, build and preserve when the program changes from old to new specs.
 
     rebuild_native_shapes: a rounded_prism drawn as a native slot or circle (corner radius half
     the smaller side) is rebuilt when its sizes change instead of being updated in place. An
     in-place update of such a slot ended in ICE (ProfileFeature code 51) on SW2026 while a
     create of the same component built.
+
+    keep_order (6.46.0rc66, parts with an ownership map): a component whose place in the program order
+    changed (outside a longest common subsequence of the two orders) is built again, at its new place:
+    an edit builds in place, so the tree keeps the program order and its folders.
     """
     old={s['id']:s for s in old_specs};new={s['id']:s for s in new_specs}
     old_top={s['id']:s for s in topology(old_specs)}
@@ -48,6 +52,11 @@ def reconcile_plan(old_specs,new_specs,rebuild_native_shapes=False):
     changed=set(old)^set(new)
     changed.update(k for k in old.keys() & new.keys()
                    if json.dumps(old_top[k],sort_keys=True)!=json.dumps(new_top[k],sort_keys=True))
+    moved=set()
+    if keep_order:
+        from .shape_folders import order_moves
+        moved=order_moves([s['id'] for s in old_specs],[s['id'] for s in new_specs])
+        changed.update(moved)
     if rebuild_native_shapes:
         changed.update(k for k in old.keys() & new.keys()
                        if native_shape_values(old[k]) and
@@ -65,4 +74,5 @@ def reconcile_plan(old_specs,new_specs,rebuild_native_shapes=False):
             'build':[s['id'] for s in new_specs if s['id'] in changed],
             'preserve':[s['id'] for s in new_specs if s['id'] not in changed],
             'deleted':[s['id'] for s in old_specs if s['id'] not in new],
-            'added':[s['id'] for s in new_specs if s['id'] not in old]}
+            'added':[s['id'] for s in new_specs if s['id'] not in old],
+            **({'moved':[s['id'] for s in new_specs if s['id'] in moved]} if moved else {})}
