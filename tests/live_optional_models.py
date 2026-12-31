@@ -72,7 +72,8 @@ async def acceptance(output):
                            'output_path': str(document), 'observe': False})
                 context = await call('get_model_context', {})
                 facts = await call('inspect_model', {'document_path': str(document),
-                    'expected_revision': context['revision'], 'precision': 'delivery'})
+                    'expected_revision': context['revision'], 'precision': 'delivery',
+                    'bodies': ['Pedestal'], 'verbose': True})
                 report['native_inspection'] = facts
                 assert len(facts['bodies']) == 1, facts
                 body = facts['bodies'][0]
