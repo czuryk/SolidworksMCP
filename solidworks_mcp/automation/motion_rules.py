@@ -45,9 +45,13 @@ def turn_matrix(direction, degrees):
             [z * x * (1 - c) - y * s, z * y * (1 - c) + x * s, c + z * z * (1 - c)]]
 
 
-def motion_array(kind, point, direction, position):
+def motion_array(kind, point, direction, position, lead=0.):
     """16 numbers (ArrayData) of a joint position: a turn of position degrees about the line through point (mm)
-    along direction, or a slide of position mm along direction."""
+    along direction, a slide of position mm along direction, or a screw: a turn of
+    position degrees that rises lead mm along direction every full turn."""
+    if kind == 'screw':
+        return compose(motion_array('slide', point, direction, lead * position / 360.),
+                       motion_array('turn', point, direction, position))
     if kind == 'slide':
         d = unit(direction)
         return [1., 0., 0., 0., 1., 0., 0., 0., 1.] + [v * position / 1000. for v in d] + [1., 0., 0., 0.]
@@ -90,17 +94,18 @@ def positions_of(angles=None, travel=None):
     return ('turn' if angles is not None else 'slide'), values
 
 
-def contact(found, min_clearance):
+def contact(found, min_clearance, touch_ok=False):
     """Whether a measured position touches: an overlap, faces that touch (a moving part that rubs is no free
-    motion), or a clearance below the minimum (within SLACK_MM)."""
+    motion; touch_ok: it may, as a lid pushed into its box does), or a clearance below the minimum (within SLACK_MM)."""
     if (found.get('overlap_mm3') or 0.) > VOLUME_EPS_MM3:
         return True
     clearance = found.get('clearance_mm')
-    return clearance is not None and (clearance <= TOUCH_MM or clearance + SLACK_MM < min_clearance)
+    return clearance is not None and ((clearance <= TOUCH_MM and not touch_ok) or
+                                      clearance + SLACK_MM < min_clearance)
 
 
 def sweep(positions, measure, min_clearance=0., bisections=BISECTIONS, progress=None, deadline=None,
-          start_check=False):
+          start_check=False, stop=None, touch_ok=False):
     """Measure every position (measure(position) -> {overlap_mm3, clearance_mm, pairs, nearest {a, b}: the pair of
     the least clearance}); the first position that touches is narrowed down by bisection against the position before
     it. Answers {passed, margin_mm (the least clearance before the first contact), closest {position, clearance_mm,
@@ -112,6 +117,12 @@ def sweep(positions, measure, min_clearance=0., bisections=BISECTIONS, progress=
     stops the sweep before a position it has not reached: partial true, not_measured {count, from, to}, passed false.
     start_check: the pose as built (position 0) is measured first, and bodies that overlap there abort the sweep
     (aborted: start_in_contact): a broken pose had every position of a flipper in contact for 546 s.
+    stop() -> a reason (BUDGET, CANCELLED) or None is asked before every position in place of deadline.
+
+    A pair that could not be measured ({a, b, unknown: true, errors} among the pairs of a position) is in unknown
+    with its position (one that repeats once, with their runs), and the sweep is not passed (reason UNMEASURED): the
+    numbers beside it stand for the other pairs.
+    A clearance of null says that there was nothing to measure (margin_reason NOTHING_TO_MEASURE).
     """
     positions = [float(position) for position in positions]
     if start_check:
@@ -125,9 +136,11 @@ def sweep(positions, measure, min_clearance=0., bisections=BISECTIONS, progress=
                     'contacts': _contacts([row], [0]), 'aborted': 'start_in_contact',
                     'not_measured': span(positions) if positions else None, 'positions': [row]}
     rows, touched, first, previous, margin, closest = [], [], None, None, None, None
-    stopped = None
+    stopped, reason = None, None
     for index, position in enumerate(positions):
-        if deadline is not None and time.monotonic() > deadline:
+        reason = stop() if stop is not None else (
+            'BUDGET' if deadline is not None and time.monotonic() > deadline else None)
+        if reason:
             stopped = positions[index:]
             break
         found = measure(position)
@@ -140,7 +153,7 @@ def sweep(positions, measure, min_clearance=0., bisections=BISECTIONS, progress=
         if found.get('pairs'):
             row['pairs'] = found['pairs']
         rows.append(row)
-        touching = contact(found, min_clearance)
+        touching = contact(found, min_clearance, touch_ok)
         if touching:
             touched.append(len(rows) - 1)
         if touching and first is None:
@@ -150,7 +163,7 @@ def sweep(positions, measure, min_clearance=0., bisections=BISECTIONS, progress=
                 for _ in range(bisections):
                     middle = (low + high) / 2.
                     trial = measure(middle)
-                    if contact(trial, min_clearance):
+                    if contact(trial, min_clearance, touch_ok):
                         high, best = middle, trial
                     else:
                         low = middle
@@ -161,32 +174,65 @@ def sweep(positions, measure, min_clearance=0., bisections=BISECTIONS, progress=
             closest = {'position': row['position'], 'clearance_mm': _round(clearance),
                        **{key: value for key, value in (found.get('nearest') or {}).items() if key in ('a', 'b')}}
         previous = position
-    answer = {'passed': first is None and not stopped, 'margin_mm': _round(margin), 'closest': closest,
-              'first_contact': first, 'contacts': _contacts(rows, touched) if touched else None, 'positions': rows}
+    unknown = _unmeasured(rows)
+    answer = {'passed': first is None and not stopped and not unknown, 'margin_mm': _round(margin), 'closest': closest,
+              'first_contact': first, 'contacts': _contacts(rows, touched) if touched else None}
+    if margin is None and first is None and rows and not unknown:
+        answer['margin_reason'] = 'NOTHING_TO_MEASURE'
+    if unknown:
+        answer.update(unknown=unknown[:24], unknown_count=sum(entry.get('positions', 1) for entry in unknown),
+                      reason='UNMEASURED')
+        if any(entry.get('method') == 'mesh' and entry.get('positions') == len(rows) for entry in unknown):
+            answer['unknown_note'] = RESTING
     if stopped:
-        answer.update(partial=True, not_measured=span(stopped), reason='BUDGET')
-    return answer
+        answer.update(partial=True, not_measured=span(stopped), reason=reason)
+    return {**answer, 'positions': rows}
+
+
+RESTING = ('a pair that is unknown at every position lies on an open mesh: when it rests there, leave it out with '
+           'ignore=[[a, b]]')
+
+
+def _unmeasured(rows):
+    """The pairs that could not be measured, each once: {position (the first), a, b, errors, method}, and of several
+    positions their number and runs [[from, to]]."""
+    found = {}
+    for index, row in enumerate(rows):
+        for pair in row.get('pairs') or []:
+            if pair.get('unknown'):
+                key = (pair['a'], pair['b'], tuple(pair.get('errors') or ()))
+                found.setdefault(key, (pair, []))[1].append(index)
+    return [{'position': rows[at[0]]['position'],
+             **{key: pair[key] for key in ('a', 'b', 'errors', 'method') if key in pair},
+             **({'positions': len(at), 'runs': _runs(rows, at)} if len(at) > 1 else {})} for pair, at in found.values()]
+
+
+def _runs(rows, indices):
+    """[[from, to]] of positions one after the other among the rows of indices."""
+    runs = []
+    for index in indices:
+        if runs and runs[-1][2] == index - 1:
+            runs[-1][1:] = [rows[index]['position'], index]
+        else:
+            runs.append([rows[index]['position'], rows[index]['position'], index])
+    return [run[:2] for run in runs]
 
 
 def _contacts(rows, touched):
     """{count, runs [[from, to]], pairs} of the rows (indices) that touch: a run is positions that touch one after
     the other; each pair answers its largest overlap, or its least clearance where it never overlaps."""
-    runs = []
-    for index in touched:
-        if runs and runs[-1][2] == index - 1:
-            runs[-1][1:] = [rows[index]['position'], index]
-        else:
-            runs.append([rows[index]['position'], rows[index]['position'], index])
     worst = {}
     for index in touched:
         for pair in rows[index].get('pairs') or []:
+            if pair.get('unknown') and pair.get('overlap_mm3') is None and pair.get('clearance_mm') is None:
+                continue                    # a pair that could not be measured is in unknown
             entry = worst.setdefault((pair['a'], pair['b']), {'a': pair['a'], 'b': pair['b']})
             if pair.get('overlap_mm3') is not None:
                 entry.pop('clearance_mm', None)
                 entry['overlap_mm3'] = max(entry.get('overlap_mm3', 0.), pair['overlap_mm3'])
             elif pair.get('clearance_mm') is not None and 'overlap_mm3' not in entry:
                 entry['clearance_mm'] = min(entry.get('clearance_mm', math.inf), pair['clearance_mm'])
-    return {'count': len(touched), 'runs': [run[:2] for run in runs], 'pairs': list(worst.values())}
+    return {'count': len(touched), 'runs': _runs(rows, touched), 'pairs': list(worst.values())}
 
 
 def span(positions):

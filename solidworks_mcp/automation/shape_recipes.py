@@ -11,9 +11,9 @@ from __future__ import annotations
 
 from ..shape_freeform import check_projection, norm, sub
 from ..shape_program import ProgramError
-from ..shape_recipes import groove_projection_plan
+from ..shape_recipes import groove_projection_plan, start_direction
 from .com_utils import com_get, create_select_data, resolve_solidworks_constant, typed
-from .shape_freeform import _spline_sketch, live_body, mass, project_on_body
+from .shape_freeform import _entities_off, _spline_sketch, live_body, mass, project_on_body
 from .shape_parametric import persist
 
 SWEEP_CUT = 'swFmSweepCut'
@@ -58,8 +58,60 @@ def sweep_cut(c, sketch_feature, body, diameter_mm):
     return typed(feature, 'IFeature')
 
 
+def outward_at(c, body, points, direction):
+    """The outward direction of the body at every point: against the given direction, else the normal of the nearest
+    face."""
+    if direction is not None:
+        return [tuple(-v for v in direction)] * len(points)
+    from .surface_checks import curvature
+    faces = [typed(face, 'IFace2') for face in com_get(body, 'GetFaces') or []]
+    result = []
+    for point in points:
+        near = None
+        for face in faces:
+            q = face.GetClosestPointOn(*[v / 1000. for v in point])
+            if q is not None:
+                gap = norm(sub(tuple(v * 1000. for v in q[:3]), point))
+                if near is None or gap < near[0]:
+                    near = (gap, face)
+        c.require(near is not None, 'No face of the host lies under the groove', 'GROOVE_NATIVE_FAILED')
+        result.append(tuple(curvature(near[1], point)['normal']))
+    return result
+
+
+def section_cut(c, label, sketch_feature, body, points, outward, plan):
+    """One sweep cut of a V or a square slot along the sketch, scoped to body; the feature or None. The section is
+    sketched across the path at its start (6.46.0rc68)."""
+    from . import sweep_checked
+    from ..shape_recipes import section_corners
+    along = start_direction(points)
+    corners = section_corners(plan, points[0], along, outward)
+    plane = c.frame_plane(f'{label}_Plane', points[0], along)
+    sm = c.begin_profile(plane)
+    restore = _entities_off(c)
+    try:
+        local = [c.local(p) for p in corners]
+        for a, b in zip(local, local[1:] + local[:1]):
+            c.require(sm.CreateLine(*a, *b) is not None, 'SolidWorks refused the section of the groove',
+                      'GROOVE_NATIVE_FAILED')
+    finally:
+        restore()
+    section = c.finish_sketch(label)
+    n0 = feature_count(c.doc)
+    try:
+        feature, _ = sweep_checked.build_sweep(c.doc, 'cut', sketch_feature, profile=section, scope=[body])
+    except sweep_checked.SweepSelectionError as exc:
+        raise ProgramError('GROOVE_SELECTION_FAILED', f'Cannot select {exc}', component=c.component,
+                           stage=c.stage) from None
+    if feature is None or feature_count(c.doc) <= n0:
+        return None
+    return typed(feature, 'IFeature')
+
+
 def build_groove(c, spec):
     doc, name, plan = c.doc, spec['id'], spec['freeform']
+    drawn = plan.get('profile') in ('v', 'rect')
+    what = {'v': 'V', 'rect': 'slot'}.get(plan.get('profile'), 'tube')
     c.stage = 'native_groove'
     body = live_body(c, plan['host'], 'The host')
     host_body = str(com_get(body, 'Name'))
@@ -73,6 +125,15 @@ def build_groove(c, spec):
         if plan['sink_mm']:
             projected = [tuple(p[i] + plan['sink_mm'] * plan['direction'][i] for i in range(3)) for p in projected]
         paths.append((projected, _spline_sketch(c, f'{name}_Path{number}', projected, False)))
+    # The way out of the host at both ends of every piece, before the first cut takes the surface away there.
+    ends = [outward_at(c, body, [projected[0], projected[-1]], plan['direction']) if drawn else None
+            for projected, _ in paths]
+
+    def cut(number, sketch, target, points, turned):
+        if drawn:
+            label = f'{name}_Section{number}' + ('R' if turned else '')
+            return section_cut(c, label, sketch, target, points, ends[number - 1][1 if turned else 0], plan)
+        return sweep_cut(c, sketch, target, plan['width'])
     attempts, current = [], host_body
     for number, (projected, sketch) in enumerate(paths, start=1):
         target = c.a._find_body(doc, current)
@@ -80,17 +141,18 @@ def build_groove(c, spec):
         others = c.body_names() - {current}
         volume, _ = mass([target])
         entry = {'piece': number, 'points': len(projected)}
-        feature = sweep_cut(c, sketch, target, plan['width'])
+        feature = cut(number, sketch, target, projected, False)
         if feature is None:
             # The same tube along the reversed path (the car body sessions needed it for some pieces).
             entry['reversed'] = True
             sketch = _spline_sketch(c, f'{name}_Path{number}R', list(reversed(projected)), False)
-            feature = sweep_cut(c, sketch, c.a._find_body(doc, current), plan['width'])
+            feature = cut(number, sketch, c.a._find_body(doc, current), list(reversed(projected)), True)
         attempts.append(entry)
         if feature is None:
             raise ProgramError('GROOVE_NATIVE_FAILED', f"groove {name}: SolidWorks made no sweep cut along piece "
                                f"{number} of {len(paths)}, in either direction: the line may turn too tightly for "
-                               f"a tube {plan['width']:g} mm wide, or leave the host", component=name, stage=c.stage,
+                               f"a {what} {plan['width']:g} mm wide, or leave the host",
+                               component=name, stage=c.stage,
                                piece=number, attempts=attempts)
         made = [b for b in c.bodies() if str(com_get(b, 'Name')) not in others]
         c.require(len(made) == 1, f'groove {name}: piece {number} split the body into {len(made)}',
@@ -113,6 +175,8 @@ def build_groove(c, spec):
                           'groove': {'pieces': len(paths), 'runs': plan['runs'], 'width': plan['width'],
                                      'depth': plan['depth'], 'attempts': attempts,
                                      'removed_mm3': round(before_volume - volume, 5),
-                                     'max_projection_mm': round(largest, 4)}}
+                                     'max_projection_mm': round(largest, 4),
+                                     **({'profile': plan['profile']} if drawn else {}),
+                                     **({'angle': round(plan['angle'], 4)} if plan.get('angle') else {})}}
     host = c.components[plan['host']]
     host['bodies'], host['face_count'], host['consumed_by'] = [], 0, name

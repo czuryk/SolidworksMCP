@@ -24,6 +24,13 @@ WORKS = frozenset({
     'connect_solidworks', 'get_solidworks_info', 'get_environment_status', 'get_capabilities', 'get_session_metrics',
     'get_session_report', 'get_executor_status', 'get_request_status', 'list_jobs', 'get_job_result',
     'wait_operation', 'reconcile_session', 'recover_environment', 'restart_solidworks', 'server_memory',
+    # Kept states (files only) and the documents that use a changed one.
+    'history', 'rebuild_references', 'bind_mesh',
+    # A mechanism driven by a mate: a hose between two ports: photos and drawings.
+    'drive_mate', 'set_part_color', 'route_hose', 'solve_camera', 'overlay_model', 'photo_to_model', 'blueprint',
+    'mesh_geometry', 'print_check',
+    # Print files of many parts, the versions in a slicer project, a copy with all its files.
+    'export_print_set', 'identify_print', 'pack_and_go',
     'session_lease', 'set_units', 'model_api_lookup', 'measure_reference', 'probe_reference', 'section_reference',
     'register_helpers', 'reset_namespace', 'execute_python', 'execute_python_async', 'execute_model_code',
     'open_document', 'close_document', 'create_new_part', 'create_new_assembly', 'save_document',
@@ -37,6 +44,8 @@ WORKS = frozenset({
     'import_file',
     # The visible bodies of the components against a reference.
     'compare_mesh', 'compare_reference',
+    # Stops a long check of an assembly between two calls of SolidWorks.
+    'cancel_operation',
 })
 
 # Check the document type themselves and refuse an assembly with a code of their own.

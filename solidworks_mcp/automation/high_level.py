@@ -29,22 +29,30 @@ logger = logging.getLogger(__name__)
 
 class HighLevelOperations:
     def _rename_new_body(self, before_names, requested):
-        bodies = self.list_bodies(include_hidden=True)
-        if not bodies.get("success"):
-            return bodies
-        current = [item["name"] for item in bodies["data"]["bodies"]]
-        new_names = [name for name in current if name not in before_names]
-        if len(new_names) != 1:
+        # Names only, and the new body by its object: every component of a build comes here, and reading all there is
+        # to say of every body (list_bodies) made a build of many bodies quadratic.
+        doc, err = self._require_part()
+        if err:
+            return err
+        from .com_lists import every_solid_body
+        bodies = every_solid_body(self, doc)
+        current = [com_get(body, "Name", default="<unknown>") for body in bodies]
+        before = set(before_names)
+        new = [(name, body) for name, body in zip(current, bodies) if name not in before]
+        if len(new) != 1:
             return self._error(
                 "UNEXPECTED_BODY_MERGE",
-                f"Expected one new body, found {new_names}",
+                f"Expected one new body, found {[name for name, _ in new]}",
                 details={"before": before_names, "after": current})
-        renamed = self.rename_body(new_names[0], requested)
-        if not renamed.get("success"):
-            return renamed
+        old_name, body = new[0]
+        body.Name = requested
+        if com_get(body, "Name", default="") != requested:
+            return self._result(
+                False, f"Rename did not stick ('{old_name}' -> '{requested}')",
+                SwErrors.swUnknownError)
         return self._result(True, f"Body renamed to '{requested}'",
                             SwErrors.swSuccess,
-                            {"old_name": new_names[0], "body_name": requested})
+                            {"old_name": old_name, "body_name": requested})
 
     def rename_new_body(self, before_names, body_name):
         """Transaction-safe wrapper for naming exactly one newly created body."""
@@ -53,16 +61,15 @@ class HighLevelOperations:
     def verify_named_body(self, body_name: str, unit: str = None,
                           min_volume: float = 1e-12) -> Dict:
         """Strictly verify that a named solid has faces, bbox and volume."""
-        listing = self.list_bodies(include_hidden=True, unit=unit)
-        if not listing.get("success"):
-            return listing
-        record = next((item for item in listing["data"]["bodies"]
-                       if item.get("name") == body_name), None)
-        if record is None:
+        doc, err = self._require_part()
+        if err:
+            return err
+        body = self._find_body(doc, body_name)
+        if body is None:
             return self._error(
                 "INVARIANT_FAILED", f"Body '{body_name}' was not found",
-                details={"existing_bodies": [
-                    item.get("name") for item in listing["data"]["bodies"]]})
+                details={"existing_bodies": self._body_names(doc)})
+        record = self._body_info(body, unit)
         face_count = int(record.get("face_count") or 0)
         bbox = record.get("bbox")
         if face_count <= 0 or not bbox:
@@ -74,15 +81,14 @@ class HighLevelOperations:
             return self._error(
                 "FEATURE_DEAD", f"Body '{body_name}' bbox is invalid",
                 details={"body": record})
-        mass = self.body_volume(body_name, unit=unit)
-        mass_items = ((mass.get("data") or {}).get("bodies") or [])
-        mass_record = mass_items[0] if mass.get("success") and mass_items else {}
+        props = self._body_mass_props(body, unit)
+        mass_record = {"name": body_name, **props} if props else {}
         volume = mass_record.get("volume_exact", mass_record.get("volume"))
         if volume is None or not math.isfinite(float(volume)) or float(
                 volume) <= float(min_volume):
             return self._error(
                 "FEATURE_DEAD", f"Body '{body_name}' has no positive volume",
-                details={"body": record, "mass_properties": mass.get("data")})
+                details={"body": record, "mass_properties": props})
         return self._result(
             True, f"Body '{body_name}' passed faces/bbox/volume verification",
             SwErrors.swSuccess,
@@ -567,7 +573,8 @@ class HighLevelOperations:
                              merge: bool = False,
                              unit: str = None,
                              auto_verify: bool = True,
-                             advanced_smoothing: bool = True) -> Dict:
+                             advanced_smoothing: bool = True,
+                             path_alignment: int = 0) -> Dict:
         doc, err = self.get_active_doc()
         if err:
             return err
@@ -596,10 +603,9 @@ class HighLevelOperations:
             return self._error(
                 "SKETCH_OPEN_CONTOUR",
                 f"Profile sketch '{profile_sketch}' not found")
-        before = self.list_bodies(include_hidden=True, unit=unit)
-        if not before.get("success"):
-            return before
-        before_names = [item["name"] for item in before["data"]["bodies"]]
+        if com_get(doc, "GetType", default=1) != 1:
+            return self._require_part()[1]
+        before_names = self._body_names(doc)
         # One native sweep with sweep_checked (the path sketch selected as a feature object
         # with mark 4, the profile with mark 1, CreateDefinition and CreateFeature).
         from .sweep_checked import SweepSelectionError, build_sweep
@@ -611,7 +617,7 @@ class HighLevelOperations:
                 profile_sketch, path_sketch, profile_type)
             feat, selection_contract = build_sweep(
                 doc, "boss", path_feature, profile=profile_feature, merge=merge,
-                advanced_smoothing=advanced_smoothing)
+                advanced_smoothing=advanced_smoothing, path_alignment=path_alignment)
             logger.info("Sweep stage=create_feature complete result=%s",
                         bool(feat is not None))
         except SweepSelectionError as exc:

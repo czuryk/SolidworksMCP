@@ -187,6 +187,23 @@ class ExtentWarningTests(unittest.TestCase):
         state['bodies'][0]['bbox']['min'][0] = -9.9335
         self.assertEqual(extent_warnings(state, native, program, drafted), [])
 
+    def test_a_rounding_the_draft_leaves_out_explains_a_smaller_body(self):
+        # 28.12.2026: a chamfer over a whole side of the body was reported as a cut that stopped short.
+        def codes(low, high, size, kind='chamfer', **geometry):
+            program = {'nodes': [{'id': 'Block', 'kind': 'prism', 'geometry': {}},
+                                 {'id': 'Edges', 'kind': kind, 'geometry': {'seeds': ['Block'], **size}},
+                                 {'id': 'Body', 'kind': 'combine', 'geometry': {'seeds': ['Edges'], **geometry}}]}
+            drafted = {'Body': {'kind': 'combine', 'consumed_by': None, 'estimated': False, 'solid': None,
+                                'pieces': [np.array([[-10, 0, -20], [10, 12, 20]], float)]}}
+            state = {'bodies': [{'name': 'Body', 'bbox': {'min': [low, 0, -20], 'max': [high, 12, 20]}}]}
+            return [w['code'] for w in extent_warnings(state, {'components': {'Body': {'bodies': ['Body']}}}, program, drafted)]
+        self.assertEqual(codes(-10, 8, {'size': 1., 'size2': 2.}), [])
+        self.assertEqual(codes(-10, 8, {'full_round': True}, 'fillet'), [])
+        self.assertEqual(codes(-10, 7, {'size': 1., 'size2': 2.}),
+                         ['DRAFT_NATIVE_EXTENT_MISMATCH', 'NATIVE_EXTENT_ASYMMETRIC'])
+        # A body that grew past its draft is no rounding.
+        self.assertIn('DRAFT_NATIVE_EXTENT_MISMATCH', codes(-10, 10.5, {'size': 2.}))
+
 
 def box_triangles(low, high):
     x0, y0, z0 = low

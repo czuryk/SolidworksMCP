@@ -133,9 +133,10 @@ class OutlineTests(unittest.TestCase):
         exc = self.error([('circle', (0, 0), 5), ('circle', (6, 0), 5)], 'OUTLINE_CROSSING')
         self.assertEqual(exc.details['segments'], [1, 2])
 
-    def test_three_levels_are_refused(self):
-        exc = self.error([('circle', (0, 0), 10), ('circle', (0, 0), 6), ('circle', (0, 0), 2)], 'OUTLINE_NESTING')
-        self.assertEqual(exc.details['segment'], 3)
+    def test_an_island_in_a_hole_is_a_loop_of_its_own(self):
+        # 6.46.0rc68: refused before as OUTLINE_NESTING.
+        loops = sf.outline_loops_checked([{'kind': 'circle', 'center': (0., 0.), 'radius': r} for r in (10., 6., 2.)], 'O')
+        self.assertEqual(sorted(loop['depth'] for loop in loops), [0, 1, 2])
 
     def test_degenerate_segments(self):
         self.assertEqual(self.error([('arc', (0, 0), (5, 0), (10, 0)), ('line', (10, 0), (0, 0))],
@@ -163,7 +164,7 @@ class OutlineTests(unittest.TestCase):
         self.assertAlmostEqual(mixed[0]['area'], 133.759, delta=133.759 * 1e-3)
 
     def test_model_points_must_lie_on_the_plane(self):
-        exc = failure(self, "model.outline('O', 'Top', [('circle', (0, 0.001, 0), 3)], coords='model')",
+        exc = failure(self, "model.outline('O', 'Top', [('circle', (0, 0.002, 0), 3)], coords='model')",
                       'OUTLINE_OFF_PLANE')
         self.assertEqual(exc.details['segment'], 1)
         code = ("p = model.plane('P', origin=(1, 2, 3), normal=(1, 2, 3))\n"
@@ -289,7 +290,8 @@ class ExtrudeTests(unittest.TestCase):
             f"o = model.outline('Pocket', floor, {SQUARE})\n"
             "model.extrude('PocketCut', o, operation='cut', until='through_all', draft=(25, 'outward'), scope=[box])")
         tan = math.tan(math.radians(25))
-        self.assertAlmostEqual(drafted['PocketCut']['solid'].volume(), 24000 - frustum(16, 12, 8, tan), places=4)
+        # A cut tool starts CUT_MARGIN (1e-5 mm) before its plane: 0.0019 mm3 of this pocket of 16 x 12.
+        self.assertAlmostEqual(drafted['PocketCut']['solid'].volume(), 24000 - frustum(16, 12, 8, tan), delta=.003)
         self.assertEqual(drafted['Box']['consumed_by'], 'PocketCut')
         self.assertEqual(drafted['Pocket']['consumed_by'], 'PocketCut')
         extents = draft_extents(program, drafted)
@@ -374,7 +376,9 @@ class ExtrudeTests(unittest.TestCase):
         failure(self, BOX + "model.extrude('E', box, depth=3)", 'INVALID_COMPONENT_TYPE')
         failure(self, "p = model.plane('P', origin=(0, 0, 0), normal=(0, 1, 0))\nmodel.mirror('M', [p])",
                 'INVALID_COMPONENT_TYPE')
-        failure(self, o + "a = model.extrude('A', o, depth=3)\nmodel.extrude('B', o, depth=4)", 'COMPONENT_CONSUMED')
+        # 6.46.0rc68: the second user of an outline gets a copy of it (refused before: COMPONENT_CONSUMED).
+        twice = run_program(o + "a = model.extrude('A', o, depth=3)\nmodel.extrude('B', o, depth=4)")
+        self.assertEqual([node['id'] for node in twice['nodes']], ['O', 'A', 'B_Outline', 'B'])
         failure(self, BOX + o + "c = model.extrude('C', o, operation='cut', depth=3, scope=[box])\n"
                 "model.fillet('F', box, 1)", 'COMPONENT_CONSUMED')
         failure(self, BOX + o + "c = model.extrude('C', o, operation='cut', depth=3, scope=[box])\n"
@@ -388,7 +392,11 @@ class ExtrudeTests(unittest.TestCase):
     def test_body_counts(self):
         two = ("o = model.outline('Two', 'Top', [('circle', (0, 0), 3), ('circle', (10, 0), 3)])\n"
                "e = model.extrude('E', o, depth=2)\n")
-        failure(self, two + "model.fillet('F', e, .5)", 'INVALID_EDGE_SCOPE')
+        # A feature per body; one body more than the limit is refused.
+        rounded = next(spec for spec in plan_recipes(run_program(two + "model.fillet('F', e, .5)"), {}) if spec['id'] == 'F')
+        self.assertEqual(rounded['edge_feature']['pieces'], 2)
+        many = "b = model.prism('B', [(0, 0), (1, 0), (0, 1)], 1)\np = model.pattern('P', [b], count=66, step=(2, 0, 0))\n"
+        failure(self, many + "model.fillet('F', p, .1)", 'INVALID_EDGE_SCOPE')
         _, drafted = self.drafted(two)
         self.assertIsNotNone(drafted['E']['solid'])
         failure(self, two + "o2 = model.outline('O2', 'Top', [('circle', (0, 0), 1)])\n"

@@ -123,13 +123,15 @@ def compact_context(data, components=None):
     """Summary of get_model_context; the component map is opt-in."""
     keep = ('mcp_version', 'document', 'revision', 'parameters', 'native_rebuild_state',
             'document_editable', 'document_edit_scope', 'activated', 'source', 'source_sha256', 'source_path',
-            'source_bytes', 'source_parameters', 'reconciliation')
+            'source_bytes', 'source_parameters', 'reconciliation', 'part_color')
     result = {key: data[key] for key in keep if key in data}
     if data.get('warnings'):
         # MCP check of 6.46.0rc58: FOOTPRINT_SOURCE_CHANGED (R-10) never reached the default summary.
         result['warnings'] = data['warnings']
         if data.get('footprint_sources_changed'):
             result['footprint_sources_changed'] = data['footprint_sources_changed']
+        if data.get('includes_changed'):
+            result['includes_changed'] = data['includes_changed']
     if (data.get('memory') or {}).get('warning'):
         result['memory'] = data['memory']
     if (data.get('server') or {}).get('code_changed_since_start'):
@@ -191,10 +193,18 @@ def compact_mutation(data):
             'rebuild_mode', 'accepted_warnings', 'memory',
             'acceptance', 'timings_ms', 'elapsed_sec', 'activated', 'native_mutation_started',
             # Which validation ran and where the time went.
-            'validation', 'overhead',
-            # H-10: the part a create with replace=true moved into the history.
-            'replaced')
+            'validation', 'overhead', 'mesh_check',
+            # The cuts a second run built anew because the first left a crumb (automation/boolean_crumbs).
+            'built_again',
+            # H-10: the part a create with replace=true moved into the history. What a resumed create kept.
+            'replaced', 'resumed',
+            # Megabytes of the file and faces of the part, before and after.
+            'file_mb', 'faces',
+            # The colour of the whole part a program gives, or a replaced part had.
+            'part_color')
     result = {key: data[key] for key in keep if key in data}
+    if (data.get('record') or {}).get('share', 0) >= RECORD_WORTH_SAYING:
+        result['record'] = data['record']            # How much of its room the record of the part takes
     parameters = data.get('parameters')
     if parameters is None and data.get('program_parameters'):
         parameters = {name: item['value'] for name, item in data['program_parameters'].items()}
@@ -234,6 +244,8 @@ def compact_mutation(data):
         result['folders'] = data['folders']
     if data.get('added_parameters'):
         result['added_parameters'] = data['added_parameters']
+    if data.get('removed_parameters'):
+        result['removed_parameters'] = data['removed_parameters']
     if data.get('obsolete_features_removed'):
         result['obsolete_features_removed_count'] = len(data['obsolete_features_removed'])
     changed = [name for name in dict.fromkeys(rebuilt + ([] if created else added)) if name in mapping]
@@ -255,6 +267,7 @@ def compact_mutation(data):
 
 
 MAX_COMPONENT_RECORDS = 4
+RECORD_WORTH_SAYING = .1     # the record of a part takes this share of its room: answers name it
 MAX_LISTED_BODIES = 6
 COMPONENT_KEYS = ('kind', 'bodies', 'sheets', 'consumed_by', 'face_count', 'split_at', 'recipe', 'status')
 
@@ -266,11 +279,19 @@ def compact_component(record):
     return {key: record[key] for key in COMPONENT_KEYS if key in record and (key != 'sheets' or record[key])}
 
 
+SLOW_COMPONENT_MS = 1000     # A component that took less is not worth a line.
+
+
 def compact_timings(timings, top=4):
     """Total and the slowest phases; per-component timings stay in the full answer."""
     phases = {key: value for key, value in timings.items() if isinstance(value, (int, float)) and key != 'total'}
     slowest = dict(sorted(phases.items(), key=lambda item: -item[1])[:top])
-    return {'total': timings.get('total', sum(phases.values())), **slowest}
+    # Which components SolidWorks spent the time on, not only which phase.
+    components = {name: value for name, value in (timings.get('components') or {}).items()
+                  if isinstance(value, (int, float)) and value >= SLOW_COMPONENT_MS}
+    worst = dict(sorted(components.items(), key=lambda item: -item[1])[:5])
+    return {'total': timings.get('total', sum(phases.values())), **slowest,
+            **({'slowest_components': worst} if worst else {})}
 
 
 def compact_analysis(data):
@@ -284,12 +305,12 @@ def compact_analysis(data):
         result['components'] = [node['id'] for node in nodes]
     else:
         # A large program lists its final components (those no later component consumes), not every name.
-        from .shape_freeform import HELPER_KINDS, SHEET_KINDS, node_consumes
+        from .shape_freeform import HELPER_KINDS, SHEET_KINDS, SWEPT_KINDS, node_consumes
         consumed = set()
         for node in nodes:
             geometry = node.get('geometry') or {}
             seeds = geometry.get('seeds') or []
-            if node.get('kind') == 'extrude' or node.get('kind') in SHEET_KINDS:
+            if node.get('kind') == 'extrude' or node.get('kind') in SHEET_KINDS | SWEPT_KINDS:
                 # An extrude consumes its outline and the scope of a cut or join, not its end body or face host;
                 # a surface its outline, knitted or thickened sheets or cut target, never its curves.
                 consumed.update(node_consumes(node))
@@ -301,6 +322,8 @@ def compact_analysis(data):
                                         f'{len(nodes)}); get_model_context(components=[...]) for any other')
     if data.get('appearances'):
         result['appearance_rules'] = len(data['appearances'])
+    if data.get('includes'):
+        result['includes'] = [item['path'] for item in data['includes']]
     if (data.get('folders') or {}).get('pieces'):
         # model.folder (6.46.0rc66): the folders of the tree in program order, with how many components each holds.
         result['folders'] = [{'name': piece['name'], **({'parent': piece['parent']} if piece['parent'] else {}),
@@ -308,11 +331,13 @@ def compact_analysis(data):
                               **({'first': piece['components'][0], 'last': piece['components'][-1]}
                                  if piece['components'] else {})}
                              for piece in data['folders']['pieces']][:64]
-    for key in ('plan', 'changed_source_lines', 'patch_applied', 'parameters_applied', 'document', 'source_sha256',
+    for key in ('plan', 'faces', 'changed_source_lines', 'patch_applied', 'parameters_applied', 'document', 'source_sha256',
                 'embedded_source_sha256', 'code_path', 'source_diff', 'changed_components', 'accepted_warnings',
                 'draft', 'component_count', 'max_components', 'remaining_components', 'expanded_complexity'):
         if key in data:
             result[key] = data[key]
+    if (data.get('record') or {}).get('share', 0) >= RECORD_WORTH_SAYING:
+        result['record'] = data['record']            # How much of its room the record of the part will take
     if 'expanded_complexity' in result:
         from .shape_limits import EXPANSION_WARNING
         estimate = result.pop('expanded_complexity')['estimated_created_body_instances']
@@ -397,6 +422,11 @@ def compact_printability(facts):
             if item.get('spots'):
                 entry['spots'] = item['spots'][:3]
             hanging.append(entry)
+        if facts.get('narrow_slots'):
+            result['min_slot_mm'] = facts['min_slot_mm']
+            result['narrow_slots'] = [{**item, 'spots': item['spots'][:3],
+                                       **({'spot_count': item.get('spot_count', len(item['spots']))}
+                                          if len(item['spots']) > 3 else {})} for item in facts['narrow_slots']]
         result['overhang_deg'] = facts.get('overhang_deg')
         result['overhangs'] = hanging
         result['no_overhang_bodies'] = free
@@ -485,7 +515,7 @@ def compact_export(data):
             'source_preserved', 'replaced_previous_delivery', 'timings_ms', 'preflight_cache', 'activated',
             'stl_backend', 'stl_batch', 'kind', 'component_count', 'parts',
             # The print files in brief.
-            'print')
+            'print', 'publish', 'warnings')
     result = {key: data[key] for key in keep if key in data}
     files = []
     for item in data.get('files') or []:
@@ -536,14 +566,17 @@ def compact_export(data):
 
 def compact_observation(data):
     """Observation answer: the images and the few body facts worth reading beside them."""
-    keep = ('document', 'revision', 'directory', 'components', 'bbox_method', 'acceptance', 'activated', 'display')
+    keep = ('document', 'revision', 'directory', 'components', 'bbox_method', 'acceptance', 'activated', 'display',
+            'retried', 'auto_saved', 'components_without_bodies', 'arranged', 'compared')
     result = {key: data[key] for key in keep if key in data}
     result['bbox_mm'] = rounded(data.get('bbox_mm'), 1)
     if 'assembly_components' in data:
         # AS1: an assembly is shown by its components, each framed by copies of its bodies.
         found = data['assembly_components'] or []
         result['assembly_components'] = [{'name': item.get('name'), 'file': item.get('file'),
-                                          'bbox': rounded(item.get('bbox'), 1)} for item in found[:64]]
+                                          'bbox': rounded(item.get('bbox'), 1),
+                                          **({'shown_by_box': item['shown_by_box']} if item.get('shown_by_box') else {})}
+                                         for item in found[:64]]
         if len(found) > 64:
             result['components_listed'] = f'64 of {len(found)}; verbose=true lists all'
     bodies = data.get('bodies') or []
@@ -557,7 +590,8 @@ def compact_observation(data):
     result['images'] = []
     for item in data.get('images') or []:
         image = {key: item[key] for key in ('view', 'path', 'size_px', 'sha256', 'direction', 'up', 'crop_px', 'kind',
-                                            'own_framing', 'frame_box_mm') if key in item}
+                                            'own_framing', 'frame_box_mm', 'asked_name', 'section', 'labels', 'labels_not_visible',
+                                            'right_side') if key in item}
         if isinstance(item.get('mapping'), dict):
             # One formula for all frames (D1): px = centre_px + px_per_mm * [(p - centre_mm) . right, ... down].
             image['mapping'] = {key: value for key, value in item['mapping'].items() if key != 'formula'}
@@ -609,6 +643,12 @@ def compact_mesh_comparison(data):
             # An assembly or documents compared as one model.
             'model_scope')
     result = {key: data[key] for key in keep if key in data}
+    if data.get('references'):
+        # Several reference meshes: only what the model does not cover.
+        from .reference_set import compact
+        result['references'] = compact(data['references'])
+    if data.get('reference_facets'):
+        result['reference_facets'] = data['reference_facets']
     if data.get('model_scope'):
         result['bodies'] = data.get('bodies')
     if data.get('creases'):
@@ -668,7 +708,9 @@ def compact_response(name, arguments, result):
         compact = compact_mesh_comparison(data)
     else:
         return result
-    if data.get('foreign_activity') and isinstance(compact, dict):
-        # What another client changed is never compacted away.
-        compact['foreign_activity'] = data['foreign_activity']
+    for key in ('foreign_activity', 'auto_saved', 'affected_assemblies'):
+        # What another client changed is never compacted away. Nor what this server saved by itself or which open
+        # assemblies the edit touched.
+        if data.get(key) and isinstance(compact, dict):
+            compact[key] = data[key]
     return {**result, 'data': compact}

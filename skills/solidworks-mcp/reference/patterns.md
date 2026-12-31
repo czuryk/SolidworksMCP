@@ -388,7 +388,7 @@ guard contract and post-recovery invariants.
 ## 14. Long operations & the MCP timeout
 
 A tool call waits up to 600 s (1200 s when asked) with Kiro or Claude Code as the MCP client
-and at most 45 s through the Claude desktop app bridge. A longer operation keeps running on the single
+and 115 s (170 s when asked) in the Claude desktop app, 45 s in its versions before 19.39161. A longer operation keeps running on the single
 STA owner and the call answers `status: RUNNING` with an `operation_id`;
 `wait_operation(operation_id)` returns the original result. This applies to
 `execute_python` as well, so `execute_python_async`, `get_job_result` and

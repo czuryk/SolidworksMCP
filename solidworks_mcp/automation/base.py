@@ -130,24 +130,29 @@ class SolidWorksAutomation:
             "solid_body_count": 0,
             "active_sketch": None,
         }
+        from .com_lists import solid_body_count
+        from .com_utils import read_scope
         try:
-            snapshot["feature_count"] = int(com_get(
-                doc, "GetFeatureCount", default=0) or 0)
+            with read_scope(self):
+                try:
+                    snapshot["feature_count"] = int(com_get(
+                        doc, "GetFeatureCount", default=0) or 0)
+                except Exception:
+                    pass
+                try:
+                    snapshot["solid_body_count"] = solid_body_count(doc)
+                except Exception:
+                    pass
+                try:
+                    sketch = doc.SketchManager.ActiveSketch
+                    if sketch is not None:
+                        feat = com_get(sketch, "GetFeature", default=None)
+                        snapshot["active_sketch"] = com_get(
+                            feat, "Name", default="<active sketch>")
+                except Exception:
+                    pass
         except Exception:
-            pass
-        try:
-            bodies = doc.GetBodies2(0, False)
-            snapshot["solid_body_count"] = len(bodies) if bodies else 0
-        except Exception:
-            pass
-        try:
-            sketch = doc.SketchManager.ActiveSketch
-            if sketch is not None:
-                feat = com_get(sketch, "GetFeature", default=None)
-                snapshot["active_sketch"] = com_get(
-                    feat, "Name", default="<active sketch>")
-        except Exception:
-            pass
+            pass                # what was read stands: telemetry never fails a call
         return snapshot
 
     def ui_preflight(self, tool_name: str, arguments=None,

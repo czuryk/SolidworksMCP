@@ -16,7 +16,7 @@ from solidworks_mcp.automation import assembly_mates as mates
 from solidworks_mcp.automation import assembly_program as programs
 from solidworks_mcp.automation import mate_rules as rules
 from solidworks_mcp.automation import ports
-from solidworks_mcp.automation.assembly_transforms import matrix16
+from solidworks_mcp.automation.assembly_transforms import matrix16, same_placement
 from solidworks_mcp.shape_program import ProgramError, run_program
 
 
@@ -391,6 +391,9 @@ class Assembly:
     def GetComponentByName(self, name):
         return self.components.get(name)
 
+    def GetComponents(self, top_level):
+        return list(self.components.values())
+
     def FeatureByName(self, name):
         return next((item for item in self.made if item.Name == name), None)
 
@@ -445,7 +448,8 @@ class CoreCase(unittest.TestCase):
         tree = patch.object(mates, 'tree_order', side_effect=lambda automation, doc: doc.tree())
         tree.start()
         self.addCleanup(tree.stop)
-        self.automation = SimpleNamespace(app=None)
+        utility = SimpleNamespace(CreateTransform=lambda array: SimpleNamespace(ArrayData=values(array)))
+        self.automation = SimpleNamespace(app=SimpleNamespace(GetMathUtility=lambda: utility))
 
     def make(self, kind, a, b, value=None, align=None, name=None, guard=()):
         spec = {'kind': kind, 'a': a, 'b': b, 'value': value, 'align': align, 'name': name}
@@ -570,7 +574,7 @@ class ProgramBuildTests(CoreCase):
     def test_a_failing_program_mate_names_its_cause(self):
         program = programs.run_assembly_program(MATED)
         names = {'block': 'block-1', 'lid': 'lid-1', 'pin': 'pin-1', 'axle': 'axle-1', 'wheel': 'wheel-1'}
-        self.doc.codes = [0, 47]
+        self.doc.codes = [0, 47, 0, 47]         # made together, then one by one
         self.doc.solver = lambda feature: self.lid.place((0, 20, 0))
         with self.assertRaises(ProgramError) as caught:
             build._make_mates(self.automation, self.doc, program, names, {'lid_on_block', 'coincident_lid_block'},
@@ -597,6 +601,90 @@ class ProgramBuildTests(CoreCase):
         self.assertEqual([item['name'] for item in summary['items'] if not item['holds']], ['wheel_gap'])
 
 
+class TogetherTests(CoreCase):
+    """The mates of an assembly are made in one go and checked after one rebuild;
+    one by one only when they do not all hold."""
+    NAMES = {'block': 'block-1', 'lid': 'lid-1', 'axle': 'axle-1', 'wheel': 'wheel-1'}
+    THREE = {'lid_on_block', 'concentric_wheel_axle', 'wheel_gap'}
+
+    def setUp(self):
+        super().setUp()
+        self.program = programs.run_assembly_program(MATED)
+
+    def make_all(self, wanted=None, made=None):
+        return build._make_mates(self.automation, self.doc, self.program, self.NAMES, wanted or self.THREE,
+                                 {} if made is None else made)
+
+    def test_one_rebuild_for_all(self):
+        self.doc.solver = lambda feature: (self.lid.place((0, 20, 0)), self.wheel.place((80, 10, 5.3)))
+        made = self.make_all()
+        self.assertEqual(self.doc.rebuilds, 1)
+        self.assertEqual([item.Name for item in self.doc.made], ['lid_on_block', 'concentric_wheel_axle', 'wheel_gap'])
+        self.assertEqual(list(made), ['lid_on_block', 'concentric_wheel_axle', 'wheel_gap'])
+        # The record is the one a mate made alone gets.
+        self.doc.made.clear()
+        spec = next(build._mate_spec(mate, self.NAMES) for mate in self.program['mates'] if mate['name'] == 'wheel_gap')
+        alone = mates.create_mate(self.automation, self.doc, spec)
+        self.assertEqual(made['wheel_gap'], alone['made'])
+
+    def test_a_distance_on_the_wrong_side_is_turned_without_making_the_mates_again(self):
+        def solve(feature):
+            self.lid.place((0, 20, 0))
+            turned = any(getattr(item.data, 'FlipDimension', False) for item in self.doc.made)
+            self.wheel.place((80, 10, 5.3 if turned else 4.7))
+        self.doc.solver = solve
+        made = self.make_all()
+        self.assertEqual((len(made), len(self.doc.made), self.doc.rebuilds), (3, 3, 2))
+
+    def test_mates_that_do_not_hold_together_are_made_one_by_one(self):
+        start = {item.Name2: list(item.Transform2.ArrayData) for item in (self.lid, self.wheel)}
+        seen = []
+
+        def solve(feature):
+            # The first attempt of all three leaves the wheel off its gap; alone they hold, from where they stood.
+            if len(seen) == 3:
+                for item in (self.lid, self.wheel):
+                    self.assertTrue(same_placement(start[item.Name2], item.Transform2.ArrayData, 1e-9, 1e-9), item.Name2)
+            seen.append(feature)
+            self.lid.place((0, 20, 0))
+            self.wheel.place((80, 10, 7 if len(seen) <= 3 else 5.3))
+        self.doc.solver = solve
+        made = self.make_all()
+        self.assertEqual((len(seen), len(self.doc.made)), (6, 3))
+        self.assertEqual(sorted(made), sorted(self.THREE))
+        self.assertTrue(all(mates.check_made(self.automation, self.doc, item)[0] for item in made.values()))
+
+    def test_an_earlier_mate_turned_off_is_named(self):
+        self.doc.solver = lambda feature: (self.lid.place((0, 20, 0)), self.wheel.place((80, 10, 5.3)))
+        made = self.make_all({'lid_on_block'})
+        self.doc.solver = lambda feature: (self.lid.place((0, 25, 0)), self.wheel.place((80, 10, 5.3)))
+        with self.assertRaises(ProgramError) as caught:
+            self.make_all({'concentric_wheel_axle', 'wheel_gap'}, made)
+        self.assertEqual((caught.exception.details['mate'], caught.exception.details['answer']['cause']),
+                         ('concentric_wheel_axle', 'BREAKS_MATE'))
+        self.assertEqual([item.Name for item in self.doc.made], ['lid_on_block'])
+
+    def test_a_mate_that_stays_is_not_passed_over(self):
+        self.doc.codes = [0, 47]
+        self.doc.Extension = SimpleNamespace(DeleteSelection2=lambda options: False)
+        with self.assertRaises(ProgramError) as caught:
+            self.make_all()
+        self.assertEqual(caught.exception.code, 'MATE_FAILED')
+        self.assertEqual(len(caught.exception.details['mates']), 3)
+
+    def test_an_entity_that_is_missing_makes_nothing(self):
+        for mate in self.program['mates']:
+            if mate['name'] == 'wheel_gap':
+                mate['a'] = {**mate['a'], 'name': 'nowhere'}
+        with self.assertRaises(ProgramError) as caught:
+            self.make_all({'lid_on_block', 'wheel_gap'})
+        self.assertEqual((caught.exception.code, caught.exception.details['mate']), ('MATE_FAILED', 'lid_on_block'))
+        self.doc.solver = lambda feature: self.lid.place((0, 20, 0))
+        with self.assertRaises(ProgramError) as caught:
+            self.make_all({'lid_on_block', 'wheel_gap'})
+        self.assertEqual((caught.exception.code, caught.exception.details['mate']), ('ENTITY_NOT_FOUND', 'wheel_gap'))
+
+
 class MotionTests(CoreCase):
     def test_free_held_and_coupled_motions(self):
         start = list(self.wheel.Transform2.ArrayData)
@@ -617,6 +705,56 @@ class MotionTests(CoreCase):
         self.assertEqual(answer['held'], ['move_x', 'move_y', 'move_z', 'turn_x', 'turn_y'])
         self.assertTrue(answer['restored'])
         self.assertEqual(answer['at'], [80.0, 10.0, 5.3])
+        self.assertEqual(answer['moved_together'], [])
+
+    def locked(self, back=True):
+        """The lid is locked to the wheel, which only turns about Z; the solver moves
+        the lid along with it. back=False: SolidWorks does not take the lid home again."""
+        from solidworks_mcp.automation.assembly_transforms import multiply, transpose
+        self.wheel.place((80, 10, 5.3))
+        self.lid.place((85, 10, 5.3))
+        home, lid_home = list(self.wheel.Transform2.ArrayData), list(self.lid.Transform2.ArrayData)
+
+        def same(a, b):
+            return [round(v, 9) for v in a] == [round(v, 9) for v in b]
+        state = {'wheel': home[:12], 'turned': False}
+
+        def solve():
+            array = list(self.wheel.Transform2.ArrayData)[:12]
+            if not same(array[6:12], home[6:12]):
+                array = home[:12]
+                self.wheel.Transform2 = SimpleNamespace(ArrayData=list(home))
+            if not same(array, state['wheel']):
+                # The lock: the lid turns about the Z axis of the wheel with it.
+                turn = multiply(transpose([array[0:3], array[3:6], array[6:9]]),
+                                [home[0:3], home[3:6], home[6:9]])
+                arm = [a - b for a, b in zip(lid_home[9:12], home[9:12])]
+                at = [sum(turn[i][k] * arm[k] for k in range(3)) + home[9 + i] for i in range(3)]
+                self.lid.Transform2 = SimpleNamespace(ArrayData=array[0:9] + at + home[12:])
+                state.update(wheel=array, turned=True)
+            if not back and state['turned'] and same(array, home[:12]):
+                self.lid.Transform2 = SimpleNamespace(ArrayData=lid_home[0:9] + [.09, .01, .0053] + home[12:])
+        self.doc.EditRebuild3 = solve
+        utility = SimpleNamespace(CreateTransform=lambda array: SimpleNamespace(ArrayData=values(array)))
+        return SimpleNamespace(app=SimpleNamespace(GetMathUtility=lambda: utility)), lid_home
+
+    def test_what_moved_along_goes_back_too(self):
+        automation, lid_home = self.locked()
+        with patch.object(mates, '_assembly', return_value=(automation, self.doc)):
+            answer = mates.free_motion('wheel-1')
+        self.assertEqual(answer['free'], ['turn_z'])
+        self.assertEqual(answer['moved_together'], [{'component': 'lid-1', 'motions': ['turn_z']}])
+        self.assertTrue(answer['restored'])
+        self.assertEqual([round(v, 9) for v in self.lid.Transform2.ArrayData], [round(v, 9) for v in lid_home])
+
+    def test_a_component_that_does_not_go_back_is_an_error(self):
+        automation, _ = self.locked(back=False)
+        with patch.object(mates, '_assembly', return_value=(automation, self.doc)):
+            with self.assertRaises(ProgramError) as caught:
+                mates.free_motion('wheel-1')
+        self.assertEqual((caught.exception.code, caught.exception.details['components']),
+                         ('FREE_MOTION_NOT_RESTORED', ['lid-1']))
+        self.assertIn('without saving', str(caught.exception))
 
 
 # ---------------------------------------------------------------------------------------------

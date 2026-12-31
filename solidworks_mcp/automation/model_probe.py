@@ -19,15 +19,19 @@ from ..shape_program import ProgramError
 from .com_utils import com_get, read_scope, typed
 
 INLINE_RAYS = 100              # rays listed in the answer; all of them in the json file
+FIRST_RAYS, RAYS_AT_ONCE = 500, 4000   # rays cast to see how long the rest will take, and between two reports
+PRECISIONS = ('exact', 'tessellation')
 INLINE_POLYLINES = 24          # section polylines with their points in the answer; all of them in the json file
 ARGUMENTS = {'rays': {'rays', 'hits'},
-             'height_map': {'frame', 'box', 'step_mm', 'points', 'threshold_mm', 'image', 'base'},
+             'height_map': {'frame', 'box', 'step_mm', 'points', 'threshold_mm', 'image', 'base', 'precision'},
              'sections': {'plane', 'image', 'box'},
-             'diff_reference': {'frame', 'box', 'step_mm', 'reference_mesh', 'transform', 'tolerance_mm', 'image'}}
+             'diff_reference': {'frame', 'box', 'step_mm', 'reference_mesh', 'transform', 'tolerance_mm', 'image',
+                                'precision'}}
 SPECIFIC = set().union(*ARGUMENTS.values())
 # The defaults the schema declares. A client may send them although the caller never chose them (the Claude desktop
 # app bridge fills every declared default in), so a mode-specific argument at its default is not "given".
-DEFAULTS = {'hits': 'first', 'image': True, 'tolerance_mm': DEFAULT_TOLERANCE_MM, 'base': 'plane'}
+DEFAULTS = {'hits': 'first', 'image': True, 'tolerance_mm': DEFAULT_TOLERANCE_MM, 'base': 'plane',
+            'precision': 'exact'}
 
 
 def given_arguments(supplied):
@@ -80,11 +84,23 @@ def native_meshes(automation, doc, revision, bodies=None):
 
 def native_depths(automation, doc, frame, grid, bodies=None):
     """(depth, body index, normal, body names) of the first native hit along w from every grid node."""
+    from .cancellation import check
     from .script_helpers import _resolve_bodies, ray_cast
     starts = grid_starts(frame, grid)
+    # 30 369 rays took 219 s without a word. The first few tell how long all will take.
+    record = getattr(getattr(automation, '_runtime', None), 'record_progress', None) or (lambda *_, **__: None)
+    found, started = [], time.perf_counter()
     with read_scope(automation):
         items, names = _resolve_bodies(bodies, doc)
-        found = ray_cast(starts.tolist(), frame['w'].tolist(), bodies=items, mode='first', doc=doc)
+        while len(found) < len(starts):
+            if found:
+                spent = time.perf_counter() - started
+                left = spent / len(found) * (len(starts) - len(found))
+                record('rays', completed=len(found), total=len(starts), unit='rays', seconds_left=round(left, 1),
+                       **({'hint': "precision='tessellation' answers in seconds"} if spent + left > 30. else {}))
+                check('rays')
+            part = starts[len(found):len(found) + (FIRST_RAYS if not found else RAYS_AT_ONCE)]
+            found += ray_cast(part.tolist(), frame['w'].tolist(), bodies=items, mode='first', doc=doc)
     shape = (len(grid['b']), len(grid['a']))
     depth = np.full(len(found), np.nan)
     body = np.full(len(found), -1, dtype=np.int16)
@@ -129,7 +145,7 @@ def native_rays(automation, doc, record, origins, directions, hits, bodies=None)
 def probe_model(automation, mode, document_path=None, expected_revision=None, source='native', program=None,
                 rays=None, hits='first', frame=None, box=None, step_mm=None, points=None, threshold_mm=None,
                 plane=None, reference_mesh=None, transform=None, tolerance_mm=None, bodies=None, image=True,
-                directory=None, base='plane'):
+                directory=None, base='plane', precision='exact'):
     """One probe of the built part (source='native') or of the drafted program (source='draft', program given)."""
     started = time.perf_counter()
     if mode not in MODES:
@@ -139,13 +155,16 @@ def probe_model(automation, mode, document_path=None, expected_revision=None, so
     given = given_arguments({'rays': rays, 'hits': hits, 'frame': frame, 'box': box, 'step_mm': step_mm,
                              'points': points, 'threshold_mm': threshold_mm, 'plane': plane,
                              'reference_mesh': reference_mesh, 'transform': transform, 'tolerance_mm': tolerance_mm,
-                             'image': image, 'base': base})
+                             'image': image, 'base': base, 'precision': precision})
     stray = sorted((given & SPECIFIC) - ARGUMENTS[mode])
     if stray:
         raise ProgramError('INVALID_ARGUMENT', f'{", ".join(stray)} do not apply to mode={mode} (it takes '
                                                f'{", ".join(sorted(ARGUMENTS[mode]))})', unknown=stray)
     if base not in BASES:
         raise ProgramError('INVALID_ARGUMENT', 'base is plane (the default) or quadratic (a face curved within the box)')
+    if precision not in PRECISIONS:
+        raise ProgramError('INVALID_ARGUMENT', "precision is exact (native rays, the default) or tessellation (a mesh with "
+                                               'chords of 0.01 mm)')
     if bodies is not None and (not isinstance(bodies, list) or not all(isinstance(b, str) for b in bodies)):
         raise ProgramError('INVALID_ARGUMENT', 'bodies is a list of body names')
     data = {'mode': mode, 'source': source}
@@ -199,7 +218,16 @@ def probe_model(automation, mode, document_path=None, expected_revision=None, so
                                                    '[a0, a1, b0, b1]')
         parsed = parse_frame(frame)
         grid = parse_grid(box, step_mm)
-        if source == 'native':
+        if source == 'native' and precision == 'tessellation':
+            from .print_tools import CHORD_MM, fine_meshes
+            with read_scope(automation):
+                fine, coarse = fine_meshes(automation, doc, bodies)
+            depth, body, normal = bodies_depths(list(fine.items()), parsed, grid)
+            names = list(fine)
+            data['method'] = f'the mesh of the built bodies with chords of {CHORD_MM:g} mm'
+            if coarse:
+                data['display_mesh'] = coarse
+        elif source == 'native':
             depth, body, normal, names = native_depths(automation, doc, parsed, grid, bodies)
             data['rays_cast'] = int(depth.size)
             data['method'] = 'native rays from every grid node (exact on the B-rep)'

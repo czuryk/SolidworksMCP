@@ -13,6 +13,8 @@ def build_placement(compiler, spec):
     names=[n for group in groups for n in group]
     c.require(len(names)==len(set(names)),'Placement bodies overlap in scope')
     untouched=c.body_names()-set(names)
+    from .body_order import by_seeds,placement_motion,seed_facts
+    facts=seed_facts([c.a._find_body(doc,n) for n in names]) if len(names)>1 else []
     axes={};axis_records={};steps=spec['transform']
     rotations=[s for s in steps if s['kind']=='rotate']
     if rotations:
@@ -66,6 +68,7 @@ def build_placement(compiler, spec):
               'Placement modified a body outside its scope')
     result=[b for b in bodies if str(com_get(b,'Name')) not in untouched]
     c.require(len(result)==len(names),'Placement did not preserve its solid bodies')
+    if facts:result=by_seeds(facts,result,[placement_motion(steps)])
     outputs=[]
     for i,body in enumerate(result):
         c.require(int(com_get(body,'GetFaceCount'))>0,'Placement produced an empty body')

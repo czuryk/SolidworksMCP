@@ -28,7 +28,7 @@ def acceptance(path,existing=False):
         r=sw.execute_model_code(PROGRAM,mode='create',output_path=str(path),observe=False)
         assert r['success'],r
     print('EXTENDED_CREATE_PASS',flush=True)
-    doc=sw.app.ActiveDoc;sw.app.CloseDoc(sw._get_doc_title(doc))
+    sw.app.CloseDoc(str(path))
     assert sw.open_document(str(path))['success'];doc=sw.app.ActiveDoc
     record=read_record(doc);refs=record['native']['feature_refs']
     expected={'Oval':4*math.pi*7*10*4/3,'Sleeve':math.pi*(8**2-4**2)*20}
@@ -55,7 +55,7 @@ def acceptance(path,existing=False):
     assert final['Sleeve']['volume_exact']<measured[0]['volumes']['Sleeve']
     assert final['Member']['volume_exact']>measured[0]['volumes']['Member']
     assert sw.save_document(str(path))['success']
-    sw.app.CloseDoc(sw._get_doc_title(doc));assert sw.open_document(str(path))['success']
+    sw.app.CloseDoc(str(path));assert sw.open_document(str(path))['success']
     doc=sw.app.ActiveDoc;assert doc.ForceRebuild3(False)
     validate_feature_health(sw,doc,list(refs)+record['native']['support_features'])
     reopened=masses(sw,doc)

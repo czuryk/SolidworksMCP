@@ -28,7 +28,7 @@ class InstructionsTests(unittest.TestCase):
 
     def test_the_reference_sends_to_cheatsheet_and_pitfalls_not_to_all(self):
         # 6.46.0rc54: 18 calls of topic='all' in 14 sessions followed the
-        # advice of the workflow topic; the whole reference is about 135 KB.
+        # advice of the workflow topic; the whole reference is about 165 KB.
         workflow = API['workflow']
         self.assertNotIn("model_api_lookup('all')", workflow)
         self.assertIn("(2) model_api_lookup('cheatsheet') and 'pitfalls'; single topics when needed.", workflow)
@@ -36,7 +36,7 @@ class InstructionsTests(unittest.TestCase):
         self.assertIn('assume FDM with a 0.4 mm nozzle', workflow)
         hint = server.sw_automation.model_api_lookup('index')['data']['hint']
         self.assertLess(hint.index("'pitfalls'"), hint.index("topic='all'"))
-        self.assertIn('about 135 KB', hint)
+        self.assertIn('about 165 KB', hint)
         description = tools()['model_api_lookup'].description
         self.assertIn("Read 'cheatsheet' (3 KB) and 'pitfalls' first, then single topics", description)
         self.assertNotIn('in one call', description)

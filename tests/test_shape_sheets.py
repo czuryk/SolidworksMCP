@@ -184,7 +184,8 @@ class CheckTests(unittest.TestCase):
                               "model.cut_with_surface('Box2Upper', box2, blade, keep=(60, 5, 0))\n")
         drafted = draft_components(program)
         self.assertEqual(drafted['Box']['consumed_by'], 'Upper')
-        self.assertIsNone(drafted['Blade']['consumed_by'])
+        # The first cut leaves the sheet for the second one, which takes it out of the part.
+        self.assertEqual(drafted['Blade']['consumed_by'], 'Box2Upper')
         self.assertEqual(drafted['Square']['consumed_by'], 'Blade')
 
     def test_a_cap_needs_a_planar_loop(self):
@@ -257,7 +258,11 @@ class SolidTests(unittest.TestCase):
         self.assertAlmostEqual(drafted['Upper']['solid'].volume(), 40 * 8 * 30, delta=1)
         extents = draft_extents(program, drafted)
         np.testing.assert_allclose(extents['bodies']['Upper'], [-20, 2, -15, 20, 10, 15], atol=0.01)
-        self.assertEqual(extents['sheets'], {'Blade': [-30, 2, -30, 30, 2, 30]})
+        # The last cut that uses the sheet takes it out of the part; keep_sheet leaves it there.
+        self.assertNotIn('sheets', extents)
+        self.assertEqual(drafted['Blade']['consumed_by'], 'Upper')
+        kept = run_program(BOX + BLADE + "model.cut_with_surface('Upper', box, blade, keep=(0, 5, 0), keep_sheet=True)\n")
+        self.assertEqual(draft_extents(kept, draft_components(kept))['sheets'], {'Blade': [-30, 2, -30, 30, 2, 30]})
         lower = draft_components(run_program(BOX + BLADE + "model.cut_with_surface('Lower', box, blade, "
                                                            "keep=(0, -5, 0))\n"))
         self.assertAlmostEqual(lower['Lower']['solid'].volume(), 40 * 12 * 30, delta=1)

@@ -26,6 +26,7 @@ CODES = {
     'NATIVE_PATH_FAILED': {'feature': 'Leg_Path5', 'component': 'Leg'},
     'IDEMPOTENCY_STATE_CHANGED': {'key': 'auto:abc'},
     'NATIVE_REBUILD_STALE': {'sketches': ['Leg_Path1'], 'rebuilds': 2},
+    'SECTION_MATCH_SHIFTED': {'component': 'Seam', 'line': 12},
 }
 ARGUMENTS = {'document_path': 'D:\\work\\part.SLDPRT', 'expected_revision': 'r1', 'directory': 'D:\\work\\out'}
 
@@ -61,6 +62,20 @@ class RecoveryActionTests(unittest.TestCase):
                     self.assertTrue(actions, code)
                     for item in actions:
                         self.assert_executable(item)
+
+    def test_files_that_exist_already(self):
+        """Pack and Go into a folder that is not empty was told how to create a part (29.12.2026)."""
+        for tool, given, changed in (
+                ('pack_and_go', {'document_path': 'D:\\a.SLDASM', 'directory': 'D:\\full', 'also': None}, 'directory'),
+                ('import_file', {'path': 'D:\\a.stl', 'save_as': 'D:\\a.SLDPRT'}, 'save_as'),
+                ('split_part_to_assembly', {'document_path': 'D:\\a.SLDPRT', 'groups': {'A': ['B']}}, 'overwrite')):
+            item, = recovery_actions('OUTPUT_EXISTS', tool, given, {})
+            self.assert_executable(item)
+            asked = item['arguments']['arguments']
+            self.assertEqual(item['arguments']['name'], tool)
+            self.assertNotEqual(asked[changed], given.get(changed))
+            self.assertEqual({key: asked[key] for key in asked if key != changed},
+                             {key: value for key, value in given.items() if key != changed and value is not None})
 
     def test_actions_are_specific(self):
         stale = recovery_actions('STALE_REVISION')

@@ -7,12 +7,14 @@ constructors or topics for constraints. This guide covers modeling decisions.
 
 ## Program budget
 
-The interpreter accepts **512 components**. A tube, a pattern of 100 instances
+The interpreter accepts **1024 components** (512 before 6.46.0rc68). A tube, a pattern of 100 instances
 and a combine each add one node: those three calls consume three components,
 even after combine consumes the first two. Parameters and expressions add none.
 Pattern count includes the seed, and does not change the component budget.
 Read runtime values with `model_api_lookup(topic="limits")`; analyze returns
-`component_count`, `max_components` and `remaining_components` in compact answers.
+`component_count`, `max_components` and `remaining_components` in compact answers,
+and `record`: how much of the 1 MB record of a part the program and its map take
+(`RECORD_NEARLY_FULL`, `RECORD_LIMIT` before the build).
 The 6.30.0rc1 matrix passed all 12 native fixture lifecycles on SOLIDWORKS 2026 SP2.1:
 128/256/512 nodes across straight, curved, loft and lattice families. Individual
 models still require native acceptance; large builds may take over an hour and
@@ -33,8 +35,12 @@ Difference inputs are never reordered: the first component is the target.
 |---|---|---|
 | Tapered round/elliptical body | `sectioned_solid` with a few stations | `model.sectioned_solid` |
 | Round member following a curved path | `tube`; changing radius: `variable_tube` | `tube_path` |
+| Hose, bent wire, handrail: straight runs with round corners | `pipe(name, points, radius, bend_radius)`: cylinders and tori, a light file | `model.pipe` |
+| Any other section along a path (bead, rail, seal, frame) | `sweep(name, path, outline)` with the outline on `plane(name, curve=path)`; a ring: `torus` | `model.sweep` |
+| A duct between two outlines (round to square) | `loft(name, [outline_a, outline_b])`, segment k joined to segment k | `model.loft` |
 | Spherical cap / flattened round volume | `dome` / `ellipsoid` | `ellipsoid` |
 | Axial profile made of straight spans | `revolve` | `model.revolve` |
+| Axial profile with arcs, holes, a part turn, or about any axis | `revolve(name, outline, axis=, origin=, angle=)` | `model.revolve` |
 | Stepped shaft or boss (flat shoulder) | `revolve` with two stations at one height: `[(0, 5), (10, 5), (10, 8), (20, 8)]` | `model.revolve` |
 | Straight pin, socket, cuff | `tube` through two points: an analytic cylinder | `model.tube` |
 | Tapered elliptical body with straight sides | `sectioned_solid(..., spans="linear")` | `pitfalls` |
@@ -42,15 +48,16 @@ Difference inputs are never reordered: the first component is the target.
 | Plate, bracket or fin with a polygon outline | `prism` | `model.prism` |
 | Ring, bushing, band | `revolve(..., closed=True)` | `model.revolve` |
 | Slot, pill, capsule section | `rounded_prism` with `corner_radius = min(width, height)/2` | `model.rounded_prism` |
-| Rounded or bevelled edges | `fillet` / `chamfer` with an edge selector | `edges` |
+| Rounded or bevelled edges | `fillet` / `chamfer` with an edge selector; two sizes `(a, b)`, `full_round=True` for the end of a plate | `edges` |
 | A primitive pointing along X or Z | `axis=` on `rounded_prism`, `revolve`, `dome`, `sectioned_solid` | `pitfalls` |
 | A local group moved/rotated together | `frame` + `place` | `placement` |
+| A polygon of more than about 12 sides that a parameter only shifts | `prism` at a fixed place, then `place(name, [prisms], frame=model.frame(origin=(0, 0, shift)))`: its sides stay plain lines | `pitfalls` |
 | Detail following an analytic family/path | `surface_point`, `path_point`, `path_tangent` | `dependencies` |
 | Attachment to an actual host face | `face_anchor` + `anchored_extrude` | `face_anchors` |
 | Curved panel, skin, recess or normal gap | `surface_patch`, then a Boolean if needed | `surface` |
 | Union, cut or common volume | `combine` with explicit inputs | `dependencies` |
-| Exact symmetry | Build one side, then native `mirror` | `model.mirror` |
-| Repeated element in a row or around an axis | `pattern(count=, step=)` / `pattern(count=, axis=, center=)`: one native feature | `model.pattern` |
+| Exact symmetry | Build one side, then native `mirror` (a default plane or a `plane`) | `model.mirror` |
+| Repeated element in a row or around an axis | `pattern(count=, step=)` / `pattern(count=, axis=, center=)`: one native feature; about a free axis or by an angle `axis=((point), (direction)), angle=`, along a curve `along=, follow=` | `model.pattern` |
 | Peg and socket, flush insert, hinge, collar, jointed limb, hollow cup | Start from a template | `templates` |
 | Inlay that wraps round a cylinder (mouth, label) | Ring intersected with a sector: template `curved_inlay`, not a wide `surface_patch` mask | `pitfalls` |
 | Panel, recess or panel outline (groove frame) on a cylinder or sphere | `surface_panel(name, radius=, angles=(a0, a1), heights=(h0, h1), depth=, outline='rect'/'frame', line_width=, mode='cut'/'raise')`, then a difference (cut) or union (raise) | `model.surface_panel` |
@@ -65,7 +72,10 @@ Difference inputs are never reordered: the first component is the target.
 | Glass, lens or emblem plate set into a pocket | `pocketed, piece = inlay(name, host, outline, inset=, thickness=)` | `recipes` |
 | Trim strip or window frame standing on a curved face | `raised_strip(name, host, outline, height)` | `recipes` |
 | A flat face cut into a curved body (a wedge, a bevel) | `facet(name, host, outline)` on a plane | `recipes` |
-| Panel gap, door or bonnet line along the real surface | `groove(name, host, points, width=)` | `recipes` |
+| Panel gap, door or bonnet line along the real surface | `groove(name, host, points, width=)`; `profile='v'` or `'rect'`; a groove that runs out to a point: `groove_run` | `recipes` |
+| Channel for a wire, a cord or a seal strip in a flat face | `channel(name, host, points, width, depth)` | `model.channel` |
+| Holes or a boss square to a curved wall | `surface_holes(name, host, points, diameter, depth)`; `on_surface(host, near)` gives point, normal and x direction for a `plane` | `model.surface_holes` |
+| Geometry two parts share, the other side of a joint | `include(file, only=[...])`; `grow(name, component, by)`; the piece a cutter takes out: `piece(name, cutter, clearance=)` | `model.include` |
 
 Use rounded sections for rounded members. A flat polygon extruded in depth will
 keep its slab-like character even if its Front outline matches. Choose the
@@ -133,7 +143,7 @@ native definition.
   (`SURFACE_PATCH_WIDE_MASK`): build a wrapped inlay as a ring intersected with
   a sector, template `curved_inlay`.
 - `surface_panel` replaces hand-written ring/sector helpers: one line and one
-  component (one of the 512) per panel or outline. Natively it is one sweep of
+  component (one of the 1024) per panel or outline. Natively it is one sweep of
   its section along the arc (a frame: two sweeps and a cut inside the component)
   with no equation-manager entry; an edit of its angles, heights or radius
   rewrites the curves in place. Against ring/sector intersections a part with
@@ -227,7 +237,11 @@ pod = model.knit("Pod", [skin, cap_a, cap_b])          # a closed solid
 - Curves (`curve`, `surface_curve`, one-loop outlines) are not consumed:
   neighbouring patches share the curve between them and `knit` joins them there.
   `knit` consumes its sheets, `thicken` its sheet, `cut_with_surface` its target
-  (the cutting sheet stays and may cut more); `planar_surface` consumes an outline.
+  (one sheet may cut several bodies; the last cut takes it out of the part unless
+  `keep_sheet=True`); `planar_surface` consumes an outline.
+- Closed sections with corners are joined corner k with corner k (`match='corners'`):
+  start every section at the same corner (`SECTION_STARTS_APART`). When SolidWorks
+  joins them a corner off, the build refuses the skin (`SECTION_MATCH_SHIFTED`).
 - Neighbouring curves run the same way (`SURFACE_CURVE_REVERSED`). Between the
   curves the skin follows a natural cubic through matching points (measured to
   0.002 mm); boundary and loft surfaces through the same curves are the same
@@ -251,9 +265,10 @@ pod = model.knit("Pod", [skin, cap_a, cap_b])          # a closed solid
   (name, visible); a later build shows the sheets it uses;
   `export_model` refuses a visible one (`VISIBLE_SURFACE_BODIES`: `hide_body`,
   then `save_document`). A boss `up_to_next` passes through sheets.
-- The draft of a knit that closes is an exact solid; thicken and
-  cut_with_surface are estimates (`estimated`). The live test measured all four
-  solids within 0.3 % of the draft volume.
+- The draft of a knit that closes is an exact solid, and so is what
+  cut_with_surface leaves when the sheet parts the body (measured within 0.07 % of
+  the native volume); thicken, and a cut whose sheet ends inside the body, are
+  estimates (`estimated`).
 
 ## Zones and trimmed sheets (6.40)
 
@@ -314,7 +329,7 @@ seam = model.groove("Seam", rest, [(20 * sin(radians(a)), 20 * cos(radians(a)), 
 - recess, inlay, raised_strip and facet expand into planes, outlines and extrudes
   named after the recipe (`<name>_Floor`, `<name>_FloorOutline`, `<name>_Pocket`,
   `<name>_Blank`, `<name>_TopOutline`, ...): listed with the components, counted
-  in the 512, and an edit rebuilds only what changed (a deeper recess: its floor
+  in the 1024, and an edit rebuilds only what changed (a deeper recess: its floor
   plane, floor outline and cut, then what is built on that body).
 - `groove` projects the spline onto the live host at every build, splits it at
   turns over 30 degrees and into pieces of at most `max_piece_mm`, and cuts a
@@ -386,8 +401,9 @@ check them against the intent of the patch.
 A failed edit restores the saved part; `NATIVE_REBUILD_FAILED` lists the failing
 native features in tree order with their component, and `likely_causes` holds
 only the warnings about that component. The same edit can be sent again after a
-`revert`. An identical edit that failed is answered from its receipt ("Not
-executed again"): change the program or pass a new `idempotency_key`.
+`revert`. An identical edit that failed in SolidWorks is answered from its receipt
+("Not executed again"): change the program or pass a new `idempotency_key`. One refused
+before anything changed runs again as it is.
 
 Working view follows useful completed components automatically, and create ends
 with the whole model framed. A camera warning leaves successful geometry intact;

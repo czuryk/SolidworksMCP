@@ -29,9 +29,11 @@ that left some bodies unchanged).
   for example) is saved as STL from all its faces. Bodies are never selected
   themselves: a selected body lost faces or came out empty on SW2026.
 - **Retries.** A mesh that fails the strict checks is written again from the faces
-  with the same tolerances, then with 0.6× the deviation and 7°, then 1.6× and 12°;
-  the export refuses the body only when all fail. `stl_attempts` in the manifest
-  lists every attempt.
+  with the same tolerances, with 0.6× the deviation and 7°, with the same deviation and
+  20° (on a bend of 0.3 mm the 10° limit asks for facets of 0.01 mm, which SolidWorks
+  folds over each other), with 1.6× and 12°, and with the same deviation and 30°; the
+  export refuses the body only when all fail. `stl_attempts` in the manifest lists every
+  attempt; a part of an exported assembly has `retessellated` with the settings that closed it.
 - **Facets.** The 10° angle limit applies, so a mesh has up to three times the
   facets of 6.33 at the same deviation. SolidWorks rounds the deviation up to its
   own grid (0.02 mm reads 0.020015 mm); the manifest keeps the values read back.

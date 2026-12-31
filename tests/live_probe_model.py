@@ -71,7 +71,10 @@ async def python(code):
     result, _, text = await call('expert_tools', {'action': 'call', 'name': 'execute_python',
                                                   'arguments': {'code': code}})
     assert result.get('success'), text[:2000]
-    return json.loads((result.get('data') or {}).get('stdout', '').strip().splitlines()[-1])
+    data = result.get('data') or {}
+    # A long output comes clipped, the whole text is in the file the answer names.
+    printed = Path(data['stdout_path']).read_text(encoding='utf-8') if data.get('stdout_path') else data.get('stdout', '')
+    return json.loads(printed.strip().splitlines()[-1])
 
 
 async def build(output, name, depth):
@@ -168,13 +171,19 @@ async def run(output, report, save):
     # Refusals before any ray.
     refusals = {}
     for label, arguments in (('w_in_plane', {'mode': 'height_map', 'frame': {**DOWN, 'w': [1, 0, 0]}, 'box': BOX}),
-                             ('rays_on_draft', {'mode': 'rays', 'source': 'draft',
-                                                'rays': [{'origin': [0, 30, 0], 'direction': [0, -1, 0]}]}),
                              ('plane_for_height_map', {'mode': 'height_map', 'frame': DOWN, 'box': BOX,
                                                        'plane': {'axis': 'Z'}})):
         refused, _, text = await call('probe_model', {'document_path': path, **arguments})
         refusals[label] = refused.get('error_name')
         assert not refused.get('success') and refused.get('error_name') == 'INVALID_ARGUMENT', text[:1500]
+    # Rays are native: on a built part source='draft' means that part (H-23), on a program alone they are refused.
+    ray = {'mode': 'rays', 'source': 'draft', 'rays': [{'origin': [0, 30, 0], 'direction': [0, -1, 0]}]}
+    cast, _, text = await call('probe_model', {'document_path': path, **ray})
+    assert cast.get('success') and cast['data']['source_chosen'].startswith('native'), text[:1500]
+    assert near(cast['data']['rays'][0]['hit']['distance'], 13), text[:1500]
+    refused, _, text = await call('probe_model', {'code': SOURCE.format(depth=3), **ray})
+    refusals['rays_on_program'] = refused.get('error_name')
+    assert not refused.get('success') and refused.get('error_name') == 'INVALID_ARGUMENT', text[:1500]
     report['refusals'] = refusals
     report['status'] = 'PROBE_MODEL_PASS'
 

@@ -189,8 +189,7 @@ class ObservationTests(unittest.TestCase):
         self.assertTrue(Path(frame['path']).name == 'three_quarter.png')
 
     def test_invalid_custom_views_are_rejected_before_capture(self):
-        for views in ([{'name': 'front', 'direction': [0, 0, -1]}],
-                      [{'name': 'a', 'direction': [0, 0, 0]}],
+        for views in ([{'name': 'a', 'direction': [0, 0, 0]}],
                       [{'name': 'a', 'direction': [0, 1, 0]}],
                       [{'name': 'a', 'direction': [0, 0, -1], 'up': [0, 0, 2]}],
                       [{'name': 'bad name', 'direction': [0, 0, -1]}],
@@ -198,6 +197,13 @@ class ObservationTests(unittest.TestCase):
                       [{'name': 'a'}], ['front', 'front'], ['perspective'], []):
             self.assert_code('INVALID_VIEWS', views=views)
         self.sw.take_screenshot.assert_not_called()
+
+    def test_a_camera_named_like_a_view_gets_a_name_of_its_own(self):
+        # A camera called top cost a refused call.
+        data = self.run_observe(views=['top', {'name': 'top', 'direction': [0, -1, 0.2], 'up': [0, 0, -1]}])
+        self.assertEqual([frame['view'] for frame in data['images']], ['top', 'top_cam'])
+        self.assertEqual(data['images'][1]['asked_name'], 'top')
+        self.assertNotIn('asked_name', data['images'][0])
 
     def test_flat_writes_predictable_paths_and_never_overwrites_silently(self):
         target = Path(self.temp.name) / 'views'

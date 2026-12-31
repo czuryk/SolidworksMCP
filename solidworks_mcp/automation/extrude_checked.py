@@ -316,11 +316,36 @@ def _select(target, interface, append, mark, doc, what):
         raise LookupError(f'Cannot select {what}')
 
 
+def _select_contours(profile, doc):
+    """Every contour of a profile sketch (mark 4): loops nested more than two deep are extruded only this way."""
+    sketch = native(com_get(native(profile, 'IFeature'), 'GetSpecificFeature2'), 'ISketch')
+    contours = list(com_get(sketch, 'GetSketchContours') or [])
+    if not contours:
+        raise LookupError('the contours of the profile sketch')
+    for index, contour in enumerate(contours):
+        if not native(contour, 'ISketchContour').Select2(index > 0, create_select_data(doc, 4)):
+            raise LookupError(f'contour {index + 1} of the profile sketch')
+
+
+def _select_way(way, doc):
+    """The line of a 3D sketch an extrude runs along (mark 16, measured on SW2026 SP2.1)."""
+    sketch = native(com_get(native(way, 'IFeature'), 'GetSpecificFeature2'), 'ISketch')
+    lines = list(com_get(sketch, 'GetSketchSegments') or [])
+    if len(lines) != 1 or not native(lines[0], 'ISketchSegment').Select4(True, create_select_data(doc, 16)):
+        raise LookupError('the line an extrude runs along')
+
+
 def build(automation, doc, kind, sketch_name, spec, flags, angle, scope, merge):
-    """One FeatureCut4 / FeatureExtrusion3 call with these flags: the feature, or None when SolidWorks refuses."""
+    """One FeatureCut4 / FeatureExtrusion3 call with these flags: the feature, or None when SolidWorks refuses.
+    spec['way']: a sketch of one line the extrude runs along; spec['all_contours']: every contour of the sketch."""
     doc.ClearSelection2(True)
-    _select(helpers.as_feature(sketch_name, doc), 'IFeature', False, SwFeatureMarks.PROFILE, doc,
-            f'the sketch {sketch_name}')
+    profile = helpers.as_feature(sketch_name, doc)
+    if spec.get('all_contours'):
+        _select_contours(profile, doc)
+    else:
+        _select(profile, 'IFeature', False, SwFeatureMarks.PROFILE, doc, f'the sketch {sketch_name}')
+    if spec.get('way') is not None:
+        _select_way(spec['way'], doc)
     end = spec['type']
     if end == 'up_to_body':
         _select(helpers.as_body(spec['body'], doc), 'IBody2', True, SwFeatureMarks.END_REFERENCE, doc, 'the end body')

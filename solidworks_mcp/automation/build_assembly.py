@@ -63,10 +63,16 @@ def component(name, doc=None):
 
 def find_component(doc, name):
     """A component by its Name2, nested ones too ('sub-1/part-1'): GetComponentByName finds only the top level
-    (probe p31), a nested one is found through GetChildren of its parents."""
+    (probe p31), a nested one is found through GetChildren of its parents. A name of the assembly program ('Pin' of
+    pin-1) finds its component as well."""
     assembly = typed(doc, 'IAssemblyDoc') or doc
     parts = name.split('/')
     found = assembly.GetComponentByName(parts[0])
+    if found is None:
+        from .assembly_reading import program_names
+        written = program_names(doc).get(parts[0])
+        if written:
+            parts[0], found = written, assembly.GetComponentByName(written)
     for depth in range(1, len(parts)):
         if found is None:
             return None
@@ -137,6 +143,12 @@ def add_components(items, doc=None):
         if not os.path.isfile(path):
             return {'ok': False, 'reason': 'FILE_NOT_FOUND', 'index': index, 'path': path, 'part_changed': False}
         specs.append((path, array, bool(item.get('fixed', True))))
+    from .same_name import needed, refusal, same_file, taken
+    others = taken(automation, [name for path, _, _ in specs for name in (
+        path, *(needed(path) if path.lower().endswith('.sldasm') else ()))])
+    if others:
+        told, details = refusal(automation, others, 'the assembly')
+        return {'ok': False, 'reason': 'DOCUMENT_NAME_TAKEN', **details, 'part_changed': False, 'message': told}
     import pythoncom
     from win32com.client import VARIANT
     assembly = typed(doc, 'IAssemblyDoc') or doc
@@ -156,11 +168,20 @@ def add_components(items, doc=None):
         actual = transform_array(item)
         answer = {'component': _name(item), 'file': os.path.basename(path), **placement(actual),
                   'fixed': bool(com_get(item, 'IsFixed', default=False)), 'placed': same_placement(array, actual)}
+        loaded = str(com_get(item, 'GetPathName', default='') or '')
+        if loaded and not same_file(loaded, path):
+            answer['loaded'] = loaded
         answer.pop('axes', None)
         if not answer['placed']:
             answer['requested'] = placement(array)
         answers.append(answer)
     ok = all(answer['placed'] and answer['fixed'] == spec[2] for answer, spec in zip(answers, specs))
+    if any('loaded' in answer for answer in answers):
+        return {'ok': False, 'components': answers, 'part_changed': True, 'reason': 'COMPONENT_OTHER_FILE',
+                'documents': [{'file': answer['file'], 'wanted': spec[0], 'loaded': answer['loaded']}
+                              for answer, spec in zip(answers, specs) if 'loaded' in answer][:12],
+                'message': 'SolidWorks put a file of the same name from another folder in (loaded): close it and insert '
+                           'the component again'}
     return {'ok': ok, 'components': answers, 'part_changed': True,
             **({} if ok else {'reason': 'PLACED_ELSEWHERE'})}
 
@@ -439,6 +460,10 @@ def unmeasured_components(automation, doc, items=None, expected_empty=(), meshes
             return
         if _graphics_only(item):
             source = mesh_source(str(com_get(item, 'GetPathName', default='') or ''), meshes.get(name))
+            if source is None and not meshes.get(name):
+                # SolidWorks itself gives the mesh of a graphics part.
+                from .graphics_mesh import graphics_mesh
+                source = graphics_mesh(automation, item)
             found.append({'component': name, 'reason': 'graphics_only', **({'mesh': str(source)} if source else {})})
             return
         found.append({'component': name, 'reason': 'no_bodies'})
@@ -463,46 +488,104 @@ def labelled_copies(item, kind=SOLID, nested=False):
     return [(f'{_name(item)}:{name}' if nested else name, copy) for name, copy in _placed_copies(item, kind)]
 
 
-def _pair_evidence(doc, first, second, min_clearance_mm, bodies=None):
-    """Overlap volume and least clearance of two components from every pair of their body copies. bodies (a list)
-    receives the overlapping pairs of bodies {a_body, b_body, volume_mm3, box_mm} (R-05)."""
+def _near_bodies(first, second, margin=None):
+    """[(distance of the boxes mm, (i, j))] of the pairs of body copies of two components, only those within margin when
+    it is given. A body whose box cannot be read counts as near."""
+    from .body_relations import body_box, box_distance
+
+    def box(copy):
+        try:
+            return body_box(copy)
+        except Exception:
+            return None
+    boxes_a, boxes_b = [box(copy) for _, copy in first], [box(copy) for _, copy in second]
+    pairs = []
+    for i, a in enumerate(boxes_a):
+        for j, b in enumerate(boxes_b):
+            gap = 0. if a is None or b is None else box_distance(a, b)
+            if margin is None or gap <= margin:
+                pairs.append((gap, (i, j)))
+    return pairs
+
+
+def _pair_evidence(doc, first, second, min_clearance_mm, bodies=None, near=None, detail=None, stop=None, tick=None):
+    """Overlap volume and least clearance of two components from the pairs of their body copies: (volume mm3, clearance
+    mm or None, its points, the error codes of the pairs that could not be measured).
+
+    near ([(box distance, (i, j))] of _near_bodies): the pairs of bodies to measure, all of them (an interference
+    check). Without it the pairs go from the nearest boxes on until no later one can be nearer
+    (pair_order.nearest_first): the true least clearance from a few measurements. bodies (a list) receives the
+    overlapping pairs of bodies {a_body, b_body, volume_mm3, box_mm} (R-05); detail (a dict) the pair of bodies of the
+    least clearance (nearest), the pairs that could not be measured (failed) and the reason a stop ended the search for
+    (stopped). tick() is called after every pair measured."""
     from .body_relations import measure_pair
-    volume, clearance, points, errors = 0., None, None, []
-    for name_a, a in first:
-        for name_b, b in second:
-            evidence = measure_pair(doc, a, b, {'min_clearance_mm': min_clearance_mm})
-            if evidence['relation'] == 'OVERLAP':
-                volume += float(evidence['intersection_volume_mm3'] or 0.)
-                if bodies is not None:
-                    bodies.append({'a_body': name_a, 'b_body': name_b,
-                                   'volume_mm3': round(float(evidence['intersection_volume_mm3'] or 0.), 4),
-                                   **({'box_mm': evidence['intersection_box_mm']}
-                                      if evidence.get('intersection_box_mm') else {})})
-            elif evidence['relation'] in ('SEPARATED', 'CONTACT_OR_NEAR'):
-                if clearance is None or evidence['clearance_mm'] < clearance:
-                    clearance, points = evidence['clearance_mm'], evidence.get('closest_points_mm')
-            else:
-                errors.extend(item.get('code') for item in evidence['errors'])
-    return volume, clearance, points, errors
+    from .pair_order import nearest_first
+    detail = detail if detail is not None else {}
+    found, errors, failed = {'volume': 0., 'clearance': None, 'points': None}, [], []
+
+    def measure(pair):
+        (name_a, a), (name_b, b) = first[pair[0]], second[pair[1]]
+        evidence = measure_pair(doc, a, b, {'min_clearance_mm': min_clearance_mm})
+        if tick is not None:
+            tick()
+        if evidence['relation'] == 'OVERLAP':
+            volume = float(evidence['intersection_volume_mm3'] or 0.)
+            found['volume'] += volume
+            if bodies is not None:
+                bodies.append({'a_body': name_a, 'b_body': name_b, 'volume_mm3': round(volume, 4),
+                               **({'box_mm': evidence['intersection_box_mm']}
+                                  if evidence.get('intersection_box_mm') else {})})
+            return 0.
+        if evidence['relation'] in ('SEPARATED', 'CONTACT_OR_NEAR'):
+            if found['clearance'] is None or evidence['clearance_mm'] < found['clearance']:
+                found.update(clearance=evidence['clearance_mm'], points=evidence.get('closest_points_mm'))
+                detail['nearest'] = (name_a, name_b)
+            return evidence['clearance_mm']
+        codes = [item.get('code') for item in evidence['errors']] or ['UNKNOWN']
+        errors.extend(codes)
+        failed.append({'a_body': name_a, 'b_body': name_b, 'errors': codes[:3]})
+        return None
+    candidates = near if near is not None else _near_bodies(first, second)
+    stopped = nearest_first(candidates, measure, keep=math.inf if near is not None else 0., stop=stop)[4]
+    if failed:
+        detail['failed'] = failed
+    if stopped:
+        detail['stopped'] = stopped
+    return found['volume'], found['clearance'], found['points'], errors
+
+
+NARROWEST = 10              # How many of the narrowest measured gaps an interference check lists
 
 
 def component_interference(automation, doc, names=None, min_clearance_mm=.1, max_pairs=200, manager=False,
-                           meshes=None, internal=False):
+                           meshes=None, internal=False, ignore=(), deadline=None, placed=None, reuse=None,
+                           results=None):
     """Overlaps and clearances below min_clearance_mm among the top-level components (default all), measured on
-    copies of their bodies in assembly coordinates; pairs whose boxes lie farther apart are skipped. manager=True
-    also asks SolidWorks' interference manager (about 1.5 s) and says whether both agree. H-08: a component imported
-    as graphics with a mesh (meshes {name: file}, or the <part>.mesh.stl beside its part) is measured by that mesh
-    against the tessellation of the others (method: mesh). R-05: every overlap names its pairs of bodies with their
-    volume and box (bodies); internal=True also checks the pairs of bodies inside each multibody component
-    (internal_overlaps, internal_too_close)."""
+    copies of their bodies in assembly coordinates. manager=True also asks SolidWorks' interference manager (about 1.5
+    s) and says whether both agree. H-08: a component imported as graphics with a mesh (meshes {name: file}, or the
+    <part>.mesh.stl beside its part) is measured by that mesh against the tessellation of the others (method: mesh).
+    R-05: every overlap names its pairs of bodies with their volume and box (bodies); internal=True also checks the
+    pairs of bodies inside each multibody component (internal_overlaps, internal_too_close).
+
+    Only bodies whose own boxes lie within the limit are measured, the nearest first, and a pair of
+    components in ignore ([(a, b)]) not at all. deadline (time.monotonic()) or cancel_operation ends the check between
+    two pairs of bodies: passed false, reason BUDGET or CANCELLED, not_checked_pairs. A pair that could not be
+    measured is in unknown and fails the check (reason UNMEASURED). narrowest lists the least gaps measured. placed
+    ({name: labelled copies}) is filled and used again by the other checks of a run; reuse (check_reuse.CheckReuse)
+    answers the pairs of components that have not changed since the last run, results (a list) receives every pair for
+    it."""
     from .body_relations import CLEARANCE_SLACK_MM, CONTACT_MM, box_distance
+    from .cancellation import stopper
+    from .pair_order import pair_memory
     started = time.perf_counter()
     if isinstance(min_clearance_mm, bool) or not isinstance(min_clearance_mm, (int, float)) or \
             not 0 <= min_clearance_mm <= 100:
         raise ValueError('min_clearance_mm is 0 to 100 mm')
     if isinstance(max_pairs, bool) or not isinstance(max_pairs, int) or not 1 <= max_pairs <= MAX_COMPONENT_PAIRS:
         raise ValueError(f'max_pairs is 1 to {MAX_COMPONENT_PAIRS}')
-    with read_scope(automation):
+    ignored = {tuple(sorted(pair)) for pair in ignore or ()}
+    stop, runtime = stopper(deadline), getattr(automation, '_runtime', None)
+    with read_scope(automation), pair_memory():
         items = {_name(item): item for item in _tree_components(automation, doc)}
         if names is not None:
             missing = [name for name in names if name not in items]
@@ -511,91 +594,153 @@ def component_interference(automation, doc, names=None, min_clearance_mm=.1, max
             items = {name: items[name] for name in names}
         copies, boxes, skipped = {}, {}, []
         for name, item in items.items():
-            placed = labelled_copies(item)
-            if not placed:
+            made = (placed or {}).get(name) or labelled_copies(item)
+            if not made:
                 skipped.append(name)
                 continue
-            copies[name] = placed
-            boxes[name] = _box([copy for _, copy in placed])
+            if placed is not None:
+                placed[name] = made
+            copies[name] = made
+            boxes[name] = _box([copy for _, copy in made])
         ordered = list(copies)
         margin = float(min_clearance_mm) + CLEARANCE_SLACK_MM
-        candidates, pruned = [], 0
+        candidates, pruned, left_out, known = [], 0, 0, []
         for index, a in enumerate(ordered):
             for b in ordered[index + 1:]:
-                gap = box_distance(boxes[a], boxes[b])
-                if gap > margin:
+                if tuple(sorted((a, b))) in ignored:
+                    left_out += 1
+                    continue
+                if box_distance(boxes[a], boxes[b]) > margin:
                     pruned += 1
+                    continue
+                before = reuse.pair(a, b, float(min_clearance_mm)) if reuse is not None else None
+                if before is not None:
+                    known.append(before)
+                    continue
+                near = _near_bodies(copies[a], copies[b], margin)
+                if near:
+                    candidates.append((min(gap for gap, _ in near), a, b, near))
                 else:
-                    candidates.append((gap, a, b))
-        candidates.sort()
+                    pruned += 1             # the boxes of the components meet, those of their bodies do not
+        candidates.sort(key=lambda entry: entry[:3])
         checked = candidates[:max_pairs]
-        overlaps, close, unknown = [], [], []
-        runtime = getattr(automation, '_runtime', None)
-        for done, (_, a, b) in enumerate(checked):
+        overlaps, close, unknown, gaps, not_checked, stopped = [], [], [], [], [], None
+        total, done = sum(len(near) for *_, near in checked), 0
+        label = ''
+
+        def tick():
+            nonlocal done
+            done += 1
             if runtime is not None:
                 # A long interference check reports each pair.
                 try:
-                    runtime.record_progress('interference', completed=done, total=len(checked), unit='pairs',
-                                            pair=f'{a} - {b}')
+                    runtime.record_progress('interference', completed=done, total=total, unit='body_pairs', pair=label)
                 except Exception:
                     pass
-            pairs_of_bodies = []
+
+        def sort_in(entry):
+            """One measured pair of components into overlaps, too_close and the narrowest gaps."""
+            if 'volume_mm3' in entry:
+                overlaps.append({key: entry[key] for key in ('a', 'b', 'method', 'volume_mm3', 'bodies',
+                                                             'bodies_not_listed', 'box_mm') if key in entry})
+                return
+            clearance = entry.get('clearance_mm')
+            if clearance is None:
+                return
+            gaps.append({key: entry[key] for key in ('a', 'b', 'a_body', 'b_body', 'method', 'clearance_mm')
+                         if key in entry})
+            if clearance + CLEARANCE_SLACK_MM < min_clearance_mm:
+                close.append({key: entry[key] for key in ('a', 'b', 'method', 'clearance_mm') if key in entry} |
+                             ({'contact': True} if clearance <= CONTACT_MM else {}) |
+                             ({'points_mm': entry['points_mm']} if entry.get('points_mm') else {}))
+        for entry in known:
+            sort_in(entry)
+        for index, (_, a, b, near) in enumerate(checked):
+            stopped = stopped or stop()
+            if stopped:
+                not_checked = [[a, b] for _, a, b, _ in checked[index:]]
+                break
+            label = f'{a} - {b}'
+            pairs_of_bodies, detail = [], {}
             volume, clearance, points, errors = _pair_evidence(doc, copies[a], copies[b], min_clearance_mm,
-                                                               pairs_of_bodies)
+                                                               pairs_of_bodies, near=near, detail=detail, stop=stop,
+                                                               tick=tick)
+            entry = {'a': a, 'b': b}
             if volume > 0:
                 pairs_of_bodies.sort(key=lambda pair: -pair['volume_mm3'])
-                overlaps.append({'a': a, 'b': b, 'volume_mm3': round(volume, 4), 'bodies': pairs_of_bodies[:8],
-                                 **({'bodies_not_listed': len(pairs_of_bodies) - 8} if len(pairs_of_bodies) > 8
-                                    else {})})
-            elif clearance is not None and clearance + CLEARANCE_SLACK_MM < min_clearance_mm:
-                close.append({'a': a, 'b': b, 'clearance_mm': round(clearance, 4),
-                              **({'contact': True} if clearance <= CONTACT_MM else {}),
-                              **({'points_mm': [[round(v, 3) for v in p] for p in points]} if points else {})})
-            elif errors and clearance is None:
-                unknown.append({'a': a, 'b': b, 'errors': errors[:3]})
+                entry.update(volume_mm3=round(volume, 4), bodies=pairs_of_bodies[:8],
+                             **({'bodies_not_listed': len(pairs_of_bodies) - 8} if len(pairs_of_bodies) > 8 else {}))
+            elif clearance is not None:
+                body_a, body_b = detail.get('nearest') or (None, None)
+                entry.update(clearance_mm=round(clearance, 4), a_body=body_a, b_body=body_b,
+                             **({'points_mm': [[round(v, 3) for v in p] for p in points]} if points else {}))
+            sort_in(entry)
+            if errors:
+                # Another pair of bodies in 50 mm does not make up for one that could not be measured.
+                unknown.append({'a': a, 'b': b, 'errors': errors[:3],
+                                **({'bodies': detail['failed'][:8]} if detail.get('failed') else {})})
+            if detail.get('stopped'):
+                stopped = detail['stopped']
+                not_checked = [[a, b] for _, a, b, _ in checked[index:]]
+                break
+            if results is not None and not errors:
+                results.append({**entry, 'limit_mm': float(min_clearance_mm)})
+        if results is not None:
+            results.extend(known)
         # What the copies could not cover (meshes, lightweight, parts of a
         # subassembly that did not load) is named, and fails the answer instead of passing silently.
         unmeasured = unmeasured_components(automation, doc, items=list(items.values()), meshes=meshes)
         # R-05: the pairs of bodies inside each multibody component.
-        inside = _internal_pairs(doc, copies, float(min_clearance_mm)) if internal else None
+        inside = _internal_pairs(doc, copies, float(min_clearance_mm), stop) if internal and not stopped else None
+        stopped = stopped or (inside or {}).get('stopped')
         # H-08: the components with a mesh are measured by it against every other component near them.
-        mesh_pairs = _mesh_interference(doc, items, copies, boxes, unmeasured, meshes, float(min_clearance_mm),
-                                        margin)
+        mesh_pairs, mesh_left, mesh_stopped = ([], [], stopped) if stopped else _mesh_interference(
+            doc, items, copies, boxes, unmeasured, meshes, float(min_clearance_mm), margin, ignored, stop, runtime)
+        stopped = stopped or mesh_stopped
+        not_checked += mesh_left
         for found in mesh_pairs:
             entry = {'a': found['a'], 'b': found['b'], 'method': 'mesh'}
             evidence = found['evidence']
             if evidence['relation'] == 'OVERLAP':
-                overlaps.append({**entry, 'volume_mm3': round(evidence['intersection_volume_mm3'], 4),
-                                 **({'box_mm': evidence['intersection_box_mm']}
-                                    if evidence.get('intersection_box_mm') else {})})
-            elif evidence.get('clearance_mm') is not None and evidence['relation'] != 'UNKNOWN' and \
-                    evidence['clearance_mm'] + CLEARANCE_SLACK_MM < min_clearance_mm:
-                close.append({**entry, 'clearance_mm': round(evidence['clearance_mm'], 4),
-                              **({'contact': True} if evidence['clearance_mm'] <= CONTACT_MM else {})})
+                entry.update(volume_mm3=round(evidence['intersection_volume_mm3'], 4),
+                             **({'box_mm': evidence['intersection_box_mm']} if evidence.get('intersection_box_mm')
+                                else {}))
             elif evidence['relation'] == 'UNKNOWN':
                 unknown.append({**entry, 'errors': [item.get('code') for item in evidence['errors']][:3]})
+                continue
+            elif evidence.get('clearance_mm') is not None:
+                entry['clearance_mm'] = round(evidence['clearance_mm'], 4)
+            sort_in(entry)
         copies = None
         items = None
-    total = len(ordered) * (len(ordered) - 1) // 2
+    total_pairs = len(ordered) * (len(ordered) - 1) // 2
     failing = failing_unmeasured(unmeasured)
-    answer = {'components': len(ordered), 'pairs': total, 'pruned_by_box': pruned, 'checked': len(checked),
-              'not_checked': len(candidates) - len(checked), 'min_clearance_mm': float(min_clearance_mm),
-              'overlaps': overlaps, 'too_close': close, 'unknown': unknown,
+    gaps.sort(key=lambda entry: entry['clearance_mm'])
+    answer = {'components': len(ordered), 'pairs': total_pairs, 'pruned_by_box': pruned,
+              'checked': len(checked) - (len(not_checked) - len(mesh_left)),
+              'not_checked': len(candidates) - len(checked) + len(not_checked), 'body_pairs_measured': done,
+              'min_clearance_mm': float(min_clearance_mm), 'overlaps': overlaps, 'too_close': close,
+              'unknown': unknown,
               'passed': (not overlaps and not close and not unknown and len(candidates) == len(checked)
-                         and not failing and not (inside or {}).get('overlaps')
-                         and not (inside or {}).get('too_close')),
+                         and not stopped and not failing and not (inside or {}).get('overlaps')
+                         and not (inside or {}).get('too_close') and not (inside or {}).get('unknown')),
               'unmeasured_components': split_unmeasured(unmeasured)[0][:64],
               **({'mesh_components': split_unmeasured(unmeasured)[1][:64]} if split_unmeasured(unmeasured)[1] else {}),
-              'method': 'copies of the component bodies in assembly coordinates: Boolean intersection and '
-                        'ClosestDistance (body_relations.measure_pair)',
+              **({'narrowest': gaps[:NARROWEST]} if gaps else {}),
+              **({'ignored_pairs': left_out} if left_out else {}), **({'reused_pairs': len(known)} if known else {}),
+              'method': 'copies of the component bodies in assembly coordinates: ClosestDistance, and the Boolean '
+                        'intersection where bodies touch or one could hold the other (body_relations.measure_pair)',
               'elapsed_ms': round((time.perf_counter() - started) * 1000)}
-    if failing:
+    if stopped:
+        answer.update(reason=stopped, not_checked_pairs=not_checked[:48])
+    elif failing or unknown or (inside or {}).get('unknown'):
         answer['reason'] = 'UNMEASURED'
     if mesh_pairs:
         answer['mesh_pairs'] = len(mesh_pairs)
     if inside is not None:
         answer.update(internal_overlaps=inside['overlaps'], internal_too_close=inside['too_close'],
-                      internal_pairs_checked=inside['checked'])
+                      internal_pairs_checked=inside['checked'],
+                      **({'internal_unknown': inside['unknown']} if inside['unknown'] else {}))
     if skipped:
         answer['without_bodies'] = skipped[:24]
     if manager:
@@ -603,12 +748,13 @@ def component_interference(automation, doc, names=None, min_clearance_mm=.1, max
     return answer
 
 
-def _internal_pairs(doc, copies, min_clearance_mm):
+def _internal_pairs(doc, copies, min_clearance_mm, stop=None):
     """Overlaps and clearances below min_clearance_mm of the pairs of bodies
     inside each multibody component (the checks of an assembly never looked inside a part: four overlaps of a
-    brick shell with posts were found only by a script of its own). {overlaps, too_close, checked}."""
+    brick shell with posts were found only by a script of its own). {overlaps, too_close, unknown, checked} and stopped
+    (BUDGET, CANCELLED) when stop() ended it."""
     from .body_relations import CLEARANCE_SLACK_MM, CONTACT_MM, box_distance, measure_pair
-    overlaps, close, checked = [], [], 0
+    overlaps, close, unknown, checked, stopped = [], [], [], 0, None
     for component, placed in copies.items():
         if len(placed) < 2:
             continue
@@ -616,6 +762,9 @@ def _internal_pairs(doc, copies, min_clearance_mm):
         for i in range(len(placed)):
             for j in range(i + 1, len(placed)):
                 if box_distance(boxes[i], boxes[j]) > min_clearance_mm + CLEARANCE_SLACK_MM:
+                    continue
+                stopped = stopped or (stop() if stop is not None else None)
+                if stopped:
                     continue
                 checked += 1
                 evidence = measure_pair(doc, placed[i][1], placed[j][1], {'min_clearance_mm': min_clearance_mm})
@@ -628,18 +777,23 @@ def _internal_pairs(doc, copies, min_clearance_mm):
                         evidence['clearance_mm'] + CLEARANCE_SLACK_MM < min_clearance_mm:
                     close.append({**entry, 'clearance_mm': round(evidence['clearance_mm'], 4),
                                   **({'contact': True} if evidence['clearance_mm'] <= CONTACT_MM else {})})
+                elif evidence['relation'] == 'UNKNOWN':
+                    unknown.append({**entry, 'errors': [item.get('code') for item in evidence.get('errors') or []][:3]})
     overlaps.sort(key=lambda item: -item['volume_mm3'])
-    return {'overlaps': overlaps[:64], 'too_close': close[:64], 'checked': checked}
+    return {'overlaps': overlaps[:64], 'too_close': close[:64], 'unknown': unknown[:64], 'checked': checked,
+            **({'stopped': stopped} if stopped else {})}
 
 
-def _mesh_interference(doc, items, copies, boxes, unmeasured, meshes, min_clearance_mm, margin):
-    """H-08: [{a, b, evidence}] of every pair of a component measured by its mesh with another component whose box
-    lies within margin of it (mesh_pairs.pair_evidence). The components with body copies are tessellated once."""
+def _mesh_interference(doc, items, copies, boxes, unmeasured, meshes, min_clearance_mm, margin, ignored=(), stop=None,
+                       runtime=None):
+    """H-08: ([{a, b, evidence}], [pairs a stop left out], its reason) of every pair of a component measured by its mesh
+    with another component whose box lies within margin of it (mesh_pairs.pair_evidence). The components with body
+    copies are tessellated once."""
     from .mesh_pairs import MeshItem, box_gap, component_item, pair_evidence, part_triangles, placed
     from .native_mesh import body_mesh
     measured = [entry for entry in unmeasured if entry.get('mesh')]
     if not measured:
-        return []
+        return [], [], None
     tessellated = {}
 
     def solid_item(name):
@@ -664,7 +818,7 @@ def _mesh_interference(doc, items, copies, boxes, unmeasured, meshes, min_cleara
         if triangles is None or not len(triangles):
             continue
         mesh_items[name] = MeshItem(name, placed(triangles, transform_array(item)), source=entry['mesh'])
-    found, seen = [], set()
+    found, seen, left, stopped = [], set(), [], None
     for name, mesh in mesh_items.items():
         top = name.split('/')[0]
         others = [(other, None) for other in boxes if other != top] + \
@@ -675,12 +829,22 @@ def _mesh_interference(doc, items, copies, boxes, unmeasured, meshes, min_cleara
                 continue
             seen.add(key)
             other_box = other_mesh.box if other_mesh is not None else boxes[other]
-            if box_gap(mesh.box, other_box) > margin:
+            if key in ignored or box_gap(mesh.box, other_box) > margin:
                 continue
+            stopped = stopped or (stop() if stop is not None else None)
+            if stopped:
+                left.append([name, other])
+                continue
+            if runtime is not None:
+                try:
+                    runtime.record_progress('interference_meshes', completed=len(found), unit='pairs',
+                                            pair=f'{name} - {other}')
+                except Exception:
+                    pass
             evidence = pair_evidence(mesh, other_mesh if other_mesh is not None else solid_item(other),
                                      min_clearance_mm)
             found.append({'a': name, 'b': other, 'evidence': evidence})
-    return found
+    return found, left, stopped
 
 
 def manager_interference(doc, overlaps=None):
@@ -721,9 +885,13 @@ def clearance(a, b, doc=None):
         copies_a, copies_b = _placed_copies(first), _placed_copies(second)
         if not copies_a or not copies_b:
             return {'a': _name(first), 'b': _name(second), 'relation': 'UNKNOWN', 'reason': 'NO_BODIES'}
-        volume, distance, points, errors = _pair_evidence(doc, copies_a, copies_b, 0.)
+        detail = {}
+        volume, distance, points, errors = _pair_evidence(doc, copies_a, copies_b, 0., detail=detail)
         copies_a = copies_b = None
     answer = {'a': _name(first), 'b': _name(second)}
+    if errors:
+        # The number stands for the pairs of bodies that were measured only.
+        answer.update(incomplete=True, unmeasured_bodies=detail['failed'][:8])
     if volume > 0:
         answer.update(relation='OVERLAP', clearance_mm=0., overlap_mm3=round(volume, 4))
     elif distance is not None:

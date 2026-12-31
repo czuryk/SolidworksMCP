@@ -67,6 +67,11 @@ class BodyOperations:
 
     def _find_body(self, doc, name: str):
         """Find a solid body by exact name (hidden bodies included)."""
+        # One read per body instead of three: a Boolean of 100 bodies looks up every one of them (com_lists).
+        from .com_lists import solid_bodies, untyped
+        bodies = solid_bodies(doc)
+        if bodies is not None:
+            return next((untyped(body) for body in bodies if body.Name == name), None)
         for body in self._get_solid_bodies(doc, include_hidden=True):
             if com_get(body, "Name", default="") == name:
                 return body
@@ -130,8 +135,10 @@ class BodyOperations:
             if err:
                 return err
 
-            bodies = self._get_solid_bodies(doc, include_hidden)
-            items = [self._body_info(b, unit) for b in bodies]
+            from .com_lists import every_solid_body
+            from .com_utils import read_scope
+            with read_scope(self):
+                items = [self._body_info(b, unit) for b in every_solid_body(self, doc, not include_hidden)]
             unit_str = unit or self._units.default_unit.value
 
             return self._result(True, f"{len(items)} solid body(ies)",

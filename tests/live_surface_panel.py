@@ -143,9 +143,16 @@ async def main(options):
             save()
             print('edit', json.dumps(entry, default=str)[:2500], flush=True)
         closed, _, _ = await call('expert_tools', {'action': 'call', 'name': 'close_document',
-                                                   'arguments': {'save': False}})
+                                                   'arguments': {'document_path': path, 'save': False}})
+    entries = [report.get(label) or {} for label in ('panels', 'edit', 'hand_made')]
+    # The draft within 1 % of every native body.
+    good = all(entry.get('success') and not entry.get('inspect_error') and entry.get('volume_delta')
+               and all(abs(delta) < .01 * entry['native_volumes'][name] for name, delta in entry['volume_delta'].items())
+               for entry in entries)
+    report['status'] = 'SURFACE_PANEL_PASS' if good else 'SURFACE_PANEL_FAIL'
     report['finished_at'] = time.time()
     save()
+    print(report['status'], flush=True)
 
 
 if __name__ == '__main__':

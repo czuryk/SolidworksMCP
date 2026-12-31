@@ -12,7 +12,9 @@ Measured on SW2026 SP2.1 (probes p43-p47 of 20.12.2026):
   they lie in a folder, holding a whole folder when its head is selected. (1) made no empty folder;
 - DeleteSelection2(swDelete_Advanced) of a folder deletes it and its end tag; its features stay where they are;
 - with the FeatureManager tree switched off (build_scope of a build or edit), InsertFeatureTreeFolder2 answered None
-  after folders were deleted, and made the folder once the tree was on again (p50b): sync_folders switches it on.
+  after folders were deleted, and made the folder once the tree was on again (p50b): sync_folders switches it on;
+- with the tree on one Select2 of a large part cost 63 ms, a minute for 980 features: the entries of a folder are
+  selected with one MultiSelect2.
 
 So an edit keeps the tree as a fresh create of the same program makes it: every component it builds goes right after
 the component before it in the program (moved across folder rows only, never across a feature), and the folders are
@@ -28,7 +30,7 @@ import time
 from contextlib import contextmanager
 
 from .com_utils import com_get, typed
-from .feature_folders import END_TAG, FOLDER_TYPE
+from .feature_folders import FOLDER_TYPE, is_end_tag, spans as folder_spans
 
 logger = logging.getLogger(__name__)
 
@@ -72,10 +74,10 @@ class TreeModel:
         return cls([entry.name for entry in top], rows, absorbed, owners(ownership))
 
     def is_tag(self, name):
-        return name in self.rows and name.endswith(END_TAG)
+        return name in self.rows and is_end_tag(name)
 
     def is_head(self, name):
-        return name in self.rows and not name.endswith(END_TAG)
+        return name in self.rows and not is_end_tag(name)
 
     def path_before(self, gap):
         """The folder heads open at a gap (the place before names[gap]), outermost first."""
@@ -287,17 +289,7 @@ def _walk(automation, doc):
 
 def _spans(top):
     """{folder: (start, end)} of the folders in a walk (heads paired with end tags, nested)."""
-    found, stack = {}, []
-    for index, entry in enumerate(top):
-        if entry.type != FOLDER_TYPE:
-            continue
-        if entry.name.endswith(END_TAG):
-            if stack:
-                name, start = stack.pop()
-                found[name] = (start, index)
-        else:
-            stack.append((entry.name, index))
-    return found
+    return {name: (item['start'], item['end']) for name, item in folder_spans(top).items()}
 
 
 def _parent_of(spans, index):
@@ -374,8 +366,9 @@ def sync_folders(automation, doc, program, native):
     _sync(automation, doc, pieces, by_name, ours, owner, support, summary, delete, manager)
     # 3. What the tree holds now: the record of the next sync and the inventory.
     from .shape_parametric import feature_inventory
-    top, _ = _walk(automation, doc)
+    top, absorbed = _walk(automation, doc)
     present = {entry.name for entry in top if entry.type == FOLDER_TYPE}
+    _report_state(top, absorbed, pieces, by_name, owner, summary)
     native['folders'] = [{'name': piece['name'], 'parent': piece['parent'], 'components': list(piece['components'])}
                          for piece in pieces if piece['name'] in present]
     native['feature_inventory'] = feature_inventory(automation, doc)
@@ -383,6 +376,31 @@ def sync_folders(automation, doc, program, native):
     if not summary['warnings']:
         del summary['warnings']
     return summary
+
+
+def _report_state(top, absorbed, pieces, by_name, owner, summary):
+    """What the folders hold now, read back from the tree: a program folder without some of its components, or with
+    those of another one, and empty folders the program does not name (an edit of 6.46.0rc67 and earlier could leave
+    one; they keep their name taken and may be the user's, so they are named, not deleted)."""
+    spans, named = _spans(top), {item.get('folder') for item in summary['warnings']}
+    for piece in pieces:
+        name = piece['name']
+        if name not in spans or name in named:
+            continue
+        start, end = spans[name]
+        wanted = set(_subtree(by_name, name))
+        shown = {owner[entry.name] for entry in top if entry.name not in absorbed and owner.get(entry.name) in wanted}
+        inside = {owner[entry.name] for entry in top[start + 1:end] if entry.name not in absorbed
+                  and entry.name in owner}
+        if inside != shown:
+            summary['warnings'].append({'code': 'FOLDER_CONTENTS_DIFFER', 'folder': name,
+                                        **({'missing': sorted(shown - inside)[:12]} if shown - inside else {}),
+                                        **({'foreign': sorted(inside - shown)[:12]} if inside - shown else {})})
+    empty = [name for name, (start, end) in spans.items() if end == start + 1 and name not in by_name]
+    if empty:
+        summary['empty_folders'] = {'folders': sorted(empty)[:24],
+                                    'action': 'not in the program and without features: expert_tools delete_features '
+                                              'with these names removes them'}
 
 
 def _sync(automation, doc, pieces, by_name, ours, owner, support, summary, delete, manager):
@@ -393,7 +411,7 @@ def _sync(automation, doc, pieces, by_name, ours, owner, support, summary, delet
     top, absorbed = _walk(automation, doc)
     spans = _spans(top)
     names = [entry.name for entry in top]
-    wrong = []
+    wrong, grow = [], []
     # An absorbed sketch is shown under its feature wherever the walk lists it (the walk put the absorbed path sketch
     # of a fan of a large part before the head of the folder its feature is in): only the other entries count.
     visible = [(index, item) for index, item in enumerate(names) if item not in absorbed]
@@ -406,13 +424,34 @@ def _sync(automation, doc, pieces, by_name, ours, owner, support, summary, delet
             wanted = set(_subtree(by_name, name))
             entries = [index for index, item in visible if owner.get(item) in wanted]
             shown = {owner[item] for index, item in visible if owner.get(item) in wanted}
-            keep = (inside == shown and all(start < index < end for index in entries)
-                    and _parent_of(spans, start) == piece['parent'])
+            placed = _parent_of(spans, start) == piece['parent']
+            keep = inside == shown and all(start < index < end for index in entries) and placed
+            if not keep and placed and inside and inside <= wanted:
+                # The folder holds only its own components and some of them are elsewhere (built at the end of
+                # a tree that is not in program order): they go in, the folder is not made again around a gap.
+                outside = [names[index] for index in entries if not start < index < end]
+                members = [item for index, item in visible if start < index < end and top[index].type != FOLDER_TYPE
+                           and _parent_of(spans, index) == name]
+                if members:
+                    grow.append((name, outside, members[-1]))
+                    continue
         (summary['kept'] if keep else wrong).append(name)
-    missing = [piece for piece in pieces if piece['name'] not in summary['kept']]
-    if not wrong and not missing:
+    growing = {name for name, _, _ in grow}
+    missing = [piece for piece in pieces if piece['name'] not in summary['kept'] and piece['name'] not in growing]
+    if not wrong and not missing and not grow:
         return
     with tree_refresh(doc):
+        for name, outside, last in grow:
+            from .tree_edits import move_into_folder
+            left = move_into_folder(automation, doc, outside, last)
+            summary['kept'].append(name)
+            if len(left) < len(outside):
+                summary.setdefault('grown', []).append(name)
+            if left:
+                summary['warnings'].append({'code': 'FOLDER_INCOMPLETE', 'folder': name, 'outside': left[:12],
+                                            'action': 'SolidWorks did not move these features into the folder (they '
+                                                      'depend on features after it): create with replace=true builds '
+                                                      'the part in program order with its folders'})
         for name in wrong:
             if delete(name):
                 summary['deleted'].append(name)
@@ -423,13 +462,16 @@ def _sync(automation, doc, pieces, by_name, ours, owner, support, summary, delet
 
 def _make(automation, doc, pieces, missing, by_name, owner, support, summary, delete, manager):
     """Step 2 of sync_folders: the missing pieces, outer ones first, each a folder around the features of its
-    components."""
+    components. The tree is walked once and kept up to date: a folder made puts its head before and its end tag after
+    the entries it holds and moves nothing (a walk of a thousand features takes about a second)."""
+    from .feature_index import TreeEntry
+    from .tree_edits import select_features
     depth = {}
     for piece in pieces:
         depth[piece['name']] = 0 if piece['parent'] is None else depth.get(piece['parent'], 0) + 1
+    top, absorbed = _walk(automation, doc) if missing else ([], set())
     for piece in sorted(missing, key=lambda p: depth[p['name']]):
         name = piece['name']
-        top, absorbed = _walk(automation, doc)
         spans = _spans(top)
         names = [entry.name for entry in top]
         if name in spans:
@@ -460,17 +502,14 @@ def _make(automation, doc, pieces, missing, by_name, owner, support, summary, de
                                                   'replace=true builds the part in program order with its folders'})
             continue
         selection = [item for index, item in enumerate(names[low:high + 1], start=low)
-                     if item not in absorbed and not item.endswith(END_TAG) and _parent_of(spans, index) == parent]
-        doc.ClearSelection2(True)
-        for index, item in enumerate(selection):
-            feature = automation._find_feature(doc, item)
-            if feature is None or not feature.Select2(index > 0, 0):
-                selection = None
-                break
-        made = manager.InsertFeatureTreeFolder2(FOLDER_CONTAINING) if selection else None
+                     if item not in absorbed and not is_end_tag(item, top[index].type)
+                     and _parent_of(spans, index) == parent]
+        chosen = select_features(automation, doc, selection)
+        made = manager.InsertFeatureTreeFolder2(FOLDER_CONTAINING) if chosen else None
         doc.ClearSelection2(True)
         if made is None:
             summary['warnings'].append({'code': 'FOLDER_NOT_MADE', 'folder': name, 'components': sorted(wanted)[:12]})
+            top, absorbed = _walk(automation, doc)
             continue
         made = typed(made, 'IFeature')
         if automation._find_feature(doc, name) is not None:
@@ -487,5 +526,8 @@ def _make(automation, doc, pieces, missing, by_name, owner, support, summary, de
             summary['warnings'].append({'code': 'FOLDER_NAME_TAKEN', 'folder': name,
                                         'action': 'another feature of the part has this name: name the folder '
                                                   'differently in model.folder'})
+            top, absorbed = _walk(automation, doc)
             continue
         summary['made'].append(name)
+        top[high + 1:high + 1] = [TreeEntry(name + '___EndTag___', FOLDER_TYPE)]
+        top[low:low] = [TreeEntry(name, FOLDER_TYPE)]

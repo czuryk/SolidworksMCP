@@ -51,8 +51,16 @@ def hex_color(rgb):
     return '#' + ''.join(f'{int(round(v * 255)):02x}' for v in rgb_unit(rgb))
 
 
+def whole_step(value):
+    """A colour channel (0..1) as the whole step of 255 it means, a quarter of a step above it: SolidWorks cuts what is
+    written down to a step, so 0.4941 (126 of 255 read back and rounded) became 125 (125 of the 256 steps lost one that
+    way)."""
+    step = round(float(value) * 255.)
+    return min(1., (step + .25) / 255.) if step > 0 else 0.
+
+
 def material_values(rgb, transparency=0.):
-    r, g, b = rgb_unit(rgb)
+    r, g, b = (whole_step(v) for v in rgb_unit(rgb))
     transparency = 0. if transparency is None else max(0., min(1., float(transparency)))
     return [r, g, b, *PROPERTIES, transparency, 0.]
 
@@ -100,6 +108,7 @@ def set_material_values(target, values, attribute='MaterialPropertyValues'):
     """
     from win32com.client import VARIANT
     values = list(values.value) if isinstance(values, VARIANT) else [float(v) for v in values]
+    values = [whole_step(v) if index < 3 and 0. <= v <= 1. else v for index, v in enumerate(values)]
     APPEARANCE_WRITES[0] += 1
     setattr(target, attribute, array_r8(values))
     back = com_get(target, attribute, default=None)
@@ -217,23 +226,47 @@ def _component_scopes(record):
             owner = (components.get(owner) or {}).get('consumed_by')
     # The pieces a split region cut out of the faces of its host belong to the split feature: they are still faces
     # of the host (and of whatever consumed it).
-    for node in ((record or {}).get('program') or {}).get('nodes') or []:
-        if node.get('kind') == 'split_region':
-            geometry = node.get('geometry') or {}
-            host = (geometry.get('seeds') or [None])[(geometry.get('roles') or {}).get('host', 0)]
-            for scope in scopes.values():
-                if host in scope:
-                    scope.add(node['id'])
+    for region, host in _region_hosts(record).items():
+        for scope in scopes.values():
+            if host in scope:
+                scope.add(region)
     return scopes
 
 
+def _region_hosts(record):
+    """{split region: the component whose faces it divides}."""
+    hosts = {}
+    for node in ((record or {}).get('program') or {}).get('nodes') or []:
+        if node.get('kind') == 'split_region':
+            geometry = node.get('geometry') or {}
+            hosts[node['id']] = (geometry.get('seeds') or [None])[(geometry.get('roles') or {}).get('host', 0)]
+    return hosts
+
+
+def _in_reach(rule, record, bodies):
+    """Whether the faces a rule is about lie on bodies: a repaint of the bodies an edit changed says nothing of the
+    rules of the others, and its answer named every one of them in rules_without_faces."""
+    if bodies is None:
+        return True
+    if rule.get('body'):
+        return rule['body'] in bodies
+    components = ((record or {}).get('native') or {}).get('components') or {}
+    name, seen = rule.get('component') or _region_hosts(record).get(rule.get('region')), set()
+    while name not in seen and (components.get(name) or {}).get('consumed_by'):
+        seen.add(name)
+        name = components[name]['consumed_by']
+    own = (components.get(name) or {}).get('bodies')
+    return not own or bool(set(own) & set(bodies))
+
+
 def _mirror_planes(record):
+    """{mirror component: the 3x4 reflection (mm) that takes its faces to those of its seeds}."""
+    from ..shape_motions import mirror_motion
     planes = {}
     for node in ((record or {}).get('program') or {}).get('nodes') or []:
-        if node.get('kind') == 'mirror':
-            plane = (node.get('geometry') or {}).get('plane', 'Right')
-            if plane in MIRROR_AXIS:
-                planes[node['id']] = MIRROR_AXIS[plane]
+        geometry = {'plane': 'Right', **(node.get('geometry') or {})}
+        if node.get('kind') == 'mirror' and (geometry.get('frame') or geometry['plane'] in MIRROR_AXIS):
+            planes[node['id']] = mirror_motion(geometry)
     return planes
 
 
@@ -295,11 +328,17 @@ def face_normal_share(face, rule):
     return 1. if float(np.dot(normal, rule['normal_dir'])) >= math.cos(math.radians(tolerance)) - 1e-9 else 0.
 
 
+# What the colour rules read and write of a face.
+FACE_MEMBERS = ('GetFeature', 'GetSurface', 'GetBox', 'GetArea', 'GetTessTriangles', 'GetTessNorms', 'GetClosestPointOn',
+                'MaterialPropertyValues')
+
+
 def collect_faces(automation, doc, record, need_geometry=True, need_kind=False, need_sample=False, bodies=None):
     """Faces of every solid body with the feature and component that made them; need_sample adds an interior point,
     the outward normal there and the normals and areas of the facets (normal_dir and inside_outline rules).
     bodies: names of the bodies to read (the bodies a change touched), None for all."""
     from .com_helpers import surface_kind
+    from .com_lists import raw_array, typed_list
     from .shape_parametric import feature_owners
     owners = feature_owners(((record or {}).get('native') or {}).get('ownership'))
     faces = []
@@ -308,8 +347,10 @@ def collect_faces(automation, doc, record, need_geometry=True, need_kind=False, 
         body_name = str(com_get(body, 'Name'))
         if wanted is not None and body_name not in wanted:
             continue
-        for index, face in enumerate(com_get(body, 'GetFaces') or []):
-            face = typed(face, 'IFace2') or face
+        found = list(raw_array(body, 'GetFaces') or [])
+        # 10 325 faces of a car body asked one by one for their interface took half a minute (com_lists).
+        for index, (face, wrapped) in enumerate(zip(found, typed_list(found, 'IFace2', FACE_MEMBERS, typed))):
+            face = wrapped or face
             feature = com_get(face, 'GetFeature', default=None)
             feature_name = str(com_get(feature, 'Name', default='')) if feature is not None else ''
             item = {'body': body_name, 'index': index, 'face': face, 'feature': feature_name,
@@ -519,6 +560,7 @@ def paint_faces(automation, doc, record, rules, propagate_mirror=True, bodies=No
     rules = validate_rules(rules)
     need_kind = any('surface_kind' in rule for rule in rules)
     need_sample = any('normal_dir' in rule or 'inside_outline' in rule for rule in rules)
+    from ..shape_motions import points as moved_points
     planes = _mirror_planes(record) if propagate_mirror and bodies is None else {}
     need_geometry = bool(planes) or any('bbox' in rule for rule in rules) or any('component' in rule for rule in rules)
     faces = collect_faces(automation, doc, record, need_geometry=need_geometry, need_kind=need_kind,
@@ -565,14 +607,13 @@ def paint_faces(automation, doc, record, rules, propagate_mirror=True, bodies=No
         seeds = _mirror_seeds(record)
         coloured = {face['component'] for _, face in sources}
         for position, face in enumerate(faces):
-            axis = planes.get(face['component'])
-            if axis is None or position in decided or not face.get('centre'):
+            reflection = planes.get(face['component'])
+            if reflection is None or position in decided or not face.get('centre'):
                 continue
             seed_scope = set().union(*(scopes.get(seed, {seed}) for seed in seeds.get(face['component'], ())))
             if seed_scope and not (seed_scope & coloured):
                 continue
-            image = list(face['centre'])
-            image[axis] = -image[axis]
+            image = moved_points(reflection, [face['centre']])[0]
             best, best_score = None, None
             for source_position, source in sources:
                 score = (sum(abs(a - b) for a, b in zip(image, source['centre'])) +
@@ -622,7 +663,7 @@ def paint_faces(automation, doc, record, rules, propagate_mirror=True, bodies=No
             'per_body': per_body,
             'rules_without_faces': [rule.get('label') or rule.get('component') or rule.get('region') or
                                     rule.get('body') or rule.get('feature') or index for index, (rule, count) in
-                                    enumerate(zip(rules, used)) if not count],
+                                    enumerate(zip(rules, used)) if not count and _in_reach(rule, record, bodies)],
             **({'matched_in_draft_box': sorted({rules[number]['component'] for number in consumed})}
                if consumed else {}),
             **({'inside_outline': outlines} if outlines else {}),

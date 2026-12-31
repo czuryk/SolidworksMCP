@@ -119,15 +119,17 @@ def _report_warnings(report, answer):
 def _failure(code, part, answer, what):
     data = answer.get('data') or {}
     error = data.get('error') or {}
-    return ProgramError(code, f"{part['component']}: the shape program of {os.path.basename(part['path'])} {what}: "
-                        f"{answer.get('error_name')}: {str(answer.get('message') or '')[:300]}",
-                        component=part['component'], path=part['path'], part_error=answer.get('error_name'),
-                        **({'code_path': part['source_path']} if part.get('source_path') else {}),
-                        part_details={key: value for key, value in (error.get('details') or {}).items()
-                                      if key in ('component', 'line', 'source_line', 'stage', 'native_error',
-                                                 'feature', 'document_restored')},
-                        **({'document_restored': error.get('document_restored')}
-                           if error.get('document_restored') is not None else {}))
+    failure = ProgramError(code, f"{part['component']}: the shape program of {os.path.basename(part['path'])} {what}: "
+                           f"{answer.get('error_name')}: {str(answer.get('message') or '')[:300]}",
+                           component=part['component'], path=part['path'], part_error=answer.get('error_name'),
+                           **({'code_path': part['source_path']} if part.get('source_path') else {}),
+                           part_details={key: value for key, value in (error.get('details') or {}).items()
+                                         if key in ('component', 'line', 'source_line', 'stage', 'native_error',
+                                                    'feature', 'document_restored')},
+                           **({'document_restored': error.get('document_restored')}
+                              if error.get('document_restored') is not None else {}))
+    failure.fix = error.get('fix')      # what resolves the error of the part resolves this one
+    return failure
 
 
 def build_part(automation, part):
@@ -204,6 +206,14 @@ def manifest_path(entry):
     return Path(entry).with_suffix('.parts.json')
 
 
+def keep_entry_parts(entry, parts):
+    """Copies of part files ({component, path}) as they are now beside a history entry, with the manifest a revert to
+    it reads."""
+    if parts:
+        manifest_path(entry).write_text(json.dumps({'rebuilt': _keep_copies(entry, parts), 'built': []}, indent=1),
+                                        encoding='utf-8')
+
+
 def drop_entry_parts(entry):
     """Remove the copies and the manifest of the parts of a history entry."""
     shutil.rmtree(str(entry) + '.parts', ignore_errors=True)
@@ -269,7 +279,7 @@ def update_parts(automation, program, actions, assembly_path, doc, entry):
     try:
         _refuse_dirty([part['path'] for part in rebuild], automation)
         with no_restart(automation, f'An edit of {os.path.basename(str(assembly_path))} rebuilds its parts'):
-            if rebuild:
+            if rebuild and doc is not None:
                 automation.app.CloseDoc(close_name(doc))
                 closed = True
             for part in rebuild:
@@ -303,6 +313,8 @@ def update_parts(automation, program, actions, assembly_path, doc, entry):
     for item in kept:
         item['sha256_after'] = _sha(item['path'])
     manifest_path(entry).write_text(json.dumps({'rebuilt': kept, 'built': built}, indent=1), encoding='utf-8')
+    if doc is None:
+        return None, reports                # The assembly is closed and made anew
     if closed:
         opened = automation.open_document(str(assembly_path))
         if not opened.get('success'):

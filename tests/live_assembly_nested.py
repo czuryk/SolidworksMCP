@@ -116,7 +116,10 @@ async def script(code, args=None, path=None):
     arguments = {'code': code, **({'args': args} if args else {}), **({'document_path': path} if path else {})}
     result, _, text = await expert('execute_python', arguments, True)
     assert result.get('success'), text[:3000]
-    return json.loads((result.get('data') or {}).get('stdout', '').strip().splitlines()[-1])
+    data = result.get('data') or {}
+    # A long output comes clipped, the whole text is in the file the answer names.
+    printed = Path(data['stdout_path']).read_text(encoding='utf-8') if data.get('stdout_path') else data.get('stdout', '')
+    return json.loads(printed.strip().splitlines()[-1])
 
 
 async def main(output, report, save):

@@ -38,6 +38,8 @@ def expansion(program):
             count = bodies[seeds[g['roles']['target']]]
         elif kind in SHEET_KINDS:
             count = 1             # a knit into a solid or a thickened sheet
+        elif kind in ('revolve_outline', 'sweep', 'loft_outlines'):
+            count = 1             # its seeds are an outline and a curve
         elif kind == 'pattern':
             count *= g['count'] - 1
         elif kind == 'combine':

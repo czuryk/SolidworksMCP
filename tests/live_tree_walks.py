@@ -16,6 +16,7 @@ The report is <output>/report.json; the parts are closed without saving and dele
 """
 import json
 import shutil
+from pathlib import Path
 
 from live_common import expert, run  # noqa: E402
 from live_feature_index import BUILD, PINS  # noqa: E402
@@ -166,7 +167,10 @@ async def script(code, args=None):
     result, wall, text = await expert('execute_python', {'code': code, **({'args': args} if args else {})},
                                       quiet=True)
     assert result.get('success'), text[:4000]
-    return json.loads(result['data']['stdout'].strip().splitlines()[-1]), wall
+    data = result['data']
+    # A list of 800 features is more than an answer carries: the whole output is in the file then.
+    printed = Path(data['stdout_path']).read_text(encoding='utf-8') if data.get('stdout_path') else data['stdout']
+    return json.loads(printed.strip().splitlines()[-1]), wall
 
 
 async def main(output, report, save):

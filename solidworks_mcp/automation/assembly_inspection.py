@@ -87,12 +87,16 @@ def _motion(doc, motion):
 
 
 def _refuse(name):
+    instead = {'insertion': "asm.check.insertion('lid-1', direction=(0, 0, -1), distance=40)"}.get(name)
     raise ProgramError('ASSEMBLY_NOT_SUPPORTED', f'{name} of inspect_model measures the bodies of a part; on an '
                        'assembly inspect_model takes interference (component names in bodies), body_pairs whose '
-                       'endpoints are {"component": name} and motion', option=name)
+                       'endpoints are {"component": name}, motion and checks' + (
+                           f': checks="{instead}"' if instead else ''), option=name)
 
 
-def _clearance_check(query, volume, distance):
+def _clearance_check(query, volume, distance, unmeasured=False):
+    """The clearance_check of a pair of components. unmeasured: a pair of their bodies could not be measured, so
+    a distance within the limits passes nothing (passed null, reason UNMEASURED); one that fails them still fails."""
     from .body_relations import CLEARANCE_SLACK_MM
     low, high = query.get('min_clearance_mm', 0), query.get('max_clearance_mm', math.inf)
     if volume > 0:
@@ -106,7 +110,9 @@ def _clearance_check(query, volume, distance):
              'passed': passed, 'numeric_slack_mm': CLEARANCE_SLACK_MM}
     if distance is not None:
         check['raw_mm'] = round(distance, 6)
-    if passed and strict is False:
+    if unmeasured and passed is not False:
+        check.update(passed=None, reason='UNMEASURED')
+    elif passed and strict is False:
         check['within_numeric_tolerance'] = True
     return check
 
@@ -121,7 +127,13 @@ def _joined(copies):
 
 
 def _pairs(automation, doc, queries):
-    from .assembly_reading import components
+    from .pair_order import pair_memory
+    with pair_memory():
+        return _measured_pairs(automation, doc, queries)
+
+
+def _measured_pairs(automation, doc, queries):
+    from .assembly_reading import components, known_names
     from .build_assembly import _pair_evidence, _placed_copies, find_component
     found = {str(com_get(item, 'Name2')): item for item in components(automation, doc)}
     results, cache = [], {}
@@ -130,7 +142,7 @@ def _pairs(automation, doc, queries):
         if set(ref) != {'component'}:
             raise ProgramError('ASSEMBLY_NOT_SUPPORTED', 'An endpoint of body_pairs on an assembly is {"component": '
                                'name}: a component of the assembly', endpoint=ref)
-        name = ref['component']
+        name = known_names(doc, [ref['component']], found)[0]
         if name not in found and '/' in name:
             # A part inside a subassembly, 'sub-1/part-1'.
             nested = find_component(doc, name)
@@ -151,20 +163,24 @@ def _pairs(automation, doc, queries):
         b, second = copies(query['b'])
         if a == b:
             raise ProgramError('BODY_PAIR_SCOPE', 'Choose two distinct components')
-        volume, distance, points, errors = _pair_evidence(doc, first, second, query.get('min_clearance_mm', 0.))
+        detail = {}
+        volume, distance, points, errors = _pair_evidence(doc, first, second, query.get('min_clearance_mm', 0.),
+                                                          detail=detail)
         relation = ('OVERLAP' if volume > 0 else 'UNKNOWN' if distance is None else
                     'SEPARATED' if distance > 1e-5 else 'CONTACT_OR_NEAR')
         item = {'id': query['id'], 'a': query['a'], 'b': query['b'], 'relation': relation,
                 'clearance_mm': 0. if volume > 0 else (round(distance, 6) if distance is not None else None),
                 'intersection_volume_mm3': round(volume, 6),
-                'method': 'copies of the component bodies in assembly coordinates: Boolean intersection and '
-                          'ClosestDistance'}
+                'method': 'copies of the component bodies in assembly coordinates: ClosestDistance, and the Boolean '
+                          'intersection where bodies touch or one could hold the other'}
+        if detail.get('nearest') and volume == 0:
+            item['nearest_bodies'] = list(detail['nearest'])
         if points:
             item['closest_points_mm'] = [[round(v, 4) for v in point] for point in points]
         if errors:
-            item['errors'] = errors[:3]
+            item.update(errors=errors[:3], unmeasured_bodies=detail.get('failed', [])[:8])
         if 'min_clearance_mm' in query or 'max_clearance_mm' in query:
-            item['clearance_check'] = _clearance_check(query, volume, distance)
+            item['clearance_check'] = _clearance_check(query, volume, distance, bool(errors))
         if query.get('fit_check'):
             from .fit_checks import analytic_faces, coaxial_fits
             fits = []
@@ -203,13 +219,14 @@ def _facts(automation, doc):
 
 
 def inspect_assembly(automation, doc, document_path, revision, components=None, sections=None, precision='summary',
-                     body_pairs=None, printability=None, interference=None, insertion=None, motion=None):
+                     body_pairs=None, printability=None, interference=None, insertion=None, motion=None, checks=None):
     """The answer of inspect_model for an assembly (the options are validated by the caller)."""
+    meshes = precision == 'tessellation'
     for name, value in (('sections', sections), ('printability', printability), ('insertion', insertion),
-                        ('components', components)):
+                        ('components', None if meshes else components)):
         if value not in (None, [], ()):
             _refuse(name)
-    if precision != 'summary':
+    if precision not in ('summary', 'tessellation'):
         _refuse(f'precision={precision}')
     answer = {'document': str(document_path), 'revision': revision, 'kind': 'assembly'}
     with read_scope(automation):
@@ -220,9 +237,17 @@ def inspect_assembly(automation, doc, document_path, revision, components=None, 
                 interference['max_pairs'], internal=bool(interference.get('include_internal')))
         if body_pairs:
             answer['body_pairs'] = _pairs(automation, doc, body_pairs)
-        if interference is None and not body_pairs and motion is None:
+        if interference is None and not body_pairs and motion is None and not meshes and checks is None:
             answer['components'] = _facts(automation, doc)
+    if meshes:
+        # The export mesh of every part in one call.
+        from .mesh_health import assembly_meshes
+        answer['tessellation'] = assembly_meshes(automation, doc, components)
     if motion is not None:
         # The sweep opens its own command scope (assembly_motion.native_sweep).
         answer['motion'] = _motion(doc, motion)
+    if checks is not None:
+        # The checks of an assembly program without an edit.
+        from .live_checks import run_checks
+        answer.update(run_checks(automation, doc, document_path, checks))
     return answer

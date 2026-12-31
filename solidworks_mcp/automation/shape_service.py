@@ -27,22 +27,36 @@ from .runtime import atomic_json_write, PhaseTimer, phase
 logger = logging.getLogger(__name__)
 
 
+def content_rectangle(images, margin=.04, threshold=24):
+    """(left, top, right, bottom) around what is drawn in RGB pictures of one size, with a margin; None when nothing is
+    drawn or a crop would take less than 5 % away."""
+    from PIL import Image, ImageChops
+    width, height = images[0].size
+    boxes = []
+    for image in images:
+        background = Image.new('RGB', image.size, image.getpixel((2, 2)))
+        difference = ImageChops.difference(image, background).convert('L').point(lambda v: 255 if v > threshold else 0)
+        boxes.append(difference.getbbox())
+    boxes = [box for box in boxes if box is not None]
+    if not boxes:
+        return None
+    pad = int(max(width, height) * margin)
+    left, top = max(0, min(box[0] for box in boxes) - pad), max(0, min(box[1] for box in boxes) - pad)
+    right = min(width, max(box[2] for box in boxes) + pad)
+    bottom = min(height, max(box[3] for box in boxes) + pad)
+    return None if (right - left) * (bottom - top) >= .95 * width * height else (left, top, right, bottom)
+
+
 def crop_to_content(frame, margin=.04, threshold=24):
     """Crop a captured view to its drawn pixels plus a margin; the frame record follows the file."""
-    from PIL import Image, ImageChops
+    from PIL import Image
     path = Path(frame['path'])
     with Image.open(path) as source:
         image = source.convert('RGB')
-    background = Image.new('RGB', image.size, image.getpixel((2, 2)))
-    difference = ImageChops.difference(image, background).convert('L').point(lambda v: 255 if v > threshold else 0)
-    box = difference.getbbox()
-    if box is None:
+    rectangle = content_rectangle([image], margin, threshold)
+    if rectangle is None:
         return frame
-    pad = int(max(image.size) * margin)
-    left, top = max(0, box[0] - pad), max(0, box[1] - pad)
-    right, bottom = min(image.size[0], box[2] + pad), min(image.size[1], box[3] + pad)
-    if (right - left) * (bottom - top) >= .95 * image.size[0] * image.size[1]:
-        return frame
+    left, top, right, bottom = rectangle
     image.crop((left, top, right, bottom)).save(path)
     frame['crop_px'] = [left, top, right, bottom]
     frame['size_px'] = [right - left, bottom - top]
@@ -88,72 +102,87 @@ API = {
     "constructors": {
         "model.parameter": "parameter(name, value, *, unit='mm') -> expression (mm or ratio)",
         "model.frame": "frame(*, origin=(0, 0, 0), rotation=(0, 0, 0)) -> Frame; radians, extrinsic X/Y/Z then translation",
-        "model.place": "place(name, components, *, frame) -> component; consumes inputs; accepts a single component/name or a sequence",
+        "model.place": "place(name, components, *, frame, keep=False) -> component; consumes inputs; accepts a single component/name or a sequence; keep=True leaves them where they are and makes a moved copy (one body for several places; its numbers are those of the parameters now)",
         "model.sectioned_solid": "sectioned_solid(name, sections, *, center_xz=(0, 0), axis='Y', origin=None, spans='smooth') -> component; sections are (y, rx, rz); axis X: (x, ry, rz), axis Z: (z, rx, ry), heights from origin; a section may add the offset of its centre in the same two directions, (z, rx, ry, cx, cy): a leaning or curved loft axis; spans='linear' gives ruled spans between neighbouring sections instead of one smooth loft; spans='auto' builds one smooth loft and, where SolidWorks rejects it, smooth pieces split at the failing spans (the answer says where: components[name].split_at)",
-        "model.loft": "loft(name, sections, *, axis='Z', origin=(0, 0, 0), spans='linear') -> component; polygon sections [{'at': height, 'points': [(a, b), ...]}, ...] with the same number of points, vertex k of every section joined to vertex k of the next; (a, b) are the cross directions of the axis (Z: X, Y; Y: X, Z; X: Y, Z) relative to origin; spans='linear' ruled spans (a tapering duct), 'smooth' one smooth loft",
+        "model.loft": "loft(name, sections, *, axis='Z', origin=(0, 0, 0), spans='linear') -> component; polygon sections [{'at': height, 'points': [(a, b), ...]}, ...], 2-64 of them (MANY_STATIONS above 24: time), with the same number of points, vertex k of every section joined to vertex k of the next; (a, b) are the cross directions of the axis (Z: X, Y; Y: X, Z; X: Y, Z) relative to origin. Or outlines [model.outline, ...] on planes of their own (no axis, no origin), with arcs and splines: one loop each, as many segments in all of them and the same way round (SECTION_SEGMENTS, SECTION_REVERSED), segment k joined to segment k; a circle takes the corners of its neighbour (round to square duct); consumed, one in use is copied. spans='linear' ruled spans (a tapering duct), 'smooth' one smooth loft",
         "model.half_space": "half_space(name, point, normal, *, size=None) -> component; a slab on the side of the plane through point that the constant normal points to; combine it as a difference to cut by the plane (one prism and one placement natively, parametric point). size=None (default): the slab covers its targets (the other inputs of the combines that take it, else every body): 2 x the distance from point to the farthest corner of their drafted box + 10 mm, written into the slab. A number: a size x size square around point, size deep (analyze warns PLANE_CUT_PARTIAL when a body reaches past it)",
         "model.plane_cut": "plane_cut(name, component, point, normal, *, size=None) -> component; component minus half_space(name + '_Cut', point, normal): cut a body by an inclined plane without a helper. size=None (default) covers the whole component on the cut side; a number is a square of that size around point, and analyze warns PLANE_CUT_PARTIAL (remaining_mm3, needed_size_mm) when the component reaches past it",
         "model.folder": "folder(path, components=None); folders of the FeatureManager tree: model.folder('Body') puts the components made after it into the folder Body until the next model.folder, 'Wheels/Front' is a subfolder, model.folder(None) ends the folder; model.folder('Lamps', [lamp_l, 'LampR']) puts the listed components into Lamps wherever they are made. Planes and outlines no folder names follow the components that use them. The tree follows the program: the components of a folder that do not follow one another make pieces Name, Name (2) (FOLDER_SPLIT). A folder name is not the name of a component (FOLDER_NAME_TAKEN). Folders change no geometry and no hash: an edit that only changes them rebuilds nothing; topic folders",
+        "model.print_settings": "print_settings(target, *, down=None, supports=None, brim_mm=None, min_wall_mm=None) -> None; how the body of a component is printed (export_model, export_print_set, print_check): down the direction that goes onto the bed, e.g. (0, -1, 0) (default: chosen from the flat faces), supports 'tree', 'normal' or 'none', brim_mm the width of a brim, min_wall_mm lets analyze warn of thinner walls (WALL_TOO_THIN). Changes no geometry and rebuilds nothing; topic printing",
+        "model.print_group": "print_group(name, members, *, down=None) -> None; several components printed as one object of several colours, e.g. model.print_group('Badge', [plate, letters], down=(0, 0, -1))",
+        "model.print_option": "print_option(name, members, *, replaces=(), plate=None, down=None) -> None; components printed instead of others (replaces), as one object on a plate of their own named OPTION; options with the same plate name share one",
         "model.accept_warning": "accept_warning(code, *, component=None, min_gap_mm=None, warning_id=None, reason=None); a known harmless warning leaves warnings (listed in accepted_warnings), e.g. model.accept_warning('NEAR_COINCIDENT_CUT', component='SillGroove', min_gap_mm=0.1)",
-        "model.tube": "tube(name, points, radius) -> component with start/end; points are (x,y,z); two points give an analytic cylinder (1 cylindrical face, 2 planar ends), more points a swept tube",
-        "model.pipe": "pipe(name, points, radius, bend_radius) -> a tube along straight runs through points with every corner a tangent arc of bend_radius (one sweep; BEND_RADIUS_TOO_SMALL, PIPE_BEND_TOO_LONG); path_point/path_tangent as for a tube",
+        "model.tube": "tube(name, points, radius) -> component with start/end; 2-64 points (x,y,z); two points give an analytic cylinder (1 cylindrical face, 2 planar ends), more points a swept tube",
+        "model.pipe": "pipe(name, points, radius, bend_radius) -> a tube along straight runs through 2-64 points with every corner a tangent arc of bend_radius (one sweep of cylinders and tori, a light file; a pipe saved before 6.46.0rc68 keeps its spline faces; BEND_RADIUS_TOO_SMALL, PIPE_BEND_TOO_LONG); path_point/path_tangent as for a tube",
         "model.helix": "helix(name, radius, pitch, turns, wire_radius, *, center=(0, 0, 0), axis='Y', handed='right', start_deg=0) -> a coil: a circle swept along an exact helix (COIL_TURNS_TOUCH when 2 x wire_radius >= pitch)",
-        "model.thread": "thread(name, host, *, radius, pitch, length, depth, center=(0, 0, 0), axis='Y', internal=False, handed='right', profile='round') -> host with a thread along a helix of radius (the rod or hole surface), depth deep, joined (external) or cut (internal): profile 'round' a coil of wire radius depth (knuckle), 'v60' the 60-degree flanks of a metric thread with a pitch/8 crest (THREAD_FLANKS_TOUCH when too deep for the pitch), 'cosmetic' a SolidWorks cosmetic thread on the round edge of host at center (no geometry, for drawings; THREAD_EDGE_MISSING)",
+        "model.include": "include(path, prefix='', *, only=None, parameters=None) -> the names a shared program file defines (functions, components, numbers) as attributes: skin = model.include('common/skin.py', prefix='Hull_'); skin.body, skin.window(...). The file (absolute, or relative to the file of this program: pass it with code_path) runs inside this program: its components become components of this part, named with prefix; inside the file names go without it. only=[names]: just these and what they are built from. parameters={name: value} replace its model.parameter declarations by numbers or expressions of this program, the others become parameters of this part. The path is plain text. The part keeps the text and hash of the file: get_model_context warns INCLUDE_CHANGED when the file is newer, mode='edit' with parameters={} takes it; INCLUDE_KEPT: the file is gone and the kept text runs. Errors carry include and include_line; INCLUDE_NOT_FOUND, INCLUDE_PATH, INCLUDE_NAME, INCLUDE_LOOP, UNKNOWN_PARAMETER; at most 32 files, 6 deep",
+        "model.only": "only(components) -> None: drops every component made so far that the named ones do not need, and frees what a dropped one consumed (one detail of a shared program as a part of its own)",
+        "model.grow": "grow(name, component, by) -> a second body like component with every face moved out by `by` mm (in with a negative one): the other side of a joint without writing it twice. Corners stay sharp, radii change by the same amount; component stays as it is and may be consumed already. For prism, rounded_prism, a straight tube, revolve, an extrude of lines, arcs and circles to a depth, and combine, place, mirror, pattern of them (GROW_UNSUPPORTED, GROW_TOO_FAR). Its sizes are numbers at the current parameters; an edit runs the program again",
+        "model.piece": "piece(name, cutter, *, clearance=0.2) -> the removable piece a cutter took out of a body, as the only body of this part: the body before the cut inside the cutter, clearance mm smaller on every side of the joint. cutter: a tool of combine(operation='difference') or an extrude(operation='cut') that cuts one body (INVALID_PIECE). Everything the piece does not need is dropped. In a program of its own after model.include of the part it was cut from, or through asm.part_from_program(from_part=, keep=)",
+        "model.thread": "thread(name, host, *, radius, pitch, length, depth, center=(0, 0, 0), axis='Y', internal=False, handed='right', profile='round', starts=1, play=0, lead_in=0) -> host with a thread along a helix of radius (the rod or hole surface), depth deep, joined (external) or cut (internal): profile 'round' a coil of wire radius depth (knuckle), 'v60' the 60-degree flanks of a metric thread with a pitch/8 crest (THREAD_FLANKS_TOUCH when too deep for the pitch), 'cosmetic' a SolidWorks cosmetic thread on the round edge of host at center (no geometry, for drawings; THREAD_EDGE_MISSING). starts=2: so many threads side by side (a quick thread; pitch stays ridge to ridge, one turn climbs starts x pitch). play: the gap all round the profile to the thread of the same numbers it runs in; give it to one of the two, usually the nut (0.25 printed). lead_in: mm of a cone at both ends, or a pair (at center, at the far end), 0 for an end at a head",
         "model.relief": "relief(name, host, plane, *, pattern, region, depth=0.5, exclude=(), direction=None) -> host with joints cut by a few features (RELIEF_SLIVER); pattern {'kind': 'brick', 'course', 'brick', 'bed_joint', 'head_joint', 'offset'} | {'kind': 'grid', 'cell_u', 'cell_v', 'joint'} | {'kind': 'lines', 'pitch', 'width', 'angle'}; region (u0, v0, u1, v1) in plane coordinates; exclude: polygons [(u, v), ...] without joints",
         "model.pattern_inlay": "pattern_inlay(name, host, plane, region, depth, *, pattern, colors, clearance=0.0, min_width=0.8, direction=None) -> host with the pocket of region (a box (u0, v0, u1, v1) or a polygon [(u, v), ...] in plane coordinates; pattern {'kind': 'stripes', 'pitch', 'width', 'angle'}, colors [a, b] as rgb or '#rrggbb'); the stripe bodies <name>_A<i> and <name>_B<i> fill it, each with its colour (PATTERN_ISLANDS)",
         "model.footprint": "footprint(name, part, plane='Top', *, bodies=None, offset=0.25, tolerance=0.02) -> an outline of the bodies of another part (absolute path of a part with its .shape.json) projected on plane and grown by offset, for model.extrude; FOOTPRINT_SOURCE_CHANGED in get_model_context when that part changed",
-        "model.dome": "dome(name, radius, height, *, center=(0, 0, 0), axis='Y') -> component; spherical cap, center at base, height <= radius; axis X/Y/Z or -X/-Y/-Z points from the base to the apex",
+        "model.dome": "dome(name, radius, height, *, center=(0, 0, 0), axis='Y') -> component; spherical cap, center at base, height <= radius; axis X/Y/Z or -X/-Y/-Z points from the base to the apex; radius=(a, b): an oval base, half sizes along the two other axes in the order of the alphabet (Y: X, Z)",
         "model.ellipsoid": "ellipsoid(name, radii, *, center=(0, 0, 0), approximate=False) -> component; exact rz/rx constant, otherwise opt in to approximate",
-        "model.variable_tube": "variable_tube(name, points, radii)",
+        "model.variable_tube": "variable_tube(name, points, radii) -> a tube of 2-64 points with a radius at each, one smooth loft",
         "model.rounded_prism": "rounded_prism(name, width, height, depth, corner_radius, *, center=(0, 0, 0), axis='Z') -> component; extruded along axis: Z has width on X and height on Y, Y has width X and height Z, X has width Z and height Y; corner_radius = min(width, height)/2 is a slot (stadium) with true cylindrical ends, a cylinder when width == height; corner_radius = 0 is a plain box",
         "model.prism": "prism(name, points, depth, *, center=(0, 0, 0), axis='Z') -> component; closed polygon of 3-64 (a, b) points relative to center, extruded symmetrically along axis: Z has a on X and b on Y, Y has a on X and b on Z, X has a on Z and b on Y; straight edges, concave outlines allowed, crossing ones rejected",
-        "model.fillet": "fillet(name, component, radius, *, edges='all') -> component; native constant-radius Fillet, consumes component; edges: 'all', {'planar_loop': {'axis': 'Z', 'side': 'max'}}, {'between': [A, B]} (after Booleans the faces are told apart by the draft surfaces of A and B) or {'faces_between': [A, B]}: a face fillet between the faces of A and the faces of B, the valley between two lofts. A size that fails reports largest_buildable_mm, found by halving and bisection",
-        "model.chamfer": "chamfer(name, component, distance, *, edges='all') -> component; native 45 degree Chamfer with the same edge selectors",
+        "model.fillet": "fillet(name, component, radius=None, *, edges='all', along=None, full_round=False) -> component; native Fillet on every body of the component (one feature per body), consumes it; edges: 'all', {'planar_loop': {'axis': 'Z', 'side': 'max'[, 'loops': 'inner' | 'all']}} (the outer loop of the end face, or the rims of its holes), {'between': [A, B]} (after Booleans the faces are told apart by the draft surfaces of A and B) or {'faces_between': [A, B]}: a face fillet between the faces of A and the faces of B, the valley between two lofts. radius=(r1, r2): from r1 at the low end of the edges to r2 at the high end along the axis along (default their longest way), growing smoothly with flat ends; full_round=True without a radius makes the flat end of a plate (planar_loop) one round. A size that fails reports largest_buildable_mm, found by halving and bisection. Not drawn in the draft",
+        "model.chamfer": "chamfer(name, component, distance, *, edges='all') -> component; native 45 degree Chamfer with the same edge selectors, also on several bodies; distance=(a, b): with planar_loop a on the flat face and b down its walls, with between a on the faces of A and b on those of B; (d, d) with any edges, where faces turn by 45 degrees or less at one of them (one size fails there: CHAMFER_EDGE_TOO_FLAT). Not drawn in the draft",
         "model.face_anchor": "face_anchor(host, *, origin, direction) -> deferred attachment; ray-normal plane, constant direction",
         "model.anchored_extrude": "anchored_extrude(name, anchor, profile, depth) -> separate solid; circle/ellipse/rounded_rectangle profile",
-        "model.combine": "combine(name, components, *, operation='union', expected_bodies=1); operation is 'union', 'difference' or 'intersection'; components is a sequence of components/names, e.g. [body, cutter]; difference subtracts every later component from the first; intersection keeps what all of them share. expected_bodies is an assertion checked after the native Boolean. Analyze uses the declared count and warns UNION_DISCONNECTED_PREDICTED when the drafted inputs of a single-body union do not touch.",
+        "model.combine": "combine(name, components, *, operation='union', expected_bodies=1, targets=1); operation is 'union', 'difference' or 'intersection'; components is a sequence of components/names, e.g. [body, cutter]; difference subtracts every later component from the first targets components (targets=2: the first two are cut by all the others and each keeps a body); intersection keeps what all of them share, body by body. expected_bodies is an assertion checked after the native Boolean; a union with expected_bodies > 1 joins every connected group by itself. A refused Combine is tried on copies pair by pair: the error names failing_pair and at_mm. Analyze warns UNION_DISCONNECTED_PREDICTED, UNION_INPUTS_TOUCH, CUT_REMOVES_NOTHING, CUT_SPLITS_BODY and CUTTERS_TOUCH_ALONG_EDGE.",
         "model.copy": "copy(name, component) -> component; a second, independent copy of a component in the same place (its whole recipe is built again under the names <name>_<original>); the original stays usable. Use it to cut a detachable part out of a body and keep the body",
         "model.split": "split(name_in, name_out, component, cutter, *, outer_cutter=None) -> (inside, rest); inside = component intersected with cutter, rest = component minus outer_cutter (or cutter). For a removable plate with clearance build the cutter twice, the second one clearance larger, and pass it as outer_cutter. Consumes component, cutter and outer_cutter",
         "model.appearance": "appearance(target, rgb, *, surface_kind=None, bbox=None, transparency=None); colours the faces the target component made (and the components it consumed) after every create and edit; rgb is (r, g, b) 0-255 or '#rrggbb'; surface_kind plane|cylinder|cone|sphere|torus|bspline and bbox ((min), (max)) narrow the faces; a model.split_region target colours the faces inside its outline; later calls win; bodies made by a mirror copy the colour of the mirror-image face. Not part of the program hash: changing colours rebuilds nothing; the answer reports appearance {faces_painted, per_body}",
+        "model.part_color": "part_color(rgb, *, transparency=None, look=None) -> the colour of the whole part after every build, one value that every face without a colour of its own (model.appearance) shows: free of charge on thousands of faces. rgb (r, g, b) 0-255 or '#rrggbb'; look 'matte' (a printed filament), 'satin' or 'gloss'; what is not given stays. Rebuilds nothing. Parts already built, one by one or all of an assembly: expert_tools set_part_color",
         "model.surface_patch": "surface_patch(name, host, mask, thickness, *, offset=0, inward=False) -> curved skin; direct unconsumed supported host, consumes mask",
         "model.surface_point": "surface_point(host, *, fraction=0.5, angle=0)",
         "model.path_point": "path_point(host, *, segment=0, fraction=0.5)",
         "model.path_tangent": "path_tangent(host, *, segment=0, fraction=0.5)",
-        "model.revolve": "revolve(name, profile, *, center_xz=(0, 0), axis='Y', origin=None, closed=False) -> component; profile is (height, radius) stations along the axis from origin; heights must not decrease: two stations at one height make a vertical step (a flat ring face), e.g. [(0, 5), (10, 5), (10, 8), (20, 8)]. With closed=False the outline is closed through the axis (a solid of revolution); closed=True takes the stations as a closed outline that need not touch the axis (ring, bushing). center_xz (default Y axis only) and origin are mutually exclusive: give origin=(x, y, z) together with axis='X'|'Z', or center_xz=(x, z) for the Y axis, never both",
+        "model.revolve": "revolve(name, profile, *, center_xz=(0, 0), axis='Y', origin=None, closed=False, angle=360) -> component; profile is (height, radius) stations along the axis from origin; heights must not decrease: two stations at one height make a vertical step (a flat ring face), e.g. [(0, 5), (10, 5), (10, 8), (20, 8)]. With closed=False the outline is closed through the axis (a solid of revolution); closed=True takes the stations as a closed outline that need not touch the axis (ring, bushing). center_xz (default Y axis only) and origin are mutually exclusive: give origin=(x, y, z) together with axis='X'|'Z', or center_xz=(x, z) for the Y axis, never both. profile may be a model.outline (arcs, splines, holes; consumed) in a plane that holds the axis: axis 'X', 'Y', 'Z' through origin or ((x, y, z), (dx, dy, dz)); REVOLVE_CROSSES_AXIS. angle: degrees of the turn, right-hand about the axis (negative: the other way), from the outline, or for stations from the side of +X (axis Y or Z) or +Y (axis X)",
         "model.surface_panel": "surface_panel(name, *, radius, angles, heights, depth, host='cylinder', axis='Y', origin=(0, 0, 0), mode='cut', outline='rect', line_width=None, corner_radius=0, reach=None) -> component; a panel on a cylinder (or sphere) of radius about axis through origin: angles=(a0, a1) degrees about the axis (Y: 0 = +Z toward +X), heights=(h0, h1) along it. outline='rect' is the whole panel (a recess cutter or a raised plate), 'frame' a groove line_width wide centred on the four edges. mode='cut' reaches from depth below the surface to reach (default max(1, 2*depth)) above it: combine it as a difference; mode='raise' stands depth proud and sinks depth/2 into the host: combine it as a union. One line, one component and one node of the 512: natively one sweep of the section along an arc about the axis (a frame: two sweeps and a cut inside the component), no equation-manager entry; an edit of its angles, heights or radius rewrites the curves in place. host='sphere': heights from the sphere centre at origin, inside the inner radius. At most 180 degrees per panel; corner_radius must be 0",
-        "model.mirror": "mirror(name, components, *, plane='Right') -> copied component; Right is X=0; components is a sequence of components/names, e.g. [seed] even for one component; solids or sheets (surfaces), not both in one mirror",
-        "model.plane": "plane(name, *, origin=None, normal=None, x_dir=None, points=None, fit=None) -> plane (a helper: no body, never consumed, hidden in the part); origin= with normal=, points=(p0, p1, p2) (normal (p1-p0) x (p2-p0)) or fit=[3-256 points] (least squares; components[name].fit_rms_mm). Plane coordinates (u, v) start at origin, at p0 or at the centroid of the fit; u runs along x_dir projected onto the plane, by default along model X projected (-Z for a plane facing X: Front, Top and Right get their sketch axes), with points= from p0 toward p1. Natively three 3D-sketch points and a plane through them; the normal is checked to 1e-6. See topic freeform",
-        "model.outline": "outline(name, plane, segments, *, coords='plane') -> outline (a helper) for model.extrude; plane is a model.plane or 'Front', 'Top', 'Right'; segments in order around each loop: ('line', a, b), ('arc', a, mid, b) (through mid), ('spline', points) or ('spline', points, True) (closed), ('circle', center, radius); coords='plane': (u, v) along the plane axes (Front X, Y; Top X, -Z; Right -Z, Y), 'model': (x, y, z) on the plane (OUTLINE_OFF_PLANE beyond 1e-5 mm). A loop closes where a segment ends at its first point (1e-6 mm); several loops are outer loops and holes, two levels. OUTLINE_OPEN, OUTLINE_CROSSING, OUTLINE_NESTING and INVALID_OUTLINE name the segment. Splines are cubic through the points (chord-length, natural ends; periodic when closed), as SolidWorks draws them",
-        "model.curve": "curve(name, points, *, closed=False) -> curve (a helper): one native 3D sketch with a spline through 2-256 model points (a line for two); closed=True joins the end smoothly to the start (do not repeat the first point)",
+        "model.sweep": "sweep(name, path, outline, *, bend_radius=None) -> component; an outline (holes allowed, consumed) carried along a path: a bead, a rail, a seal, a frame of any section. path: a model.curve or surface_curve (stays), or a list of points: a spline, or with bend_radius straight runs with rounded corners (<name>_Path). The outline lies on a plane through the start of the path, best model.plane(name, curve=path); SWEEP_OFF_PLANE, SWEEP_OBLIQUE, SWEEP_BEND_TOO_TIGHT name what is wrong. A cut or a boss: combine the body. Exact in the draft for a flat path and for runs with bends; along a curve in space the section may stand a little turned in SolidWorks (estimated)",
+        "model.torus": "torus(name, radius, tube_radius, *, center=(0, 0, 0), axis='Y', angle=360) -> component; a ring of round section tube_radius whose middle line has radius about axis through center; angle: a part of it from the side of +X (axis Y or Z) or +Y (axis X)",
+        "model.scale": "scale(name, component, factors, *, about=(0, 0, 0)) -> component; stretches a component by one factor or by three (along X, Y, Z) about a point that stays where it is; consumes it",
+        "model.mirror": "mirror(name, components, *, plane='Right') -> copied component; Right is X=0, Top Y=0, Front Z=0, or a model.plane of your own; components is a sequence of components/names, e.g. [seed] even for one component; solids or sheets (surfaces), not both in one mirror",
+        "model.plane": "plane(name, *, origin=None, normal=None, x_dir=None, points=None, fit=None, curve=None, at=0) -> plane (a helper: no body, never consumed, hidden in the part); origin= with normal=, points=(p0, p1, p2) (normal (p1-p0) x (p2-p0)) fit=[3-256 points] (least squares; components[name].fit_rms_mm), or curve=<curve>, at=0..1: square to the curve where that share of its length is done (for the outline of model.sweep). Plane coordinates (u, v) start at origin, at p0 or at the centroid of the fit; u runs along x_dir projected onto the plane, by default along model X projected (-Z for a plane facing X: Front, Top and Right get their sketch axes), with points= from p0 toward p1. Natively three 3D-sketch points and a plane through them; the normal is checked to 1e-6. See topic freeform",
+        "model.outline": "outline(name, plane, segments, *, coords='plane') -> outline (a helper) for model.extrude; plane is a model.plane or 'Front', 'Top', 'Right'; segments in order around each loop: ('line', a, b), ('arc', a, mid, b) (through mid), ('spline', points) or ('spline', points, True) (closed), ('circle', center, radius); coords='plane': (u, v) along the plane axes (Front X, Y; Top X, -Z; Right -Z, Y), 'model': (x, y, z) on the plane (OUTLINE_OFF_PLANE beyond 1e-5 mm). A loop closes where a segment ends at its first point (1e-6 mm); several loops are outer loops, holes in them and islands in the holes (an island is one more body of a new extrude). One outline may serve several features: the second gets a copy, <name>_Outline. OUTLINE_OPEN, OUTLINE_CROSSING, OUTLINE_NESTING and INVALID_OUTLINE name the segment. Splines are cubic through the points (chord-length, natural ends; periodic when closed), as SolidWorks draws them",
+        "model.curve": "curve(name, points, *, closed=False, bend_radius=None) -> curve (a helper): one native 3D sketch with a spline through 2-256 model points (a line for two); closed=True joins the end smoothly to the start (do not repeat the first point); bend_radius: straight runs instead, their corners rounded by tangent arcs (the path of a pipe), for model.sweep, model.plane(curve=) and model.pattern(along=)",
         "model.port": "port(name, origin, axis, x_axis=None) -> port (a helper: no body, never consumed, hidden in the part); a named coordinate system an assembly mates the part by (component.port(name) in an assembly program, topic assembly): origin (x, y, z) mm, axis the direction of its Z axis (the joint axis), x_axis its X axis projected normal to the axis (default model X projected, -Z for an axis near X). Natively the coordinate system <name>, the axis <name>_Axis along Z and the plane <name>_Plane through the origin normal to Z, built from the 3D sketch <name>_Points and read back (1e-6); INVALID_PORT for a zero axis or an x_axis along it",
         "model.surface_curve": "surface_curve(name, host, points, *, direction=None, max_jump_mm=1.0) -> curve on the live surface of host (one body): the spline through points, sampled about 2 mm apart and projected onto the host at every build, along direction or to the closest point; CURVE_OFF_SURFACE names the points where a projection misses or jumps more than max_jump_mm against its neighbour. components[name].max_projection_mm",
         "model.face": "face(host, *, origin=None, direction) -> face reference (not a component) for an extrude end: the first positive hit of the ray from origin along direction on host, cast again at every build; origin=None starts the ray inside the profile of the extrude that ends there, so the face follows the outline too (FACE_MISS, FACE_AMBIGUOUS on an edge or seam, HOST_CONSUMED once a Boolean took the host)",
-        "model.extrude": "extrude(name, profile, *, operation='new', direction=None, depth=None, until=None, draft=None, scope=None) -> component; extrudes an outline along the normal of its plane, direction (a model vector) only picks the side. operation 'new' (no scope; one body per outer loop), 'cut' (scope=[bodies it may cut]) or 'join' (scope=[the one body it merges with]: a touching neighbour stays separate). until: None with depth (blind), 'mid_plane' with depth, 'through_all' (cut only), 'up_to_next' (a boss to the first body ahead that covers the whole outline, a cut through it; topic freeform), ('up_to_body', component), ('up_to_face', model.face(...)), ('offset_from_face', model.face(...), distance[, translate=True]): stops distance mm before the face, a negative distance runs past it (a recess under it). draft=(angle_deg, 'outward' | 'inward'): outward grows the profile away from the plane. Consumes the outline and the scope; the result body takes the extrude's name. After the build the side of the change and the end along a ray from inside the profile are checked; one other variant is tried (components[name].extrude.attempts), else EXTRUDE_DIRECTION_UNRESOLVED. The draft is exact for blind, mid_plane and through_all and estimated (rays against the draft solids) for the other ends. See topic freeform",
-        "model.boundary_surface": "boundary_surface(name, dir1, dir2=()) -> sheet (a surface body, no solid); a skin through curves: dir1 curves side by side (model.curve, model.surface_curve or one-loop outlines; not consumed, so neighbouring patches share them), all open or all closed and running the same way (SURFACE_CURVE_REVERSED); optional dir2 curves across open dir1 curves, through their ends (BOUNDARY_ENDS_OFF_CURVE when an outer one misses an end) or crossing them in between (BOUNDARY_CURVES_APART). dir1 alone gives the cleanest skin; dir2 across more than two dir1 curves warns BOUNDARY_DIR2_RIPPLE_RISK. Natively a boundary surface; topic surfaces",
-        "model.loft_surface": "loft_surface(name, curves, *, guides=()) -> sheet; a surface loft through profile curves, pulled onto guide curves that cross every profile (LOFT_GUIDE_APART); through the same curves the same skin as boundary_surface (measured: 0.0001 mm)",
-        "model.planar_surface": "planar_surface(name, boundary, *, at=None) -> sheet; a flat surface inside an outline (consumed; holes stay open), or with at=(x, y, z) a cap on the open edge loop of the sheet boundary nearest to at (the loop must be planar: PLANAR_SURFACE_NOT_PLANAR)",
+        "model.extrude": "extrude(name, profile, *, operation='new', direction=None, depth=None, until=None, draft=None, scope=None, expected_bodies=None, along=None, keep_radius=False) -> component; extrudes an outline along the normal of its plane, direction (a model vector) only picks the side (EXTRUDE_DIRECTION_SIDE_ONLY when it leans); along=(dx, dy, dz) slants the extrude: it runs that way, depth measured that way (blind, mid_plane, through_all; no draft). operation 'new' (no scope; one body per outer loop), 'cut' (scope=[bodies it may cut]) or 'join' (scope=[the one body it merges with]: a touching neighbour stays separate). until: None with depth (blind), 'mid_plane' with depth, 'through_all' (cut only), 'up_to_next' (a boss to the first body ahead that covers the whole outline, a cut through it; topic freeform), ('up_to_body', component), ('up_to_face', model.face(...)), ('offset_from_face', model.face(...), distance[, translate=True]): stops distance mm before the face, a negative distance runs past it (a recess under it). draft=(angle_deg, 'outward' | 'inward'): outward grows the profile away from the plane; keep_radius=True with it: rounded corners keep their radius down to the end (the pocket one cutter makes; blind, one loop of straight sides and tangent arcs; built as a loft to <name>_EndOutline, a cut or join with <name>_Tool and a combine). Consumes the outline and the scope; the result body takes the extrude's name (<name>_1, <name>_2... for several). expected_bodies (cut): how many bodies a cut leaves that is meant to split one (else EXTRUDE_BODY_COUNT; analyze warns CUT_SPLITS_BODY). After the build the side of the change and the end along rays from inside every loop of the profile are checked, the removed volume against the draft where they disagree; one other variant is tried (components[name].extrude.attempts), else EXTRUDE_DIRECTION_UNRESOLVED. The draft is exact for blind, mid_plane and through_all and estimated (rays against the draft solids) for the other ends. See topic freeform",
+        "model.boundary_surface": "boundary_surface(name, dir1, dir2=(), *, match=None) -> sheet (a surface body, no solid); a skin through curves: dir1 curves side by side (model.curve, model.surface_curve or one-loop outlines; not consumed, so neighbouring patches share them), all open or all closed and running the same way (SURFACE_CURVE_REVERSED); optional dir2 curves across open dir1 curves, through their ends (BOUNDARY_ENDS_OFF_CURVE when an outer one misses an end) or crossing them in between (BOUNDARY_CURVES_APART). dir1 alone gives the cleanest skin; dir2 across more than two dir1 curves warns BOUNDARY_DIR2_RIPPLE_RISK. match: closed sections with corners are joined corner to corner when their corners correspond, in strips ('corners' forces that, 'auto' leaves the joining to SolidWorks, None decides; SECTION_MATCH_SHIFTED tells when SolidWorks would shift them). Natively a boundary surface; topic surfaces",
+        "model.loft_surface": "loft_surface(name, curves, *, guides=(), match=None) -> sheet; a surface loft through profile curves, pulled onto guide curves that cross every profile (LOFT_GUIDE_APART); through the same curves the same skin as boundary_surface (measured: 0.0001 mm); match as in boundary_surface",
+        "model.planar_surface": "planar_surface(name, boundary, *, at=None) -> sheet; a flat surface inside an outline (consumed; holes stay open, islands in them are filled), or with at=(x, y, z) a cap on the open edge loop of the sheet boundary nearest to at (the loop must be planar: PLANAR_SURFACE_NOT_PLANAR)",
         "model.offset_surface": "offset_surface(name, source, distance, *, toward=None) -> sheet; a copy of the sheet source moved distance mm (0 or more) along its normals to the side of the point toward=(x, y, z), needed above 0; the source stays",
         "model.knit": "knit(name, sheets, *, solid=True, tolerance_mm=0.05) -> solid, or a sheet with solid=False; knits the sheets (consumed) into one: a closed solid only when they close up (KNIT_NOT_CLOSED names the open edges); KNIT_T_JUNCTION warns where a corner of one sheet lies inside an edge of another",
         "model.thicken": "thicken(name, sheet, thickness, *, toward=None, both=False) -> solid; thickness mm to the side of the point toward=(x, y, z), or thickness mm to each side with both=True; consumes the sheet (one surface body)",
-        "model.cut_with_surface": "cut_with_surface(name, target, sheet, *, keep) -> solid; cuts the one-body solid target with a sheet and keeps the side with the point keep=(x, y, z); consumes the target, the sheet stays and may cut more",
+        "model.cut_with_surface": "cut_with_surface(name, target, sheet, *, keep, keep_sheet=False) -> solid; cuts the one-body solid target with a sheet and keeps the side with the point keep=(x, y, z); consumes the target; the sheet may cut more, and the last cut that uses it takes it out of the part (<name>_SheetRemoved) unless keep_sheet=True or model.appearance names it; parts saved before 6.46.0rc68 keep their sheets",
         "model.split_region": "split_region(name, host, outline, *, direction=None) -> region (a helper: no body); a zone of the faces of the one-body solid host: the outline (consumed) projected along direction (from the outline toward the faces; default the side of the outline plane where the host lies) splits the faces it meets (natively a projected split line); model.appearance(region, rgb) colours the faces inside it after every build, also after a Boolean took the host or rebuilt its faces. The host keeps its body and name. SPLIT_OUTSIDE_FACES, SPLIT_DIRECTION_AMBIGUOUS (give direction), REGION_EMPTY; topic regions",
         "model.trim_sheet": "trim_sheet(name, sheet, outline, *, keep, direction=None) -> sheet; trims a sheet by an outline projected along direction (natively a split line and Delete Face): the outline sees the inside of the outline, and the side with the point keep=(x, y, z) stays (a window cut out, or the disc kept). Consumes the sheet and the outline",
         "model.recess": "recess(name, host, outline, *, depth, draft=0, floor='plane', direction=None) -> the recessed host; a niche shaped by outline, depth mm deep along direction (from the outline into the host; default against the outline plane normal). floor='plane': a flat floor depth mm under the outline plane, the outline its shape, walls opening toward the surface at draft degrees (natively the outline moved onto the plane <name>_Floor and cut outward through all with an outward draft: the car body lamp niche); floor='offset': the floor follows the host face depth mm under it, straight walls. Consumes host and outline; topic recipes",
         "model.inlay": "inlay(name, host, outline, *, inset=0.3, thickness=0.8, proud=None, direction=None) -> (host with the pocket, inlay); a separate body in a pocket of host (glass, a lens, an emblem): the pocket follows the face thickness + inset deep (thickness - proud with proud=), the inlay fills it from the floor, thickness thick, its top inset under the face or proud above it. One outline for both: they touch at the walls. Natively a cut to an offset of the face (<name>_Pocket), a boss to the pocket floor (<name>_Blank) and a cut of that to an offset of the floor. Consumes host and outline; topic recipes",
         "model.raised_strip": "raised_strip(name, host, outline, height, *, direction=None) -> strip, a body of its own; height mm proud of the host face inside outline, its underside on the face (a window frame, a trim strip): natively a boss from the outline up to the host body (<name>_Blank) and a cut of it to an offset of the face. The host stays (not consumed); consumes the outline; topic recipes",
         "model.facet": "facet(name, host, outline, *, direction=None) -> the cut host; a flat face: what lies of host on the outer side of the outline plane inside the outline is cut away (natively a cut through all outward from the plane) and the plane becomes a face of host there. Consumes host and outline; RECIPE_REMOVES_MOST when it takes more than half of host; topic recipes",
-        "model.groove": "groove(name, host, points, *, width=0.3, depth=None, direction=None, max_piece_mm=15) -> the grooved host; a groove width mm wide along the spline through points (a panel gap, a parting line), projected onto the live host at every build (along direction or to the closest point), split where the points turn more than 30 degrees and into pieces of at most max_piece_mm: each piece is a sweep cut of a circle width across, its centre on the surface (depth width/2; another depth needs direction and moves the centre along it). Consumes host (one body, GROOVE_BODY_SCOPE); estimated in the draft; components[name].groove {pieces, removed_mm3, max_projection_mm}; topic recipes",
-        "model.pattern": "pattern(name, components, *, count, step=None, axis=None, center=(0, 0, 0)) -> copied component; components is a sequence of components/names, e.g. [seed] even for one component; step=(dx, dy, dz) gives the count-1 copies in a row, each moved by one more step; axis='Y' (with center) gives the count-1 copies spread over a full circle about that axis through center. One native pattern feature instead of count placed components. count includes the seed and is a constant; like mirror the seed stays its own component, so combine both: model.combine('Teeth', [tooth, row])",
+        "model.on_surface": "on_surface(host, near, direction=None) -> (origin, normal, x_dir), also as .origin, .normal, .x_dir: the point of a body or a sheet nearest to near, or where the ray from near along direction first meets it, with the outward normal (0.1 degrees). Not a component: numbers from the draft at the parameter values of now, for model.plane, model.port, model.tube. Example: p = model.on_surface(hull, near=(30, 40, 5)); pad = model.plane('Pad', origin=p.origin, normal=p.normal, x_dir=p.x_dir). Errors: SURFACE_POINT_ON_EDGE (two faces meet there: give direction), SURFACE_MISSED (nearest names the closest point), SURFACE_UNKNOWN (the draft has only an estimate of the host)",
+        "model.channel": "channel(name, host, points, width, depth, *, direction=None, bend_radius=None, ends='round', min_wall=0.8) -> host with a channel (for a wire, a cord, a seal strip) along 2-64 corner points (x, y, z) on one flat face, depth deep into the body; corners rounded by bend_radius on the middle line (default the width, less where runs are short, at least half the width), ends 'round' or 'flat'; run an end past the edge to open it there. One extruded cut of lines and arcs: planes and cylinders, where a tube through points leaves heavy spline faces. direction (into the body) is found from the face. WALL_TOO_THIN names the place where less than min_wall is left beside or under it (0: no check); CHANNEL_NOT_FLAT, CHANNEL_OFF_SURFACE, CHANNEL_BEND_TOO_TIGHT, CHANNEL_BEND_TOO_LONG. Consumes host; nodes <name>_Plane, <name>_Outline",
+        "model.surface_holes": "surface_holes(name, host, points, diameter, depth, *, direction=None, above=None) -> the drilled host; round holes square to its surface at the surface points nearest to points (or under them along direction), depth deep. The cutters <name>_Hole1.. start above mm outside (default half the diameter, at least 0.5). HOLES_OVERLAP: two of them are nearer than the diameter. Consumes host",
+        "model.groove_run": "groove_run(name, host, rails, *, tolerance_mm=0.004) -> the grooved host; a groove whose section changes along its run and may run out to a point or a line (a seam that closes, a wedge slit). rails: 3 to 24 lines along the corners of the cutter, point k of every rail in station k, neighbouring corners in neighbouring rails; ruled faces between the rails, a flat face at each end that stays open (its corners in one plane): run an open end past the host. Consumes host; internal nodes <name>_Rail<k>, <name>_Side<k>, <name>_Skin, <name>_End1/2, <name>_Cutter; topic recipes",
+        "model.groove": "groove(name, host, points, *, width=0.3, depth=None, direction=None, max_piece_mm=15, profile='round', angle=None) -> the grooved host; a groove width mm wide along the spline through points (a panel gap, a parting line), projected onto the live host at every build (along direction or to the closest point), split where the points turn more than 30 degrees and into pieces of at most max_piece_mm: each piece is a sweep cut of a circle width across, its centre on the surface (depth width/2; another depth needs direction and moves the centre along it); profile='v' cuts a V width mm wide at the surface, its walls angle degrees apart (default 90) or depth mm deep; profile='rect' a slot with a flat floor depth mm (default width/2) deep. Consumes host (one body, GROOVE_BODY_SCOPE); estimated in the draft; components[name].groove {pieces, removed_mm3, max_projection_mm}; topic recipes",
+        "model.pattern": "pattern(name, components, *, count, step=None, axis=None, center=(0, 0, 0), angle=None, along=None, spacing=None, follow=True) -> copied component; components is a sequence of components/names, e.g. [seed] even for one component; step=(dx, dy, dz) gives the count-1 copies in a row, each moved by one more step; axis='Y' (with center) or axis=((x, y, z), (dx, dy, dz)) gives the count-1 copies spread over a full circle about that axis, or with angle degrees between neighbours (right-hand, negative the other way); along=<curve> sets them along a model.curve or surface_curve, the seeds standing at its start: evenly over it or spacing mm apart, turned with it or (follow=False) only shifted. One native pattern feature instead of count placed components. count includes the seed and is a constant; like mirror the seed stays its own component, so combine both: model.combine('Teeth', [tooth, row])",
     },
     "math": "Symbolic (follow parameters into native equations): + - * /, sin(), cos(), sqrt(), tan() (sin/cos), hypot() (sqrt), radians(), degrees(), pi; of plain numbers they give plain numbers (compare them, abs(), ** in helpers; since 6.44 also sin, cos and sqrt). Numbers only (a parameter expression raises SYMBOLIC_FUNCTION): atan(), atan2(), asin(), acos(), floor(), ceil(), exp(), log(), fabs(), copysign(), e. Branch/loop counts must use constants: model.value(parameter) is rejected because it would freeze a native dependency.",
     "code": "Use the injected model. No imports, classes, with, global or nonlocal. Supported: functions (def, lambda), if/else, for and while loops (the program stops after 50000 executed lines or 50000 while iterations), comprehensions, tuples/lists/dicts, f-strings. Builtins: range (at most 10000 items), len, min, max, abs, round, sum, enumerate, zip, reversed, sorted, any, all, map, filter, divmod, isinstance, float, int, bool, str, list, tuple, dict, set, frozenset, print (into stdout of the answer), ValueError. Math: see topic math. Names and attributes starting with _ are reserved. Booleans of parameter expressions are refused (SYMBOLIC_CONDITION): branch on constants.",
-    "parameters": "Native global variables drive parameter dimensions and equation curves. Parameters must be positive; coordinates may be signed. mm and ratio are supported. Full native rebuild needs ForceRebuild3 / Ctrl+Q.",
-    "draft": "execute_model_code(mode='analyze', code=..., draft_views=['front','right'], draft_components=[names], draft_directory=None) evaluates the program without SolidWorks in milliseconds. The answer always carries draft {bbox, size, bodies: {name: [min_x,min_y,min_z,max_x,max_y,max_z]}, estimated: [names]} in mm; draft_views adds silhouette images (front, back, right, left, top, bottom; same directions as the native standard views), draft_components adds extents of named components, consumed ones included. Every primitive is a closed mesh from the same formulas as its native recipe (64 segments per circle; a smooth sectioned_solid bulges between its sections as the native loft does: a natural cubic per section parameter over the mean distance between matching points of neighbouring sections, measured to 0.001 mm) and every combine (union, difference, intersection), mirror, pattern and placement is evaluated on these meshes (manifold3d), so extents and silhouettes of bodies with cuts are those of the built part to about 0.05 mm, 1-2 s for a 300-component program (draft.method says which engine ran). Bodies listed in estimated depend on native faces (surface_patch, anchored_extrude) and are upper bounds. warnings predict native failures: TUBE_BEND_TOO_TIGHT (a tube path bends tighter than the tube radius), SURFACE_PATCH_WIDE_MASK (a mask almost as wide as its curved host) and NEAR_COINCIDENT_CUT (a cutter face stops gap_mm short of a parallel face of its body, within 5 degrees and under 0.3 mm: the native body keeps a skin that thin or fails; component is the cutter, body the body, target_component the component whose face bounds the skin, line its program line). compare_reference(image_path, view, code=... | document_path=..., height_mm=None, levels=24, tolerance_mm=1.5, align='bbox'|'origin', source='draft'|'native') compares the model silhouette with a reference image; source='native' with document_path uses the tessellation of the bodies as built instead of the draft: iou, reference_size_mm, model_size_mm, delta_size_mm, worst (levels with the largest deviation: y_mm, reference and model [left, right] extents in mm, delta_left, delta_right, delta_width, or missing), profile (all levels) and an overlay image (red: model outside the reference, blue: reference not covered). height_mm is the real height of the reference silhouette; without it both are scaled to the same height and only proportions are compared. A level passes when the model matches within tolerance_mm at a height within tolerance_mm of the level (model_y_mm reports the height used), so a horizontal edge that is slightly off does not fail the level it crosses. A warning REFERENCE_MATCHES_OPPOSITE_VIEW means the image shows the other side (use left instead of right). With analyze(document_path, patch) the draft shows the effect of a patch before the edit.",
-    "lifecycle": "mode='revert' (document_path, expected_revision) restores the saved state before the last edit in seconds, up to three edits back; states are kept in .solidworks-mcp-history beside the part. analyze is COM-free. create needs a NEW absolute output_path .SLDPRT. edit needs document_path (an open part is activated, a closed one opened) and a fresh expected_revision, plus one of: patch=[{old,new}] exact replacements in the embedded program (preferred: small input, nothing else can change; each old must occur exactly once, else PATCH_NOT_FOUND/PATCH_NOT_UNIQUE before any mutation), code with a complete revised program, or only parameters. A patch or parameter-only edit keeps current native parameter values. analyze with document_path and patch/code returns plan {would_rebuild, would_add, would_remove} without mutation. Answers are compact: revision, parameters, bodies, rebuilt/added/removed components, preserved_count, warnings, timings_ms, rebuild_mode, request_receipt; verbose=true returns the full legacy form. A failed edit restores the saved part and its revision. rebuild_mode forced_twice means SolidWorks left equation curves stale after the first forced rebuild and a second one fixed it; NATIVE_REBUILD_STALE means it did not and the part was restored. request_receipt.replayed=true: this identical request ran before and was answered from its receipt. A repeat runs again (request_receipt.attempt) when nothing would be duplicated: a create that left no file, or the same edit after revert. An identical edit that failed is not run again (message starts with Not executed again): change the program or pass a new idempotency_key. The revision of a saved part does not depend on the spelling of its path.",
+    "parameters": "Native global variables drive parameter dimensions and equation curves; straight sides that follow no parameter are plain lines, which an edit of the program moves. Parameters must be positive; coordinates may be signed. mm and ratio are supported. Full native rebuild needs ForceRebuild3 / Ctrl+Q.",
+    "draft": "execute_model_code(mode='analyze', code=..., draft_views=['front','right'], draft_components=[names], draft_directory=None) evaluates the program without SolidWorks in milliseconds. The answer always carries draft {bbox, size, bodies: {name: [min_x,min_y,min_z,max_x,max_y,max_z]}, estimated: [names]} in mm; draft_views adds silhouette images (front, back, right, left, top, bottom; same directions as the native standard views), draft_components adds extents of named components, consumed ones included. Every primitive is a closed mesh from the same formulas as its native recipe (64 segments per circle; a smooth sectioned_solid bulges between its sections as the native loft does: a natural cubic per section parameter over the mean distance between matching points of neighbouring sections, measured to 0.001 mm) and every combine (union, difference, intersection), mirror, pattern and placement is evaluated on these meshes (manifold3d), so extents and silhouettes of bodies with cuts are those of the built part to about 0.05 mm, 1-2 s for a 300-component program (draft.method says which engine ran). Bodies listed in estimated depend on native faces (surface_patch, anchored_extrude) and are upper bounds. predicted_faces foretells the face count of every body (without the faces of fillets and chamfers), record how full the part record gets. warnings predict native failures: TUBE_BEND_TOO_TIGHT (a tube path bends tighter than the tube radius), SURFACE_PATCH_WIDE_MASK (a mask almost as wide as its curved host) and NEAR_COINCIDENT_CUT (a cutter face stops gap_mm short of a parallel face of its body, within 5 degrees and under 0.3 mm: the native body keeps a skin that thin or fails; component is the cutter, body the body, target_component the component whose face bounds the skin, line its program line). compare_reference(image_path, view, code=... | document_path=..., height_mm=None, levels=24, tolerance_mm=1.5, align='bbox'|'origin', source='draft'|'native') compares the model silhouette with a reference image; source='native' with document_path uses the tessellation of the bodies as built instead of the draft: iou, reference_size_mm, model_size_mm, delta_size_mm, worst (levels with the largest deviation: y_mm, reference and model [left, right] extents in mm, delta_left, delta_right, delta_width, or missing), profile (all levels) and an overlay image (red: model outside the reference, blue: reference not covered). height_mm is the real height of the reference silhouette; without it both are scaled to the same height and only proportions are compared. A level passes when the model matches within tolerance_mm at a height within tolerance_mm of the level (model_y_mm reports the height used), so a horizontal edge that is slightly off does not fail the level it crosses. A warning REFERENCE_MATCHES_OPPOSITE_VIEW means the image shows the other side (use left instead of right). With analyze(document_path, patch) the draft shows the effect of a patch before the edit.",
+    "lifecycle": "mode='revert' (document_path, expected_revision) restores the saved state before the last edit in seconds, up to three edits back; to=<label or id> restores a state of expert history(document_path), which pins one for good (pin='before RC'); see topic history. States are kept in .solidworks-mcp-history beside the part. analyze is COM-free. create needs a NEW absolute output_path .SLDPRT. edit needs document_path (an open part is activated, a closed one opened) and a fresh expected_revision, plus one of: patch=[{old,new}] exact replacements in the embedded program (preferred: small input, nothing else can change; each old must occur exactly once, else PATCH_NOT_FOUND/PATCH_NOT_UNIQUE before any mutation), code with a complete revised program, or only parameters. A patch or parameter-only edit keeps current native parameter values. analyze with document_path and patch/code returns plan {would_rebuild, would_add, would_remove} without mutation. Answers are compact: revision, parameters, bodies, rebuilt/added/removed components, preserved_count, warnings, timings_ms, rebuild_mode, request_receipt; verbose=true returns the full legacy form. A failed edit restores the saved part and its revision. rebuild_mode forced_twice means SolidWorks left equation curves stale after the first forced rebuild and a second one fixed it; NATIVE_REBUILD_STALE means it did not and the part was restored. request_receipt.replayed=true: this identical request ran before and was answered from its receipt. A repeat runs again (request_receipt.attempt) when nothing would be duplicated: a create that left no file, or the same edit after revert. An identical edit that failed is not run again (message starts with Not executed again): change the program or pass a new idempotency_key. The revision of a saved part does not depend on the spelling of its path.",
     "edit": "Definition edits update existing curves/equations. Topology edits rebuild only affected components and dependent Boolean/Mirror nodes, removing owned obsolete features. Independent IDs survive. New parameters can be added; retain old declarations and units. Unmanaged feature changes are rejected for topology edits. get_model_context reports conditional edit compatibility by default; check_edit_compatibility=True explicitly checks the feature inventory without changing ownership. document_editable means an embedded program is available, not guaranteed edit success. Compiler v2 files retain same-topology editing; v3 ownership metadata is required for reconciliation.",
     "tube_path": "C1 piecewise cubic Hermite interpolation through supplied points; the tangent at an interior point is half the chord between its neighbours, at an end point it is the chord of the end segment; no mesh rings. The path must bend more gently than the tube is thick (warning TUBE_BEND_TOO_TIGHT): space the points evenly and start a tube that seats on a flat face with two points in line with the face normal. variable_tube lofts one circular station per point along the same path.",
     "placement": "Construct in local coordinates, then model.place(name, component_or_list, frame=model.frame(origin=..., rotation=...)). Rotations about world X, Y, Z are applied in that order around (0,0,0), followed by translation. Radians may be ratio parameter expressions. Active rotations require 0 < abs(angle) < 2*pi; active translations cannot start at zero. Keep each active axis nonzero with the same sign for direct native parameter cycling; source edits that change active axes/signs rebuild placement and dependents. An identity frame is useful for points but place rejects a no-op. The compiler creates one fixed axes sketch and at most three equation-driven rotation features plus one translation; no per-point helper geometry. Selected solids move together and are consumed. frame.point/direction can be used without place. Same-topology edits retain IDs. Use resulting components for later operations; shape-family anchors follow single-seed placements, not Boolean faces. SW2026 edge-angle updates may require a second native rebuild after reopening. The compiler detects dimension/feature lag, performs at most one extra native pass and verifies it. Read-only observation/inspection/export reject NATIVE_REBUILD_PENDING; context reports pending values. Standalone angle edits may need a second Ctrl+Q, without Python regeneration.",
-    "edges": "fillet(name, component, radius, edges=...) and chamfer(name, component, distance, edges=...) are native features owned by the program: they consume the component, rebuild when geometry upstream changes, and their size is an expression of the parameters. Edge selectors never use face numbers: 'all' (every edge of the body); {'planar_loop': {'axis': 'X'|'Y'|'Z', 'side': 'min'|'max'}} (outer contour of the planar face that is extreme along the axis); {'between': [A, B]} (edges where faces that came from component A meet faces from component B after a combine). A size the kernel cannot build fails explicitly and the edit rolls back; reduce the size or narrow the edge set. Changing the selector rebuilds the feature; changing only the size is a definition update.",
+    "edges": "fillet(name, component, radius, edges=...) and chamfer(name, component, distance, edges=...) are native features owned by the program: they consume the component, rebuild when geometry upstream changes, and their size is an expression of the parameters. A component of several bodies gets one feature per body. Two sizes: chamfer(name, component, (a, b)), fillet(name, component, (r1, r2), along='X') from r1 at the low end to r2 at the high end; full_round=True rounds the flat end of a plate. Fillets and chamfers are not drawn in the draft. Edge selectors never use face numbers: 'all' (every edge of the body); {'planar_loop': {'axis': 'X'|'Y'|'Z', 'side': 'min'|'max'[, 'loops': 'inner'|'all']}} (outer contour of the planar face that is extreme along the axis, or the rims of its holes); {'between': [A, B]} (edges where faces that came from component A meet faces from component B after a combine; flush faces of the two that a union merges into one bring no edges of A or B alone). A size the kernel cannot build fails explicitly and the edit rolls back; reduce the size or narrow the edge set. The room (probed): with 'all' half the thinnest extent of the body; around a flat face (planar_loop) half the narrow side of that face, whatever the thickness below it, less where the walls slope; an inner corner has no such limit. Exactly half is a full round and builds, more answers FILLET_EXCEEDS_GEOMETRY in analyze. A chamfer of one size fails as a whole when the faces at one of its edges turn by 45 degrees or less (CHAMFER_EDGE_TOO_FLAT): give it (d, d), which 'all' takes too. Changing the selector rebuilds the feature; changing only the size is a definition update.",
     "dependencies": "Boolean inputs become consumed: use the resulting component for later operations. Mirror copies its input. Source geometry edits update dependents; changed operation/seeds/count triggers native dependency reconciliation. The response lists preserved, rebuilt, added and removed components.",
     "face_anchors": "face_anchor(host, origin=..., direction=...) is a lazy attachment descriptor: it creates no standalone construction model and is not a numeric point or Frame. anchored_extrude consumes that descriptor to build a useful separate solid using a native ray, axis, face-intersection point and perpendicular plane. Host must own one body; the first positive hit must identify one trimmed face, away from seams/tangencies. Ambiguous or unsupported native intersections fail explicitly. Origin expressions and profile/depth dimensions follow native parameters after save/reopen without Python regeneration. Direction is constant; source edits changing it or the depth sign rebuild the dependent component. The sketch plane origin follows the intersection; its X/Y axes are native and reported in attachment_frame. Positive depth follows the ray, negative depth reverses it. This is a ray-normal frame, not a tangent plane or a conformal contact surface; use surface_patch for fitted skin/gaps. Circle uses a native circle and diameter equation; ellipse/rounded_rectangle use native equation curves with kernel approximation and no claimed continuous error bound. Live hosts receive first-hit validation after edits and before inspect/observe/export. After downstream Boolean consumption the historical host is unavailable as a final body: native reference types, parent links, plane constraints and point/profile agreement are checked, not a fresh ray through the consumed host. External broken links are rejected even when positions still coincide. Unsupported: parameter-driven ray directions, tangent frames and passing the descriptor to arbitrary point/placement constructors.",
     "ellipsoid": "Default: native ellipse Revolve + scoped constant Z aspect + placement, preserving the exact-target legacy recipe. rz/rx must simplify to a constant. For independently driven Rx/Ry/Rz, use approximate=True: a deformable native ellipse constrained to four meridian guides, apex Sweep, Top Mirror and union. Saved native equations rebuild without Python, including X/Z radius order reversal. This is an approximation: exact declared extents do not certify the surface. No universal or continuous error bound is claimed; check actual faces for fit-sensitive work. surface_point rejects this variant; surface_patch follows its actual B-rep. Component metadata explicitly reports GUIDED_APPROXIMATION.",
@@ -180,9 +209,9 @@ API = {
     "surface": "Worked example: topic surface_example. offset > 0 moves the patch outward from the host surface, offset < 0 inward; thickness then grows outward, or into the host with inward=True. For an emboss use an outward patch that overlaps the host slightly (negative offset) and combine union. surface_patch follows actual curved B-rep faces on sectioned_solid/revolve/dome/ellipsoid, including native edits. Host must be a direct, unconsumed sectioned_solid/revolve/dome/ellipsoid (not place/combine). Host and mask must each own one body; clip exactly one connected patch. Use a rounded_prism or composed solid as the mask, reaching through the desired side of the host. Planar faces are excluded. Offset and thickness are normal distances, not a Z translation. For a recess use an inward patch and combine difference; for emboss use overlapping offset and combine union. Complex offsets can fail in the native kernel and roll back. surface_point is an analytic anchor for declared round/elliptical families and their placements; it is not a general face query.",
     "observation": "observe_model(directory, document_path, expected_revision, components=None, views=None, width=1000, sections=None, flat=False, overwrite=False). views mixes standard names (front, back, left, right, top, bottom, isometric) with custom cameras {name, direction:[x,y,z], up:[x,y,z]}: direction is the look direction from the eye into the model (front is [0,0,-1], right is [-1,0,0], a three-quarter view [0.574,-0.14,-0.819]); up defaults to [0,1,0]. flat=true writes <directory>/<view>.png instead of a random subfolder and refuses existing files unless overwrite=true. Use fresh context identity. Native images share one camera scale, preserve camera settings, and carry revision/configuration, captured/delivered image hashes and dimensions. Components frame a local region with surrounding model context, not isolated bodies. Facts include exact native extents (IBody2.GetExtremePoint checked against the body's tessellation; the views are framed on them), mass properties and surface types. Optional sections [{component,center:[x,y,z],normal:[x,y,z],samples:16,expected_radius:5,tolerance_mm:.01}] use body-scoped native rays; center must be inside. Radius check is sampled evidence, not continuous circularity or resemblance acceptance. A Sweep may contain B-spline surfaces even for a circular section.",
     "reference_measurements": "measure_reference(image_path, queries, projection='unknown', calibration=None, annotation_directory=None). COM-free visible raster extents in explicit pixel regions. Query {id,kind,region:[left,top,right,bottom],y?,visibility?,expected_mm?,tolerance_mm?,color?,color_tolerance?}; color=[r,g,b] measures only the pixels of that colour (an eye, the teeth) instead of everything off the background, ignoring lines thinner than 3 px; kinds bbox/center/aspect_ratio/width_at_height/depth_range, y required for row measurements. Right/bottom exclusive. Metric scale {pixel_distance,length_mm,origin_px?} requires declared orthographic view. With expected_mm (width/height/center_x/center_y from the program) and tolerance_mm each measurement returns check {measured_mm, delta_mm, passed}; passed is true/false, or null when occluded, uncalibrated, clipped by the region or without tolerance. Before delivery: list 5-10 identifying elements, measure each on every approved view in one batch, compare with the program sizes and report the deviations; when one size differs between two views by more than the tolerance, report that to the user instead of averaging. Depth needs Right; hidden boundaries remain unknown. Not needed to start the first volume. Default simple uniform-background segmentation does not identify semantic parts; approximate intervals describe raster sensitivity, not manufacturing tolerance.",
-    "execution": "CAD tools run serially on one STA owner. How long one call may wait depends on the MCP client (get_executor_status: client.transport). Claude Code as the direct client (clientInfo claude-code: the server registered in Claude Code's own MCP config), Kiro (clientInfo kiro: a 24 h request timeout per tool call) and clients named in SOLIDWORKS_MCP_LONG_WAIT_CLIENTS wait SOLIDWORKS_MCP_LONG_WAIT_SEC (600 s) by default and up to SOLIDWORKS_MCP_MAX_WAIT_SEC (1200 s): a build or export comes back in one call. The Claude desktop app bridge (local-agent-mode-*) cuts every call at 60 s whatever the progress and then restarts the MCP server, which orphans the running operation, so there a call waits at most SOLIDWORKS_MCP_SYNC_WAIT_SEC (45 s) and a longer wait_sec or execution_timeout_sec is shortened. SOLIDWORKS_MCP_LONG_WAIT=1 or 0 forces long waits on or off for every client. MCP progress notifications go out at least every 10 s while a call waits. A wait never bounds COM execution. A longer operation keeps running and the call returns success with status RUNNING, operation_id, elapsed_sec and stage: call wait_operation(operation_id) until it returns the original tool result, views included. This is not an error: do not retry, and reconcile_session is not needed; continue with the revision from that result. While an operation runs, other CAD tools answer CAD_SESSION_BUSY with its operation_id; COM-free tools (wait_operation, get_executor_status, get_request_status, model_api_lookup, measure_reference, analyze, compare_reference with the draft source) keep working. Waiting or client cancellation never cancels or alters the operation. Only a really unknown outcome quarantines CAD until reconcile_session(operation_id): the owning MCP process exited (get_executor_status reports owner_alive=false), a native client was killed, a UI watchdog abandoned the call, or a failed mutation could not confirm its rollback. An orphaned/killed native client additionally needs a verified SolidWorks restart. No automatic retry or delivery acceptance. Public MCP shape mutations derive durable keys automatically; optional idempotency_key binds tool/document/starting revision/payload. Identical retries return historical results only when the saved file, native clean state, configuration and model identity still match; a create that left no file and a completed request whose document is back at its starting state (after revert) run again instead, and an identical edit that failed answers Not executed again. Conflicts and unknown receipts never execute. get_executor_status also reports server.version, code_changed_since_start (reconnect the MCP server) and SolidWorks memory; after a SOLIDWORKS_MEMORY_HIGH warning run expert_tools restart_solidworks with save_unsaved=true. get_request_status is COM-free. Explicit keys on legacy mutations and plan_id require document_path/expected_revision. Raw ui_guard runs a UI-only isolated monitor on the same STA operation; automatic Modify recovery requires an active tracked com_get call, exact operation identity and expected dialog text.",
-    "delivery": "export_model(document_path, expected_revision, directory, expected_bodies=None, deviation_mm=.02, mesh_cleanup=none|bounded, diagnostics_directory=None, replace=False, max_bodies=64). A part of more than 64 bodies is refused (INVALID_BODY_SET names its count) unless max_bodies raises the limit (up to 1000; 70 bodies took 6.7 s): every body is still checked and written. New directory, or replace=true to republish atomically over a directory that holds only an earlier export_model delivery (any other existing directory is refused with OUTPUT_EXISTS). Per-body files are stl/<BodyName>.stl: stable across rebuilds and body reordering. The meshes are SolidWorks' own: one SaveAs of the whole part to 3MF (Custom quality: deviation_mm and 10 degrees) gives every body, recognised by its extents and volume (stl_batch in the answer: seconds, matched bodies); a body without a fitting mesh, or whose mesh fails the checks, is saved as STL from all its faces. The system STL and 3MF options are set once, journaled on disk and restored, and the selection is given back. All visible solids, saved clean source. Checked native bytes, kernel/extrema, STEP units/body counts, closed oriented STL topology and volume. Strict default mesh_cleanup=none preserves raw tessellation. Opt-in bounded cleanup welds sub-resolution seams (maximum displacement .00006 mm), removes at most ten collapsed facets and flips at most 64 inconsistent facets, with tighter count-relative limits. It refuses open/nonmanifold edges, duplicate facets and multiple shells; valid raw hollow meshes pass unchanged. The unchanged structural validator checks the written float32 STL. Raw STL, hashes and every changed facet are retained in the delivery audit. A rejected STL is kept in diagnostics_directory, or by default in a new temporary folder (details.diagnostics_directory); no partial delivery. A bbox rejection names every axis and side (inspection.bbox_deltas_mm), the worst one with the STL vertex and the native point, the face and component there and the likely cause (details.location: NATIVE_EXTENT_SUSPECT, STL_BEYOND_NATIVE_EXTENT or STL_SHORT_OF_NATIVE_EXTENT). Native geometry is never repaired. Likeness, native parameter cycles, clearances, self-intersections and print-process readiness remain separate checks.",
-    "inspection": "inspect_model(document_path, expected_revision, components=None, sections=None, precision=summary|delivery, body_pairs=None, printability=None). Extents are exact in every precision (IBody2.GetExtremePoint checked against the body's tessellation, an extreme it missed is climbed on its face: bbox_method GetExtremePoint+tessellation, bbox_uncertainty_mm, extent_disagreements), the same numbers as get_model_context and the edit answer. printability=true or {min_wall_mm: 1.2, up: 'Y', contact_tolerance_mm: 0, accept: [...]} measures the built bodies: support {stable, margin_mm (distance of the centre of mass from the footprint edge, negative outside), tip_angle_deg, contact_area_mm2, resting_bodies, near_resting_bodies [{body, gap_mm}] (bodies up to 2 mm above the plate that do not count), resting_within_tolerance} for the assembled model standing on its lowest faces; contact_tolerance_mm counts every vertex that close to the plate, so a body touching it with an edge or kept a print clearance above it joins the footprint. walls [{body, min_thickness_mm, at_mm, thin_area_mm2, thin_spots: [{at_mm, thickness_mm, area_mm2, facing_cos}], accepted_spots, sharp_edge_area_mm2, sharpest_edge, passed}]. A wall is where the far surface normal (B-rep normal at the hit point) is within 35 degrees of parallel and the sample is at least 0.1 mm from a face edge; wedges at edges are only counted in sharp_edge_area_mm2. accept: [{body | component | bbox: [[x,y,z],[x,y,z]], min_mm, label}] allows thin places meant to be thin (decorative relief): spots at least min_mm thick in that scope move to accepted_spots and do not fail; a component scope is its drafted extent. passed=false needs a thin place two walls wide, or a smaller one under half the wall; passed=null marks lesser thin places: read thin_spots. overhangs [{body, needs_support, overhang_area_mm2, overhang_percent, resting_on_bodies_mm2, spots: [{at_mm, area_mm2, height_mm, from_vertical_deg, support_on, support_body, support_height_mm}], undercut_area_mm2}] (V5, 6.46.0rc23): the down-facing surface that leans more than overhang_deg (45) from the vertical and is off the plate (within contact_tolerance_mm), connected facets one spot; a facet resting on another body of the model (an insert on its pocket floor) needs none (resting_on_bodies_mm2, 6.46.0rc37); support_on is 'part' when a ray straight down from the spot meets the body itself or another body (support_body; an undercut: support trapped under the part), else 'plate'. smoothness={bodies, grid (12), edges (true)} (V3, 6.46.0rc24) adds per curved face its curvature range and ripples (sign changes of the mean curvature on a grid) and per edge how its two faces meet (corner, kink: not quite tangent, tangent: G1 with a curvature jump, smooth), at most 200 faces; the same as smoothness() of python_build. No images or CAD entities. precision=delivery adds native kernel (Check3) and feature health; it is cached per revision beside the part (delivery_check.cache hit/partial/miss) and export_model reuses it; after an edit only bodies whose geometry changed are checked by the kernel again. body_pairs is an optional batch of up to eight queries; see body_pairs for exact references, limits and tri-state acceptance.",
+    "execution": "CAD tools run serially on one STA owner. How long one call may wait depends on the MCP client (get_executor_status: client.transport). Claude Code as the direct client (clientInfo claude-code: the server registered in Claude Code's own MCP config), Kiro (clientInfo kiro: a 24 h request timeout per tool call) and clients named in SOLIDWORKS_MCP_LONG_WAIT_CLIENTS wait SOLIDWORKS_MCP_LONG_WAIT_SEC (600 s) by default and up to SOLIDWORKS_MCP_MAX_WAIT_SEC (1200 s): a build or export comes back in one call. In the Claude desktop app (local-agent-mode-*) a call waits 115 s and up to 170 s when it asks, since version 19.39161 of the app (SOLIDWORKS_MCP_APP_WAIT_SEC sets both); an older version cut every call at 60 s and restarted the MCP server, which orphans the running operation, so there, as for an unknown client, a call waits at most SOLIDWORKS_MCP_SYNC_WAIT_SEC (45 s). A longer wait_sec or execution_timeout_sec is shortened to client.max_wait_sec. A client that gives up a call for time (\"Request timed out\") is remembered with its version (client.transport.gave_up): its calls wait less from then on. SOLIDWORKS_MCP_LONG_WAIT=1 or 0 forces long waits on or off for every client. MCP progress notifications go out at least every 10 s while a call waits. A wait never bounds COM execution. A longer operation keeps running and the call returns success with status RUNNING, operation_id, elapsed_sec and stage: call wait_operation(operation_id) until it returns the original tool result, views included. This is not an error: do not retry, and reconcile_session is not needed; continue with the revision from that result. While an operation runs, here or in another MCP server process, further CAD calls keep their place: QUEUED with an operation_id of their own, queue_position and running_now is no error either, the call runs by itself and wait_operation collects it (queued_ms says how long it stood; cancel_operation withdraws it; NOT_COLLECTED after 30 minutes without a wait; CAD_SESSION_BUSY only for a full queue, a restart, or another process that keeps SolidWorks longer than SOLIDWORKS_MCP_QUEUE_WAIT_SEC, 3600). session_lease keeps other sessions out while you work: every call that changes documents then needs lease_token (SESSION_LEASED without it), reading needs none. COM-free tools (wait_operation, get_executor_status, get_request_status, model_api_lookup, measure_reference, analyze, compare_reference with the draft source) keep working. Waiting or client cancellation never cancels or alters the operation. Only a really unknown outcome quarantines CAD until reconcile_session(operation_id): the owning MCP process exited (get_executor_status reports owner_alive=false), a native client was killed, a UI watchdog abandoned the call, or a failed mutation could not confirm its rollback. An orphaned/killed native client additionally needs a verified SolidWorks restart. No automatic retry or delivery acceptance. Public MCP shape mutations derive durable keys automatically; optional idempotency_key binds tool/document/starting revision/payload. Identical retries return historical results only when the saved file, native clean state, configuration and model identity still match; a create that left no file and a completed request whose document is back at its starting state (after revert) run again instead, and an identical edit that failed answers Not executed again. Conflicts and unknown receipts never execute. get_executor_status also reports server.version, code_changed_since_start (reconnect the MCP server) and SolidWorks memory; after a SOLIDWORKS_MEMORY_HIGH warning run expert_tools restart_solidworks with save_unsaved=true. get_request_status is COM-free. Explicit keys on legacy mutations and plan_id require document_path/expected_revision. Raw ui_guard runs a UI-only isolated monitor on the same STA operation; automatic Modify recovery requires an active tracked com_get call, exact operation identity and expected dialog text.",
+    "delivery": "export_model(document_path, expected_revision, directory, expected_bodies=None, deviation_mm=.02, mesh_cleanup=none|bounded, diagnostics_directory=None, replace=False, max_bodies=64). A part of more than 64 bodies is refused (INVALID_BODY_SET names its count) unless max_bodies raises the limit (up to 1000; 70 bodies took 6.7 s): every body is still checked and written. New directory, or replace=true to republish atomically over a directory that holds only an earlier export_model delivery (any other existing directory is refused with OUTPUT_EXISTS). Per-body files are stl/<BodyName>.stl: stable across rebuilds and body reordering. The meshes are SolidWorks' own: one SaveAs of the whole part to 3MF (Custom quality: deviation_mm and 10 degrees) gives every body, recognised by its extents and volume (stl_batch in the answer: seconds, matched bodies); a body without a fitting mesh, or whose mesh fails the checks, is saved as STL from all its faces. The system STL and 3MF options are set once, journaled on disk and restored, and the selection is given back. All visible solids, saved clean source. Checked native bytes, kernel/extrema, STEP units/body counts, closed oriented STL topology and volume. Strict default mesh_cleanup=none preserves raw tessellation. Opt-in bounded cleanup welds sub-resolution seams (maximum displacement .00006 mm), removes at most ten collapsed facets and flips at most 64 inconsistent facets, with tighter count-relative limits. It refuses open/nonmanifold edges, duplicate facets and multiple shells; valid raw hollow meshes pass unchanged. The unchanged structural validator checks the written float32 STL. Raw STL, hashes and every changed facet are retained in the delivery audit. A rejected STL is kept in diagnostics_directory, or by default in a new temporary folder (details.diagnostics_directory); no partial delivery. A bbox rejection names every axis and side (inspection.bbox_deltas_mm), the worst one with the STL vertex and the native point, the face and component there and the likely cause (details.location: NATIVE_EXTENT_SUSPECT, STL_BEYOND_NATIVE_EXTENT or STL_SHORT_OF_NATIVE_EXTENT). A part of a program that was saved outside this server since its last edit is compared whole with the program: PART_CHANGED_BY_HAND names features, curves and parameters that differ (the files are right; the next edit would stop there or take them back). Native geometry is never repaired. Likeness, native parameter cycles, clearances, self-intersections and print-process readiness remain separate checks.",
+    "inspection": "inspect_model(document_path, expected_revision, components=None, sections=None, precision=summary|delivery, body_pairs=None, printability=None). Extents are exact in every precision (IBody2.GetExtremePoint checked against the body's tessellation, an extreme it missed is climbed on its face: bbox_method GetExtremePoint+tessellation, bbox_uncertainty_mm, extent_disagreements), the same numbers as get_model_context and the edit answer. printability=true or {min_wall_mm: 1.2, up: 'Y', contact_tolerance_mm: 0, accept: [...]} measures the built bodies: support {stable, margin_mm (distance of the centre of mass from the footprint edge, negative outside), tip_angle_deg, contact_area_mm2, resting_bodies, near_resting_bodies [{body, gap_mm}] (bodies up to 2 mm above the plate that do not count), resting_within_tolerance} for the assembled model standing on its lowest faces; contact_tolerance_mm counts every vertex that close to the plate, so a body touching it with an edge or kept a print clearance above it joins the footprint. walls [{body, min_thickness_mm, at_mm, thin_area_mm2, thin_spots: [{at_mm, thickness_mm, area_mm2, facing_cos}], accepted_spots, sharp_edge_area_mm2, sharpest_edge, passed}]. A wall is where the far surface normal (B-rep normal at the hit point) is within 35 degrees of parallel and the sample is at least 0.1 mm from a face edge; wedges at edges are only counted in sharp_edge_area_mm2. accept: [{body | component | bbox: [[x,y,z],[x,y,z]], min_mm, label}] allows thin places meant to be thin (decorative relief): spots at least min_mm thick in that scope move to accepted_spots and do not fail; a component scope is its drafted extent. passed=false needs a thin place two walls wide, or a smaller one under half the wall; passed=null marks lesser thin places: read thin_spots. overhangs [{body, needs_support, overhang_area_mm2, overhang_percent, resting_on_bodies_mm2, spots: [{at_mm, area_mm2, height_mm, from_vertical_deg, support_on, support_body, support_height_mm}], undercut_area_mm2}] (V5, 6.46.0rc23): the down-facing surface that leans more than overhang_deg (45) from the vertical and is off the plate (within contact_tolerance_mm), connected facets one spot; a facet resting on another body of the model (an insert on its pocket floor) needs none (resting_on_bodies_mm2, 6.46.0rc37); support_on is 'part' when a ray straight down from the spot meets the body itself or another body (support_body; an undercut: support trapped under the part), else 'plate'. smoothness={bodies, grid (12), edges (true)} (V3, 6.46.0rc24) adds per curved face its curvature range and ripples (sign changes of the mean curvature on a grid) and per edge how its two faces meet (corner, kink: not quite tangent, tangent: G1 with a curvature jump, smooth; one call takes up to 5000 faces); the same as smoothness() of python_build. No images or CAD entities. precision=delivery adds native kernel (Check3) and feature health; it is cached per revision beside the part (delivery_check.cache hit/partial/miss) and export_model reuses it; after an edit only bodies whose geometry changed are checked by the kernel again. body_pairs is an optional batch of up to eight queries; see body_pairs for exact references, limits and tri-state acceptance.",
     "body_pairs": "inspect_model(..., body_pairs=[{'id':'fit','a':{'component':'Socket'},'b':{'body':'Insert'},'min_clearance_mm':.20,'max_clearance_mm':.30}]). Each endpoint names exactly one existing body or an unconsumed single-body component; multiple-body components need an explicit body. Pairs are independent of the components framing filter. Measures global boundary_distance_mm and intersection_volume_mm3 on real native solids, without selecting entities or creating features. OVERLAP includes containment and coincident solids, even when surface distance is positive; clearance_mm is then zero. SEPARATED or CONTACT_OR_NEAR requires successful distance and Boolean evidence. CONTACT_OR_NEAR uses a reported 1e-5 mm numeric threshold, not a manufacturing tolerance or proof of bonded support. Any unknown measurement preserves null fields and structured errors; clearance_check.passed is true/false/null. Top-level tool success means the inspection returned, not that every criterion passed. Optional min/max bounds test the global minimum clearance, not maximum local separation or uniform mating fit. Any positive intersection volume fails a clearance criterion, even when clearance_mm is zero and the numeric bounds include zero. For intentional overlaps, omit clearance bounds and inspect relation and intersection_volume_mm3. Operations2 uses only temporary copies, checks kernel/error/volume, and disambiguates empty near-contact intersections with a cut. No mesh fallback, measurement rounding or geometry repair. Thin walls, self-intersections, local clearances and print readiness are separate checks.",
     "working_view": "Shape construction frames each completed component automatically; create finishes with the whole model, edit frames changed live bodies. Camera failures are warnings, not geometry rollback. observe_model restores this working camera after capture. Expert/raw edits use zoom_to before a local edit and after an extent change; sketch tools already fit automatically.",
     "workflow": "Recommended order; every step is one tool call. (1) get_model_context. (2) model_api_lookup('cheatsheet') and 'pitfalls'; single topics when needed. (3) Decide volume families from the references: a Front/Right pair explains volume better than many local measurements. (4) Write the whole program with a few named parameters and draft it: execute_model_code(mode='analyze', code=..., draft_views=['front','right']) costs milliseconds and returns predicted extents per body, silhouette images and warnings about a tube that bends too tightly or a surface patch mask that is too wide; nothing is built. (5) With reference images run compare_reference(image_path, view, code=..., height_mm=<real height>) for each orthographic view: it returns IoU and a level table of left/right extents with deviations in mm, worst first, and an overlay image. Fix reliable proportion mismatches. If a mismatch follows a documented draft limitation (estimated bodies or unsupported cuts), record it and verify it natively after building. Do not loosen tolerance to pass the draft; keep the agreed tolerance for the final native check. (6) Build once: mode='create' with a new absolute output_path (minutes; a RUNNING answer is collected with wait_operation). (7) Look at the returned native views and warnings; correct with mode='edit' and patch=[{old,new}], batching related changes because every edit costs a full native rebuild; analyze with document_path and patch previews the rebuild plan and the new draft. mode='revert' restores the state before the last edit. (8) Check fits numerically: inspect_model(body_pairs=[...]) for clearances, precision='delivery' for exact extents and kernel health, printability=true for support (stable, margin_mm, tip_angle_deg) and the thinnest wall per body. Unless told otherwise assume FDM with a 0.4 mm nozzle. Design every piece in its print orientation and within the printer bed: faces looking down more than 45° from vertical and long bridges need support, so chamfer them, bring them into one plane, split the piece or move the feature. (9) Before delivery repeat compare_reference(document_path=..., source='native') per approved view and report the table (element or level, reference, model, deviation); report a size that differs between two views instead of averaging it. (10) export_model to a new directory (replace=true to republish). With a 3D reference (STL/OBJ/PLY) measure it with probe_reference (render, sections, height_map, fit) before modelling a detail, and after building run compare_mesh: its findings (turned faces, missing details, moved creases) show what distances hide (topic mesh_reference). Do not create probe parts to learn extents or proportions: the draft answers that. Do not judge likeness from screenshots alone.",
@@ -211,6 +240,14 @@ API = {
         "regions": "box = model.rounded_prism('Box', 40, 30, 20, 0, center=(0, 10, 0), axis='Y')\nabove = model.plane('Above', origin=(0, 40, 0), normal=(0, 1, 0))\nlamp = model.outline('LampOutline', above, [('line', (-12, -6), (12, -6)), ('arc', (12, -6), (18, 0), (12, 6)), ('line', (12, 6), (-12, 6)), ('arc', (-12, 6), (-18, 0), (-12, -6))])\nlens = model.split_region('Lens', box, lamp)\nmodel.appearance(box, (60, 64, 70))\nmodel.appearance(lens, (230, 200, 120))",
         "recipes": "body = model.revolve('Body', [(0, 20), (40, 20)], axis='Z')\ntop = model.plane('Top20', origin=(0, 20, 0), normal=(0, 1, 0))\nlamp = model.outline('LampOutline', top, [('line', (-6, -14), (6, -14)), ('arc', (6, -14), (9, -10), (6, -6)), ('line', (6, -6), (-6, -6)), ('arc', (-6, -6), (-9, -10), (-6, -14))])\nniche = model.recess('Lamp', body, lamp, depth=3, draft=20)\nside = model.plane('Side', origin=(21, 0, 0), normal=(1, 0, 0))\nrest, glass = model.inlay('Glass', niche, model.outline('GlassOutline', side, [('circle', (-20, 0), 5)]))\nabove = model.plane('Above', origin=(0, 23, 0), normal=(0, 1, 0))\nmodel.raised_strip('Trim', rest, model.outline('TrimOutline', above, [('line', (-12, -31), (12, -31)), ('line', (12, -31), (12, -29)), ('line', (12, -29), (-12, -29)), ('line', (-12, -29), (-12, -31))]), 0.5)\nend = model.plane('End', origin=(0, 17, 37), normal=(0, 1, 1))\nbevel = model.facet('Bevel', rest, model.outline('BevelOutline', end, [('line', (-25, -8), (25, -8)), ('line', (25, -8), (25, 8)), ('line', (25, 8), (-25, 8)), ('line', (-25, 8), (-25, -8))]))\nmodel.groove('Seam', bevel, [(20 * sin(radians(a)), 20 * cos(radians(a)), 20) for a in range(-60, 61, 20)])",
         "surfaces": "c1 = model.curve('C1', [(0, 6, 0), (0, 0, 4), (0, -6, 0), (0, 0, -4)], closed=True)\nc2 = model.curve('C2', [(15, 8, 0), (15, 0, 5), (15, -8, 0), (15, 0, -5)], closed=True)\nc3 = model.curve('C3', [(30, 6, 0), (30, 0, 4), (30, -6, 0), (30, 0, -4)], closed=True)\nskin = model.boundary_surface('Skin', [c1, c2, c3])\ncap_a = model.planar_surface('CapA', skin, at=(0, 0, 0))\ncap_b = model.planar_surface('CapB', skin, at=(30, 0, 0))\npod = model.knit('Pod', [skin, cap_a, cap_b])\ndeck = model.plane('Deck', origin=(0, 3, 0), normal=(0, 1, 0))\nsquare = model.outline('DeckOutline', deck, [('line', (-5, -10), (35, -10)), ('line', (35, -10), (35, 10)), ('line', (35, 10), (-5, 10)), ('line', (-5, 10), (-5, -10))])\nblade = model.planar_surface('Blade', square)\nmodel.cut_with_surface('Hull', pod, blade, keep=(15, 0, 0))",
+        "sweep": "path = model.curve('RailPath', [(0, 0, 0), (60, 0, 0), (60, 0, 40)], bend_radius=12)\nstart = model.plane('RailStart', curve=path)\nsection = model.outline('RailSection', start, [('line', (-3, -2), (3, -2)), ('line', (3, -2), (3, 2)), ('line', (3, 2), (-3, 2)), ('line', (-3, 2), (-3, -2))])\nmodel.sweep('Rail', path, section)",
+        "revolve_outline": "knob = model.outline('KnobSection', 'Front', [('line', (0, 0), (8, 0)), ('arc', (8, 0), (10, 4), (6, 8)), ('line', (6, 8), (0, 8)), ('line', (0, 8), (0, 0))])\nmodel.revolve('Knob', knob, axis='Y')\nmodel.torus('Seal', 14, 1.5, center=(50, 0, 0))\nmodel.torus('Hook', 8, 1.5, center=(90, 0, 0), axis='Z', angle=180)",
+        "loft_outlines": "low = model.plane('Low', origin=(0, 0, 0), normal=(0, 1, 0))\nhigh = model.plane('High', origin=(0, 30, 0), normal=(0, 1, 0))\ninlet = model.outline('Inlet', low, [('circle', (0, 0), 10)])\noutlet = model.outline('Outlet', high, [('line', (-8, -8), (8, -8)), ('line', (8, -8), (8, 8)), ('line', (8, 8), (-8, 8)), ('line', (-8, 8), (-8, -8))])\nmodel.loft('Duct', [inlet, outlet])",
+        "pattern_along": "line = model.curve('PegLine', [(0, 0, 0), (30, 0, 10), (60, 0, 0)])\npeg = model.tube('Peg', [(0, 0, 0), (0, 6, 0)], 2)\nmodel.pattern('Pegs', [peg], count=6, along=line)",
+        "channel": "lid = model.rounded_prism('Lid', 80, 50, 6, 4, axis='Y')\nmodel.channel('WireLid', lid, [(-30, 3, -15), (20, 3, -15), (20, 3, 18)], 3, 2.5)",
+        "on_surface": "hull = model.sectioned_solid('Hull', [(0, 20, 12), (30, 26, 16), (60, 18, 10)])\np = model.on_surface(hull, near=(8, 30, 20))\nmodel.plane('Pad', origin=p.origin, normal=p.normal, x_dir=p.x_dir)\nmodel.surface_holes('Vented', hull, [(26, 30, 0), (-26, 30, 0)], 5, 6)",
+        "pipe": "model.pipe('Handle', [(0, 0, 0), (0, 40, 0), (60, 40, 0), (60, 0, 0)], 4, 12)\nmodel.helix('Spring', 8, 4, 5, 1, center=(100, 0, 0))",
+        "thread": "rod = model.tube('Rod', [(0, 0, 0), (0, 30, 0)], 6)\nmodel.thread('Bolt', rod, radius=6, pitch=3, length=24, depth=1.2, center=(0, 3, 0), profile='v60', lead_in=1)\nblock = model.rounded_prism('Block', 24, 24, 12, 2, center=(40, 6, 0), axis='Y')\nhole = model.tube('Hole', [(40, -1, 0), (40, 13, 0)], 6)\nblank = model.combine('Blank', [block, hole], operation='difference')\nmodel.thread('Nut', blank, radius=6, pitch=3, length=12, depth=1.2, center=(40, 0, 0), internal=True, profile='v60', play=0.25)"
     },
     "unsupported": ["parameter_driven_face_anchor_direction", "native_tangent_anchor_frame", "face_anchor_as_numeric_point_or_arbitrary_placement", "exact_parameter_driven_ellipsoid_aspect", "parameter_removal_or_unit_change", "automatic_external_feature_rebase"],
     "example": (
@@ -267,7 +304,7 @@ API['surfaces'] = (
     'model; export_model refuses that, VISIBLE_SURFACE_BODIES); a later build shows the sheets it uses. A boss '
     'up_to_next passes through sheets to the next solid (measured). Solids come from model.knit (sheets '
     'that close up, consumed; solid=False knits one sheet), model.thicken (consumes the sheet) and '
-    'model.cut_with_surface (consumes the target; the cutting sheet stays). combine, pattern and place take solids. '
+    'model.cut_with_surface (consumes the target; the last cut that uses a sheet takes it out of the part). combine, pattern and place take solids. '
     'Measured on SW2026 SP2.1: a boundary and a loft surface through the same three closed curves are the same '
     'surface to 0.0001 mm, and between the curves the skin follows a natural cubic through matching points of the '
     'curves (7.3733 mm where the cubic gives 7.375); dir2 curves that miss the ends of the dir1 curves make no '
@@ -283,7 +320,7 @@ API['surfaces'] = (
     'PLANAR_SURFACE_NOT_PLANAR: the loop a cap closes is not planar. Draft: a skin is a mesh through the curves '
     '(natural cubic across them, side edges pulled onto dir2 curves through the ends; a dir2 curve crossing in '
     'between is followed natively only and makes the skin estimated); a knit that closes is an exact draft solid, '
-    'thicken and cut_with_surface are estimates. An edit of one curve rebuilds the surfaces through it and what '
+    'thicken is an estimate, and so is cut_with_surface where the sheet ends inside the body. An edit of one curve rebuilds the surfaces through it and what '
     'depends on them. Example: examples.surfaces (a pod knitted from a skin and two caps, cut by a flat sheet). '
     'model.trim_sheet cuts a sheet along an outline: topic regions.')
 
@@ -316,7 +353,7 @@ API['recipes'] = (
     'model.raised_strip and model.facet expand into planes, outlines and extrudes (topic freeform) named after the '
     'recipe: <name> is the result; <name>_Floor, <name>_FloorOutline, <name>_Pocket, <name>_Blank, '
     '<name>_BlankOutline and <name>_TopOutline are internal nodes, listed with the components and counted in the '
-    '512, and an edit rebuilds only what changed (a deeper recess: its floor plane, floor outline and cut). '
+    '1024, and an edit rebuilds only what changed (a deeper recess: its floor plane, floor outline and cut). '
     'direction runs from the outline into the host; without it the opposite of the outline plane normal, so let '
     'the plane face out of the host as a face normal does. Put the plane of a recess on the surface (depth is '
     'measured from the plane), the plane of an inlay with proud= and of a raised_strip farther out than they stand '
@@ -457,7 +494,23 @@ API['warnings'] = (
     'without effect; topic recipes), PLANE_CUT_PARTIAL (a half_space or plane_cut with a size whose square around '
     'the point does not reach the whole body: remaining_mm3 stays on the cut side; needed_size_mm, or leave size '
     'out). '
-    'After a build: NATIVE_BODY_INVALID (every kernel fault with its code, entity, point, '
+    '6.46.0rc68: CUT_REMOVES_NOTHING (a cutter that only touches, or takes a layer under 0.02 mm), CUT_SPLITS_BODY and '
+    'CUT_LEAVES_FEWER_BODIES (another number of bodies than expected_bodies; certainty likely: read off an estimated draft, '
+    'the pieces over 1 mm apart), CUT_REMOVES_ALL and INTERSECTION_EMPTY (a Boolean that leaves no body), '
+    'UNION_INPUTS_TOUCH, '
+    'UNION_DISCONNECTED_PREDICTED (pieces, gap_mm, certainty), CUTTERS_TOUCH_ALONG_EDGE and CUTTERS_NEARLY_TOUCH (two cutters '
+    'that meet along an edge leave a mesh that is not closed), EDGES_NOT_FOUND (a fillet or chamfer that selects nothing), FILLET_EXCEEDS_GEOMETRY and CHAMFER_EDGE_TOO_FLAT (topic edges), '
+    'FACE_MISS and FACE_BEHIND_PROFILE (an extrude up to a face its profile does not meet), DRAFT_ANGLE_CLOSES_EDGES, '
+    'EXTRUDE_DIRECTION_SIDE_ONLY, SURFACE_CURVES_CROSS, SECTION_SIDE_VANISHES and SECTION_STARTS_APART (sections of a skin '
+    'that do not correspond: match), WALL_TOO_THIN, MANY_STATIONS (over 24 sections: time), '
+    'RECORD_NEARLY_FULL (topic history), DRAFT_ESTIMATED (what is measured on an estimate). '
+    'After a build: EXTRUDE_END_BY_VOLUME and SURFACE_OFF_DRAFT (built, but not quite as drafted), BOOLEAN_CRUMB_DELETED (a cut '
+    'almost along a face left a body of no thickness; the feature <name>_Crumbs deletes it; built_again names the cuts an '
+    'edit built anew for that), MESH_NOT_MANIFOLD '
+    '(mesh_check looks at the mesh of every changed body; validation=fast skips it), FACE_COUNT_JUMP and FILE_SIZE_JUMP (a '
+    'body with twice the faces, a file with twice the MB: faces and file_mb of the answer), SYSTEM_MEMORY_LOW (who holds the '
+    'memory). What the finished part disproves is left out of its answer. Also after a build: '
+    'NATIVE_BODY_INVALID (every kernel fault with its code, entity, point, '
     'owning and neighbouring components and the plane they meet in), NATIVE_EXTENT_DISAGREES (GetExtremePoint '
     'missed an extreme; the answer already carries the corrected extents), NATIVE_EXTENT_ASYMMETRIC, '
     'DRAFT_NATIVE_EXTENT_MISMATCH, SOLIDWORKS_MEMORY_HIGH.')
@@ -466,7 +519,8 @@ API['preview'] = (
     'builds the components and everything they are built from in a new unsaved part, checks every body with the '
     'kernel (faults with places), measures exact extents and the time per component (timings_ms.components), '
     'closes the part without saving and activates the previous document again: one loft, rim or fillet in '
-    'seconds instead of a full build. status PREVIEW_BUILT, PREVIEW_INVALID_BODY or PREVIEW_FAILED (error names '
+    'seconds instead of a full build. The answer has two pictures, the faces of every body (bodies[].faces) and '
+    'face_count: a mesh of ribs shows here whether it has 600 faces or 1500. status PREVIEW_BUILT, PREVIEW_INVALID_BODY or PREVIEW_FAILED (error names '
     'the component, for a loft the failing stations).')
 API['source_files'] = (
     'execute_model_code(code_path=...) reads the program from a UTF-8 file instead of code; every answer carries '
@@ -535,14 +589,19 @@ API['folders'] = (
     'order: its edits build at the end (placement: end_of_tree with the reason) and folders that would take foreign '
     'features in are left out (FOLDER_NOT_CONTIGUOUS): create with replace=true over the part builds it in program '
     'order with its folders. A folder made by hand no longer stops an edit (folders are left out of the '
-    'EXTERNAL_FEATURE_CHANGE check). SOLIDWORKS_MCP_BUILD_IN_PLACE=off builds at the end of the tree as before.')
+    'EXTERNAL_FEATURE_CHANGE check). 6.46.0rc68: a component added at the end of a folder goes into it without making it '
+    'again (folders: grown); FOLDER_NAME_TAKEN (a feature has that name: SolidWorks does not tell capitals from small '
+    'letters), FOLDER_INCOMPLETE and FOLDER_CONTENTS_DIFFER say after the build which folder does not hold what the program '
+    'says, empty_folders which ones were left empty. SOLIDWORKS_MCP_BUILD_IN_PLACE=off builds at the end of the tree as before.')
 API['appearance'] = (
     'Colours are not geometry: changing them rebuilds nothing and leaves the program hash. In the program, '
     'model.appearance(target, rgb, surface_kind=None, bbox=None, transparency=None) colours the faces a component '
     'made (rgb (r, g, b) 0-255 or "#rrggbb"; surface_kind plane|cylinder|cone|sphere|torus|bspline and bbox narrow '
     'the faces); rules are re-applied after every create and edit and mirrored bodies copy the mirror-image face. '
     'On a built part expert_tools set_face_colors(rules=[{rgb, component | body | feature, surface_kind, bbox}]) '
-    'and set_body_color(colors={body: rgb}) colour many faces or bodies in one call. export_model(appearance=true) writes '
+    'and set_body_color(colors={body: rgb}) colour many faces or bodies in one call. The colour of the whole part: '
+    'model.part_color(rgb) in its program, or expert_tools set_part_color(rgb, assembly=<.SLDASM> | parts=[...]) for '
+    'many parts at once (faces and bodies with a colour of their own keep it). export_model(appearance=true) writes '
     'STEP AP214 with face colours and model.3mf with colours and objects named after the bodies; the system '
     'export options are restored afterwards. In execute_python, MaterialPropertyValues writes are routed through '
     'a verified VT_R8 helper (set_rgb, faces, swconst are available there).')
@@ -559,12 +618,90 @@ API['memory'] = (
     'cannot be read); SOLIDWORKS_MCP_AUTO_RESTART_ABOVE_GB in the environment of the server sets a number of GB or '
     'off. No restart under a session lease, while an assembly program builds its parts, with several documents '
     'open, or when the build after the last automatic restart already needed about as much '
-    '(SOLIDWORKS_AUTO_RESTART_SKIPPED). Parts are saved after every mutation, so nothing is lost.')
+    '(SOLIDWORKS_AUTO_RESTART_SKIPPED). Parts are saved after every mutation, so nothing is lost. The server process itself: '
+    'expert server_memory lists its caches; the drafts together stay under SOLIDWORKS_MCP_DRAFT_CACHE_MB (512), '
+    'clear_caches=true empties them, and the drafts of assembly parts are kept on disk (part-drafts, '
+    'SOLIDWORKS_MCP_PART_DRAFTS_MB, 1024), so a new process need not draft them again.')
+API['mechanisms'] = (
+    'What moves in an assembly program (6.46.0rc68). j = asm.joint(name, moving, axis, kind="turn" | "slide" | "screw", '
+    'lead=mm a turn) and asm.pose("open", {"lid": 95}) name joints and positions from the start pose of the program. Checks '
+    'on the bodies, without moving the model: asm.check.motion(j, angles= | travel=); asm.check.path([poses]) the way through '
+    'several joints, or asm.check.path(c, poses=[{"at", "rotate"}, ...]) a component along no single axis: the first pose is '
+    'where the way starts, first_contact names the pose, the place and the pair; asm.check.insertion(c, direction, distance) '
+    'a component pushed into its place (still_to_go_mm); both measure parts near each other between the steps too, every '
+    '0.5 mm of their way (unseen_mm where that would have taken too long); asm.check.access(screw, diameter=6, length=80, '
+    "at=screw.port('Head')) whether a screwdriver reaches the head (blocked_by, free_length_mm) and how deep the shank bites "
+    '(engagement [{component, mm}]); asm.check.free_map({"yaw": (0, 90), "pitch": (0, 60)}, goal=pose, step=5) a map of the '
+    'free positions of two joints ("." free, "#" blocked), what blocks them and a way to goal (START_BLOCKED, NO_FREE_WAY); '
+    'asm.check.seating(near=.5, touch=.05, holes=True) what every component sits on, and which one on nothing; '
+    'asm.check.passage(start, end, diameter) whether a wire goes between the components, widest_mm the one that just does, '
+    'and the points of its way (nearer to the two ends than ends_not_measured_mm nothing is measured). '
+    'A closed chain no joint describes is driven by one of its mates: asm.check.motion(mate="swing", values=[0, 90], step=2) '
+    'lets SolidWorks solve every step and measures there: branch_jump (the chain went to its other solution), dead_points, '
+    'not_solved, gears; the model is put back. Expert drive_mate shows the same in pictures and says how far every component '
+    'went. A gear pair: asm.mate.gear(a, b, (teeth_a, teeth_b)). On an assembly without a program: inspect_model(checks='
+    '"asm.check.insertion(\'lid-1\', direction=(0, 0, -1), distance=40)") with the names of its components; asm.joint and '
+    'asm.pose may stand before the checks. analyze measures all of them on the drafts, except motion by a mate. A hose or a '
+    'cable: expert route_hose between two ports (length, tightest bend, points for model.tube). A bare wire, a strip or a '
+    'seal that is no component takes no part in any check: make it a part.')
+API['pictures'] = (
+    'observe_model on an assembly arranges the picture, never the model: hide=[components], opaque=[transparent ones], '
+    'explode={component: [dx, dy, dz]} in mm, section={"axis": "X", "offset_mm": 12} (the half towards the eye '
+    'goes unless remove names it), labels={component: text} ({"*": ""} names all; labels_not_visible lists what no line can '
+    'reach), pose={joint: value}, highlight and color_by="body". A part takes section too. compare_with=<.SLDPRT, .SLDASM, '
+    'program .py, "previous" or a label of history> puts a second model beside it with one camera and one scale; '
+    'fit="content" crops both alike. drive_mate photographs a mechanism at several positions. Photographs and scans: '
+    'solve_camera finds the camera from points known on the model, overlay_model draws the model over the photo, '
+    'photo_to_model turns pixels into coordinates on a plane or a surface, blueprint straightens a scanned drawing and lists '
+    'the lines the model has no edge for.')
+API['history'] = (
+    'Every edit and every create with replace=true keeps the state before it: the last three, and any number of pinned ones '
+    '(expert history(document_path, pin="before RC"), COM-free). mode="revert" takes the last one back, to=<label or id> any '
+    'kept one without using it up; what was there goes into the history. create with replace=true also works while open '
+    'assemblies or drawings hold the part: they show the new one (held_by), and mates on it are made again '
+    '(mates_made_again, mates_with_errors, mates_lost: the next edit of the assembly makes them). Other documents that use a '
+    'changed part: expert rebuild_references. An edit '
+    'names the assemblies it touched (affected_assemblies); an assembly that is changed only because its parts were rebuilt '
+    'is saved by the server (auto_saved), anything else answers DOCUMENT_DIRTY with dirty_reason and unsaved_documents. '
+    'get_model_context(detail="revision", explain=true) says what a revision is made of and what changed since the last '
+    'commit. A create that fails late keeps what it built as <name>.failed.SLDPRT (failed_build in the error): look at it, '
+    'correct the program and call create with resume=true, equal components stay. The program travels inside the part: '
+    'record in the analyze answer says how full that is before the build (RECORD_NEARLY_FULL, RECORD_LIMIT; 1 MB, 1024 '
+    'components). Parts saved by 6.46.0rc68 are not read by older servers: restart every session.')
+API['printing'] = (
+    'Before a build: model.print_settings(target, min_wall_mm=0.8) makes analyze name thinner walls (WALL_TOO_THIN), expert '
+    'print_check(mode="thickness" | "narrow_slots" | "row" | "printability", source="draft", code_path=...) measures a draft, '
+    'the same call a built part or an .stl/.3mf: thin walls with their component (wedge_deg marks an edge that runs out), '
+    'gaps a slicer closes, a row of slots along a line, overhangs. export_model writes one delivery of one part or assembly; '
+    'step=false leaves the STEP out, print=false the print files. A folder that is kept for the printer: expert '
+    'export_print_set(directory, assembly= | items=): an STL per object on its print face, print_set.json with the part, '
+    'revision and shape of every file; a repeated call writes only what changed and moves the old versions to Obsolete. '
+    'identify_print(file) says which parts and which versions lie in a slicer project (current, retired, file, unknown; '
+    'print_sets names what is missing). One colour for whole parts: model.part_color in the program or expert set_part_color. '
+    'The project for somebody else: expert pack_and_go copies an assembly with everything it refers to.')
+API['mesh_numbers'] = (
+    'Exact numbers from triangles without SolidWorks: expert mesh_geometry(mode): cad_faces (planes with outlines of lines '
+    'and arcs, cylinders, cones, spheres, tori), sketch (a section as closed loops; a mesh with a missing face too: open_mesh, '
+    'closed_by_lines), stations (sections with equal numbers of points for model.curve and loft_surface), features (holes, '
+    'pins, pockets), mate_search (at and rotate that put the pins of one mesh into the holes of another), overlap. Its '
+    'segments go into model.outline as they are. compare_mesh takes several reference meshes at once (reference_meshes='
+    '[{path, transform, component}]: references names what is not in the model), ignore_inside=true leaves reference faces '
+    'inside the model out. It measures the model on its true curved faces, not on the facets that show them; the facets of '
+    'a coarse reference stay in the distances and no longer read as an offset of the model (reference_facets says how far '
+    'they stand off). bind_mesh gives a part that holds only graphics its mesh for the checks.')
 API['pitfalls'] += (
     ' (18) Inputs of a union that overlap and also touch in one plane (a step face on a disc face, a disc edge '
     'in the plane of a lip) give NATIVE_BODY_INVALID: COPLANAR_UNION_CONTACT predicts it in analyze. (19) A smooth '
     "loft fails natively where its radii change faster than about 10 mm per mm: LOFT_STEEP_SECTIONS; spans='auto' "
-    "splits it there. (20) Cut by an inclined plane with model.plane_cut instead of a rotated prism helper.")
+    "splits it there. (20) Cut by an inclined plane with model.plane_cut instead of a rotated prism helper. (21) Time and memory of a "
+    'polygon: a section of model.prism, loft or revolve whose straight sides follow no parameter is drawn with plain '
+    'lines, about 0.01 s each. One side bound to a parameter (for a prism its depth or center too) makes every side of the '
+    'sketch a native curve by formula; time and the memory SolidWorks keeps until its restart grow with the square of their '
+    'number: 26 sides take 1.7 s and 0.5 GB, 40 sides 1.1 GB; above 4 GB in all SOLIDWORKS_MEMORY_FORECAST says so. Where a parameter only shifts the outline, draw it at a '
+    'fixed place and move the body: model.place(name, [prisms], frame=model.frame(origin=(0, 0, shift))), one place for all '
+    'that move alike; the shift stays off zero (an arm of ten such outlines: 76 s and 0.3 GB, not 150 s and 12 GB). '
+    'Otherwise keep parameters out of polygons of more than about 12 sides, or take model.plane, model.outline and '
+    'model.extrude (26 sides 1.1 s): that outline follows a parameter through an edit of the program, not by itself in SolidWorks.')
 API['python'] = (
     "expert execute_python(code | script_path, args=None, namespace='fresh'|'session', checkpoint=false) runs "
     'Python on the server STA inside ISldWorks.CommandInProgress (a COM call of a large part about 0.3 ms, not 4; '
@@ -829,7 +966,7 @@ API['python_build'] = (
     'the trimmed face}; smoothness(body | faces, grid=12, edges=True) -> {faces: [{body, face, surface, samples, '
     'k_min_per_mm, k_max_per_mm, mean_min_per_mm, mean_max_per_mm, ripples (sign changes of the mean curvature along '
     'the grid lines), max_mean_change_per_mm2, max_change_at_mm}], edges: [{faces, g1_max_deg, g2_max_jump_per_mm, '
-    'at_mm, kind: corner|kink|tangent|smooth}], summary} (planes skipped; at most 200 faces); inspect_model(smoothness='
+    'at_mm, kind: corner|kink|tangent|smooth}], summary} (planes skipped; at most 5000 faces); inspect_model(smoothness='
     '{bodies, grid, edges}) answers the same. '
     'Inserts for printing (F8, 6.46.0rc17; host a list of bodies the pocket runs through, 6.46.0rc32: one insert '
     'joined from a piece of each, a pocket in each, HOST_NOT_UNDER_OUTLINE): insert_and_pocket(host, outline, plane, '
@@ -885,8 +1022,14 @@ API['assembly'] = (
     'min=, max=) and angle(a, b, degrees, min=, max=) are limit mates (LimitDistance: solved at the value, the range '
     "bounds dragging; min <= value <= max); asm.mate.width((c.plane('l'), c.plane('r')), (d.plane('l'), "
     "d.plane('r')), name=None) centres d between the two planes of c (WidthSelection, TabSelection, centred; checked "
-    'by the middle planes). Mechanical mates (gear, screw, rack, cam, hinge, slot) are not made: the checks measure '
-    'placements, not couplings of motion. '
+    'by the middle planes). asm.mate.gear(a, b, ratio, reverse=False) couples two turning components; screw, rack, cam '
+    'and slot mates are not made. What moves, and the checks of a mechanism: topic mechanisms. '
+    'Checks run again only where something changed (reused_pairs; changed_only=False measures every pair), a pair that '
+    'cannot be measured is unknown and never a pass (also one that crosses, touches or lies in an open mesh of a graphics '
+    'part: name a pair that rests there in ignore), narrowest names the tightest pairs, and cancel_operation stops them '
+    'with what they have. The parts can be tried before they are built: analyze with document_path, part_programs='
+    "{component: program file} and poses=[{joint: value}] answers overlaps and clearances of the changed parts in the "
+    'assembly as it stands. '
     'Subassemblies and motion (6.46.0rc8): a component that is an assembly moves as one rigid body; its parts are '
     'named sub-1/part-1, placed in the frame of the root assembly (get_model_context: children of the component), '
     'and interference, clearance, inspect_model and motion take their bodies. In a program asm.port(name, origin, '
@@ -920,6 +1063,15 @@ API['assembly'] = (
     'new_overlaps, gone_overlaps, mass_kg, margin_mm, first_contact}], unchanged}: what changed against the last '
     'run. An edit with no change measures again after a part was edited by its own program (PART_CHANGED_OUTSIDE '
     'for a part program). revert puts back the assembly and the part files the edit rebuilt (parts_restored). '
+    'Files of one name: SolidWorks takes an open document by its file name alone, so beside an open copy or archive of the '
+    'project an assembly would silently get the parts of that folder. create, edit, revert and opening the assembly refuse '
+    'then (DOCUMENT_NAME_TAKEN, details.close lists what to close); one that shows such files already is named and neither '
+    'edited nor exported (COMPONENT_OTHER_FILE, as after opening it by hand: close it without saving and open it again, create with replace=true '
+    'makes it anew); two files of one name do not go into one assembly (FILE_NAME_TWICE). '
+    'asm.part_from_program(name, from_part=body, keep=cutter, clearance=0.2, output_path=, code_path | code=None): the '
+    'removable piece that the cutter keep of the program of body takes out of it, clearance mm smaller on every side of the '
+    'joint, placed where body stands; code goes on from the piece (a component named as the part). Its program is the '
+    'program of body and model.piece: an edit of body rebuilds both. Shared geometry of part programs: model.include. '
     'asm.pocket(host, tool, depth, clearance=0.25, up=\'Y\', name=None) (6.46.0rc60): a pocket in host (a part of '
     'asm.part_from_program) for tool: the footprint of the draft of tool seen along up (assembly axes), grown by '
     'clearance, cut from the lowest point of tool up depth mm (and 1 mm on) into the bodies of host it meets; place '
@@ -939,8 +1091,10 @@ API['assembly'] = (
     'edit.result {ok, component, part, entered_ms, references, references_added, part_changed} names the external '
     'references a feature on another component made (save the assembly to keep the change). '
     'Paths are taken from the folder of the assembly. mode="analyze" needs no SolidWorks: '
-    'the box of every component from the shape program of its part (COMPONENT_GEOMETRY_UNKNOWN without one) and the '
-    'pairs whose boxes overlap (possible interference); mode="create" with output_path=<.SLDASM> builds it in one '
+    'the box of every component from the shape program of its part (COMPONENT_GEOMETRY_UNKNOWN without one), the '
+    'pairs whose boxes overlap (possible interference), of them draft_overlaps, draft_unknown (a pair that crosses or '
+    'touches an open mesh) and only_boxes (not drawn whole), and the draft_clearance_mm of every clearance check, to an '
+    'open mesh too (open_mesh names it); mode="create" with output_path=<.SLDASM> builds it in one '
     'call and measures the checks (checks_passed); mode="edit" with document_path, expected_revision and code or '
     'patch makes the fewest native changes (plan: remove, add, move, fix, release; analyze with document_path and '
     'patch shows the plan first); mode="revert" puts the state before the last edit back. The record is '
@@ -978,9 +1132,10 @@ API['assembly'] = (
     '(component, [plane, plane]) the tab -> {ok, mate, kind, error_code, error_name, solved, measured, constrained} or {ok: False, reason: '
     'MATE_FAILED, cause, error_code, removed: true}; ref(c, feature_name) -> the IFeature in the assembly context '
     '(a raw CreateMate entity) or None; mates(component=None) -> [{name, kind, alignment, components, entities '
-    '[{component, type, point_mm, direction}], value_mm | value_deg, error}]; free_motion(c, step_mm=1, '
-    'step_deg=10) -> {free, held, coupled} of move_x, move_y, move_z, turn_x, turn_y, turn_z (trial Transform2 '
-    'writes about the component origin, put back). c is a component or its '
+    '[{component, type, point_mm, direction}], value_mm | value_deg, error (0 when it holds)}]; free_motion(c, step_mm=1, '
+    'step_deg=10) -> {free, held, coupled, moved_together [{component, motions}], restored} of move_x, move_y, move_z, '
+    'turn_x, turn_y, turn_z (trial Transform2 writes about the component origin; everything the solver took along is put '
+    'back, FREE_MOTION_NOT_RESTORED names what is not). c is a component or its '
     'name. SolidWorks names a component after its file (block-1, block-2); a name of your own does not survive '
     'reopening. A script on an assembly answers changes: components_added, components_removed, components_moved '
     '[{component, moved_mm, turned_deg}], components_fixed, components_released, components_state, parts_changed, '
@@ -988,7 +1143,8 @@ API['assembly'] = (
     'get_model_context or "current"): every visible component, components=[names] for a close-up; export_model '
     '(exact revision) writes model.step, stl/<part>.stl per part in the coordinates of that part (the frame it is '
     'printed in), model.3mf with appearance=true, and manifest.json with components (placement) and parts '
-    '(instances). inspect_model of an assembly takes interference (component names in bodies) and body_pairs whose '
+    '(instances; print files: topic printing). get_model_context(detail="revision", parts=true) reads every part of it in one '
+    'call (revision, errors, faces). inspect_model of an assembly takes interference (component names in bodies) and body_pairs whose '
     'endpoints are {"component": name} (min/max_clearance_mm, fit_check); without a check it lists the components '
     '(volume, box); motion={moving: [components], axis: {component, feature} | {point, direction}, angles: [deg] | '
     'travel: [mm], min_clearance_mm, ignore: [[a, b]]} (6.46.0rc15) turns or slides them without moving the model '
@@ -1017,9 +1173,12 @@ def history_directory(path):
     return path.parent / '.solidworks-mcp-history' / path.stem
 
 
-def unpark_replaced(path, parked):
+def unpark_replaced(path, parked, automation=None):
     """H-10: put the part a failed create with replace=true moved into the history back in place (file and record);
     its history entry goes, the history is as it was. True when the file is back."""
+    if 'held_by' in parked:
+        from .held_replacement import put_old_back
+        return put_old_back(automation, path, parked)
     entry = Path(parked['history'])
     try:
         shutil.copyfile(entry, path)
@@ -1085,6 +1244,8 @@ def memory_warning(warnings, app=None):
         settle_after_restart(state)
         if state and state.get('warning'):
             warnings.append({'code': state['warning'], **{k: v for k, v in state.items() if k != 'warning'}})
+            # The advice stands once in an answer, in the warning; memory keeps the numbers.
+            state = {key: value for key, value in state.items() if key != 'action'}
         return state
     except Exception:
         return None
@@ -1146,8 +1307,9 @@ def prepare_build_memory(automation):
             settled = _after_restart.get('settled_gb')
             decision = 'below the limit, no restart' if state else 'memory not read, no restart'
             if private > limit:
-                from .session_owner import live_owner, public
-                leased = public(live_owner())
+                from .session_owner import holds
+                # The lease of the session that builds does not stop a restart before its own build.
+                leased = holds(getattr(automation, '_lease_token', None))
                 if leased:
                     # R5: a session holds the lease of SolidWorks: no restart under its work.
                     result = {**skipped, 'session_owner': leased,
@@ -1244,6 +1406,15 @@ def source_sha256(text):
     return hashlib.sha256(text.replace('\r\n', '\n').replace('\r', '\n').encode('utf-8')).hexdigest()
 
 
+def program_text(code, code_path):
+    """The program of a call: code, or the text of code_path."""
+    if code_path is None:
+        return code
+    if code is not None:
+        raise ProgramError('INVALID_ARGUMENT', 'code_path replaces code: pass one of them')
+    return read_code_path(code_path)
+
+
 def read_code_path(code_path):
     """The program text of a local file: execute_model_code(code_path=...) instead of code."""
     path = Path(code_path) if isinstance(code_path, str) else None
@@ -1254,7 +1425,8 @@ def read_code_path(code_path):
     if path.stat().st_size > 600000:
         raise ProgramError('PROGRAM_LIMIT', 'The program file is larger than 600 KB')
     try:
-        return path.read_text(encoding='utf-8-sig')
+        from ..program_include import ProgramText
+        return ProgramText(path.read_text(encoding='utf-8-sig'), folder=path.parent)    # model.include looks beside it
     except UnicodeDecodeError as exc:
         raise ProgramError('INVALID_ENCODING', 'The program file must be UTF-8 text') from exc
 
@@ -1305,11 +1477,33 @@ def previous_warning_ids(path):
         return None
 
 
-def body_health_warnings(automation, doc, native, names=None):
+def size_of(use):
+    """{'used', 'limit', 'share'} write_record answers, None from a stand-in for it."""
+    return use if isinstance(use, dict) and use else None
+
+
+def committed_state(automation, doc, record):
+    """{'observed': ...} for the sidecar: the revision the answers name and what it
+    is made of; {} when it cannot be read."""
+    try:
+        from .revision_state import observed_entry
+        from .shape_parametric import observed_state
+        from .part_color import colour_facts
+        with read_scope(automation):
+            colour = colour_facts(doc)
+            return {'observed': observed_entry(observed_state(doc, record)), **({'part_color': colour} if colour else {})}
+    except Exception as exc:
+        if is_rpc_disconnect(exc):
+            raise
+        return {}
+
+
+def body_health_warnings(automation, doc, native, names=None, report=None):
     """A body the kernel rejects cannot be exported: say so with the mutation, not at delivery.
 
     Every fault (up to 20 a body) carries its kernel code, entity kind, point and the components
     that meet there; the action names them and the plane they touch in. names limits the check.
+    report takes {'checked', 'faulty'} when the check ran (after_build.settle).
     """
     try:
         from .model_inspection import kernel_faults, fault_action
@@ -1317,7 +1511,47 @@ def body_health_warnings(automation, doc, native, names=None):
             faulty = kernel_faults(automation, doc, native.get('ownership'), names=names)
     except Exception:
         return []
+    if report is not None:
+        report.update(checked=None if names is None else sorted(names), faulty=[item['body'] for item in faulty])
     return [{'code': 'NATIVE_BODY_INVALID', **item, 'action': fault_action(item)} for item in faulty]
+
+
+def built_mesh_warnings(automation, doc, native, drafted, warnings, names, report):
+    """MESH_NOT_MANIFOLD of the bodies just built; a body the kernel rejects has its own warning already."""
+    from .mesh_health import mesh_warnings
+    faulty = {item.get('body') for item in warnings if item.get('code') == 'NATIVE_BODY_INVALID'}
+    if faulty:
+        names = (names if names is not None else
+                 {str(com_get(body, 'Name')) for body in automation._get_solid_bodies(doc) or []}) - faulty
+    return mesh_warnings(automation, doc, native, drafted, names, report)
+
+
+def settled_warnings(warnings, native, kernel, meshes):
+    """The warnings the finished part still bears out (after_build.settle)."""
+    from ..after_build import settle
+    faulty = [item.get('body') for item in warnings if item.get('code') == 'MESH_NOT_MANIFOLD']
+    checked = meshes.pop('checked', None) if meshes else None
+    kept, _ = settle(warnings, native, kernel or None,
+                     {'checked': checked, 'faulty': faulty + list(kernel.get('faulty') or ())} if checked else None)
+    return kept
+
+
+def keep_part_draft(source, program, drafted):
+    """The draft of the part just built stays on disk for the assemblies it stands in."""
+    try:
+        from .part_drafts import keep_built
+        keep_built(source, program, drafted)
+    except Exception:
+        logger.info('The draft of the part is not kept', exc_info=True)
+
+
+def measured_warnings(native, previous=None):
+    """What the build measured about itself (after_build.measured)."""
+    from ..after_build import measured
+    try:
+        return measured(native, previous)
+    except Exception:
+        return []
 
 
 DRAFT_MISMATCH_MM = .1        # Draft and native extents of an exact draft body differ by more: warn.
@@ -1327,7 +1561,7 @@ SYMMETRY_NATIVE_MM = .01      # ...whose native |min X| and |max X| differ by mo
 
 # Stages that are SolidWorks building the change itself; the rest is what
 # the server does around it.
-NATIVE_STAGES = ('native_update', 'rebuild', 'native_build', 'native_create')
+NATIVE_STAGES = ('native_update', 'delete', 'rebuild', 'native_build', 'native_create')
 
 
 def overhead_hint(timings):
@@ -1343,6 +1577,7 @@ def overhead_hint(timings):
     stage, spent = max(((name, value) for name, value in stages.items() if name not in NATIVE_STAGES),
                        key=lambda pair: pair[1])
     advice = {'observe': 'observe=false', 'working_view': 'observe=false', 'checks': "validation='fast'",
+              'mesh_check': "validation='fast' (export_model checks the mesh anyway)",
               'readback': "validation='fast'", 'appearance': 'fewer model.appearance rules'}.get(stage)
     return {'stage': stage, 'ms': spent, 'share': round(spent / total, 2), 'native_ms': native,
             **({'advice': advice} if advice else {})}
@@ -1403,6 +1638,12 @@ def draft_for_checks(program, budget=20.):
         return None
 
 
+def _straight_path(nodes, geometry):
+    """Whether a sweep runs along straight runs with bends (its draft is as good as that of a pipe)."""
+    path = nodes.get(geometry['seeds'][geometry['roles']['path']]) or {'geometry': {}}
+    return path['geometry'].get('bend_radius') is not None or len(path['geometry'].get('points') or []) == 2
+
+
 def _smooth_components(program):
     """Components whose body contains a smooth loft of three or more sections or a curved sweep.
 
@@ -1414,6 +1655,10 @@ def _smooth_components(program):
         g, kind = node['geometry'], node['kind']
         if ((kind == 'sectioned_solid' and len(g.get('sections') or []) > 2 and g.get('spans') != 'linear') or
                 (kind in {'variable_tube', 'tube'} and len(g.get('points') or []) > 2) or
+                (kind == 'sweep' and not _straight_path(nodes, g)) or
+                # SolidWorks passes a skin through its curves its own way (SURFACE_OFF_DRAFT tells by how much).
+                kind in {'boundary_surface', 'loft_surface'} or
+                kind == 'loft_outlines' and len(g['seeds']) > 2 or
                 kind in {'loft'} and g.get('spans') == 'smooth'):
             smooth.add(name)
     changed = True
@@ -1436,12 +1681,14 @@ def extent_warnings(body_state, native, program=None, drafted=None):
     """
     from .model_inspection import EXTENT_WARNING_MM
     from .shape_parametric import feature_owners
+    from ..after_build import TUBE_EXTENT_MM, one_per_body, rounded, tubular
     owners = feature_owners((native or {}).get('ownership'))
-    warnings = []
+    warnings, tubes = [], tubular(program)
     for item in (body_state or {}).get('extent_disagreements') or []:
-        if float(item.get('delta_mm') or 0.) <= EXTENT_WARNING_MM:
-            continue
         component = owners.get(item.get('feature'), item.get('feature'))
+        # 0.03 mm on every bent tube hid the one of 0.14 mm.
+        if abs(float(item.get('delta_mm') or 0.)) <= (TUBE_EXTENT_MM if component in tubes else EXTENT_WARNING_MM):
+            continue
         warnings.append({
             'code': 'NATIVE_EXTENT_DISAGREES', 'body': item.get('body'), 'axis': item['axis'], 'side': item['side'],
             'native_mm': item['native'], 'corrected_mm': item['value'], 'delta_mm': item['delta_mm'],
@@ -1450,16 +1697,21 @@ def extent_warnings(body_state, native, program=None, drafted=None):
             'action': (f"IBody2.GetExtremePoint gave {item['axis']} {item['side']} {item['native']:g}, the body's "
                        f"tessellation reaches {item['value']:g}: the extents in this answer, inspect_model and "
                        'export_model use the corrected value; nothing to change in the program')})
+    warnings = one_per_body(warnings)
     boxes = {body['name']: body['bbox'] for body in (body_state or {}).get('bodies') or [] if body.get('bbox')}
     if drafted is None or not program or not boxes:
         return warnings
     try:
         from ..shape_draft import item_bounds
         components = (native or {}).get('components') or {}
-        smooth = _smooth_components(program)
+        smooth, unsure, cut_back = _smooth_components(program), {}, rounded(program)
         for name, item in drafted.items():
-            if item.get('consumed_by') is not None or item.get('estimated'):
+            if item.get('consumed_by') is not None:
                 continue
+            # An estimate reaches past the body (35 mm on a hull part); it proves nothing about the build.
+            exact = not item.get('estimated') and not (
+                item.get('solid') is None and ((getattr(drafted, 'meta', None) or {}).get('timed_out') or
+                                               name in ((getattr(drafted, 'meta', None) or {}).get('failed') or {})))
             bounds = item_bounds(item)
             names = (components.get(name) or {}).get('bodies') or []
             if bounds is None or not names or any(n not in boxes for n in names):
@@ -1471,9 +1723,14 @@ def extent_warnings(body_state, native, program=None, drafted=None):
             for i in range(3):
                 for side, value, predicted, sign in (('min', low[i], draft_low[i], -1.), ('max', high[i], draft_high[i], 1.)):
                     outward = (value - predicted) * sign
-                    if outward < -DRAFT_MISMATCH_MM or (outward > DRAFT_MISMATCH_MM and name not in smooth):
+                    if -outward > DRAFT_MISMATCH_MM + cut_back.get(name, 0.) or (
+                            outward > DRAFT_MISMATCH_MM and name not in smooth):
                         sides.append({'axis': 'XYZ'[i], 'side': side, 'native_mm': round(value, 4),
                                       'draft_mm': round(predicted, 4), 'delta_mm': round(value - predicted, 4)})
+            if not exact:
+                if sides:
+                    unsure[name] = max(abs(side['delta_mm']) for side in sides)
+                continue
             if sides:
                 warnings.append({
                     'code': 'DRAFT_NATIVE_EXTENT_MISMATCH', 'component': name, 'bodies': names, 'sides': sides[:6],
@@ -1481,13 +1738,18 @@ def extent_warnings(body_state, native, program=None, drafted=None):
                                'did not build as drafted (a cut stopped short, a Boolean kept or lost a piece) or a '
                                'native extent is wrong; look at these sides before export')})
             if (abs(draft_low[0] + draft_high[0]) <= SYMMETRY_DRAFT_MM and
-                    abs(abs(low[0]) - abs(high[0])) > SYMMETRY_NATIVE_MM):
+                    abs(abs(low[0]) - abs(high[0])) > SYMMETRY_NATIVE_MM + cut_back.get(name, 0.)):
                 warnings.append({
                     'code': 'NATIVE_EXTENT_ASYMMETRIC', 'component': name, 'bodies': names,
                     'native_x_mm': [round(low[0], 4), round(high[0], 4)],
                     'draft_x_mm': [round(draft_low[0], 4), round(draft_high[0], 4)],
                     'action': ('the draft is symmetric about X = 0 but the built body is not: one side lost or '
                                'gained material natively, or a native extent is wrong; compare both sides')})
+        if unsure:
+            warnings.append({
+                'code': 'DRAFT_ESTIMATED', 'components': list(unsure)[:8], 'delta_mm': round(max(unsure.values()), 3),
+                'action': ('the draft of these bodies is an estimate (an upper bound), so its extents say nothing about '
+                           'the build: check the sizes that matter with inspect_model or probe_model')})
     except Exception:
         pass
     return warnings
@@ -1619,9 +1881,15 @@ def stored_recipes(record):
         elif node['kind'] in {'tube', 'variable_tube'}:
             # Interpolated paths saved before the chord rule keep the direction their curves were solved in.
             recipes[node['id']] = geometry.get('recipe', 'path_v1')
+            if geometry.get('bend_radius') is not None and not recipes[node['id']].startswith('pipe_'):
+                # A pipe of equation curves; a tube turned into a pipe by an edit is a new one.
+                recipes[node['id']] = 'pipe_' + recipes[node['id']]
         elif node['kind'] in {'rounded_prism', 'prism'}:
             # Prisms saved as extrusions keep their native features.
             recipes[node['id']] = geometry.get('recipe', 'prism_extrude_v1')
+        elif node['kind'] == 'cut_with_surface':
+            # Cuts saved before 6.46.0rc68 leave their cutting sheet in the part.
+            recipes[node['id']] = geometry.get('recipe', 'surface_cut_v1')
     return recipes
 
 
@@ -1668,9 +1936,12 @@ def edited_program(record, code, patch, parameters, current_values):
     a parameter-only edit keeps the current native values, except where the
     patch itself changes a declared default.
     """
-    source = record['source']
-    if patch is not None:
-        code = apply_patch(source, patch)
+    from ..program_include import like, of_record
+    # Without a change the program runs as it built the part; an edit takes the included files as they are now.
+    source = of_record(record, built=code is None and patch is None and parameters is None)
+    if patch is not None or (code is None and getattr(source, 'known', None) and not source.built):
+        # A shared file declares its defaults as a patch does: a changed one holds.
+        code = like(apply_patch(source, patch), source) if patch is not None else source
         defaults = {k: v['default'] for k, v in
                     declared_parameters(code, [None, lambda: {**current_values(), **(parameters or {})}]).items()}
         stored = {k: v['default'] for k, v in record['program']['parameters'].items()}
@@ -1679,6 +1950,7 @@ def edited_program(record, code, patch, parameters, current_values):
     elif code is None:
         code = source
         parameters = {**current_values(), **(parameters or {})}
+    code = like(code, source)
     program = run_program(code, parameters, recipe_versions=stored_recipes(record))
     return code, program, changed_line_count(source, code) if isinstance(source, str) else None
 
@@ -1690,6 +1962,7 @@ def edit_plan(reconcile):
             **({'would_move': reconcile['moved']} if reconcile.get('moved') else {}),
             'preserved_count': len(reconcile['preserve']),
             'added_parameters': reconcile['added_parameters'],
+            **({'removed_parameters': reconcile['removed_parameters']} if reconcile.get('removed_parameters') else {}),
             'edit_strategy': ('dependency_reconcile' if reconcile['remove'] or reconcile['build'] or
                               reconcile['added_parameters'] else 'definition_update')}
 
@@ -1698,7 +1971,18 @@ CHEATSHEET_ARGUMENTS = 90     # characters of the argument list of one construct
 
 
 # Specialised constructors (6.46.0rc58) named in the cheatsheet without their arguments: it stays near 3.5 KB.
-CHEATSHEET_NAMES_ONLY = ('pipe', 'helix', 'thread', 'relief', 'pattern_inlay', 'footprint', 'folder')
+CHEATSHEET_NAMES_ONLY = ('pipe', 'helix', 'sweep', 'torus', 'scale', 'thread', 'relief', 'pattern_inlay', 'footprint', 'folder', 'groove_run',
+                         'on_surface', 'surface_holes', 'channel', 'include', 'only', 'grow', 'piece',
+                         'split_region', 'trim_sheet', 'part_color', 'accept_warning', 'surface_point', 'path_point',
+                         'path_tangent', 'face_anchor', 'anchored_extrude', 'print_settings', 'print_group', 'print_option')
+
+
+def examples_of(constructor):
+    """{name: code} of the examples for 'model.<name>': its own ones, or else the shortest that calls it."""
+    name, found = constructor.removeprefix('model.'), API['examples']
+    own = [key for key in found if key == name or key.startswith(name + '_')]
+    others = sorted((key for key in found if f'{constructor}(' in found[key]), key=lambda key: len(found[key]))
+    return {key: found[key] for key in own or others[:1]}
 
 
 def cheatsheet():
@@ -1750,14 +2034,15 @@ class ShapeProgramOperations:
                     'limits': api['limits'],
                     'coordinate_system': API['coordinate_system'], 'code': API['code'],
                     'hint': "topic='cheatsheet' is a 3 KB summary; read 'pitfalls' before the first model; "
-                            "topic='all' (about 135 KB) returns every topic"}
+                            "topic='all' (about 165 KB) returns every topic"}
         elif topic == "all":
             data = {**api, 'templates': {**INDEX, 'usage': "model_api_lookup('template:<name>') returns the code"}}
         elif topic in api:
             data = {topic: api[topic]}
         elif 'model.'+topic.removeprefix('model.') in API['constructors']:
             name = 'model.'+topic.removeprefix('model.')
-            data = {name: API['constructors'][name]}
+            shown = examples_of(name)
+            data = {name: API['constructors'][name], **({'examples': shown} if shown else {})}
         else:
             import difflib
             known = (list(API) + ['all', 'templates'] + ['template:' + name for name in TEMPLATES] +
@@ -1797,11 +2082,13 @@ class ShapeProgramOperations:
                 return self._error(exc.code, str(exc), details=exc.details)
         return result
 
-    def model_revision(self, document_path=None):
+    def model_revision(self, document_path=None, include_source=False, source_path=None, explain=False, parts=False):
         """get_model_context(detail="revision"): the document, its revision and counts.
 
         The summary reads the exact extents of every body twice (the body list and the revision); this reads the
-        revision only, which a large part keeps cached while nothing changes.
+        revision only, which a large part keeps cached while nothing changes. include_source and source_path give the
+        program too, explain what the revision is made of and what changed since the last commit,
+        parts every part file of an assembly with its own revision.
         """
         from .. import __version__
         from .shape_observation import document_revision
@@ -1825,10 +2112,18 @@ class ShapeProgramOperations:
                 path = self._get_doc_path(doc)
                 data['document'] = {'title': self._get_doc_title(doc), 'path': path,
                                     'dirty': bool(com_get(doc, 'GetSaveFlag')), 'type': int(com_get(doc, 'GetType'))}
+                source = None
                 if data['document']['type'] == 1:
                     record = read_record(doc) if str(path).lower().endswith('.sldprt') else None
                     data['document_editable'] = record is not None
                     data['revision'] = observed_revision(doc, record) if record else document_revision(doc)
+                    source = (record or {}).get('source')
+                    if explain:
+                        from .revision_state import explain as explained
+                        from .shape_observation import content_state
+                        from .shape_parametric import observed_state
+                        data['explained'] = explained(path, observed_state(doc, record) if record else
+                                                      content_state(doc))
                     data['feature_count'] = int(com_get(doc, 'GetFeatureCount', default=0) or 0)
                     data['body_count'] = len(list(typed(doc, 'IPartDoc').GetBodies2(0, False) or []))
                 elif data['document']['type'] == 2:
@@ -1841,6 +2136,24 @@ class ShapeProgramOperations:
                     data['revision'] = assembly_revision(self, doc, state)
                     data['feature_count'] = state['feature_count']
                     data['component_count'] = len(state['components'])
+                    if explain:
+                        from .assembly_identity import content
+                        from .revision_state import explain as explained
+                        data['explained'] = explained(path, content(path, state))
+                    if parts:
+                        from .assembly_parts_state import part_revisions
+                        data['parts'] = part_revisions(self, doc)
+                    if include_source or source_path:
+                        from .assembly_program import read_assembly_record
+                        source = (read_assembly_record(path) or {}).get('source')
+                if source_path or include_source:
+                    if source_path:
+                        try:
+                            data.update(write_source(data, source_path, source))
+                        except ProgramError as exc:
+                            return self._error(exc.code, str(exc), details=exc.details)
+                    elif source:
+                        data['source'] = source
         data['server_elapsed_ms'] = round((time.perf_counter() - started) * 1000, 3)
         return self._result(True, 'Document revision', data=data)
 
@@ -1871,6 +2184,13 @@ class ShapeProgramOperations:
                 from .assembly_reading import assembly_context
                 data['assembly'] = assembly_context(self, doc, full=True)
                 data['revision'] = data['assembly']['revision']
+                others = data['assembly'].pop('other_files', None)
+                if others:
+                    from .same_name import mixed_text
+                    data.setdefault('warnings', []).append({
+                        'code': 'COMPONENT_OTHER_FILE', 'documents': others[:12], 'action': mixed_text(others) +
+                        '. Close the assembly without saving and the documents of the other folder, then open it again; '
+                        'when it still shows them then, create with replace=true makes it anew'})
                 data.update(assembly_editable(self._get_doc_path(doc)))
                 # H-23: the program of an assembly is in its record (.shape.json), not in the document: include_source
                 # and source_path give it (NATIVE_MAPPING_MISSING before).
@@ -1897,6 +2217,16 @@ class ShapeProgramOperations:
             record = read_record(doc) if str(self._get_doc_path(doc)).lower().endswith('.sldprt') else None
             # Backward-compatible capability flag, not a compatibility certificate.
             data['document_editable'] = record is not None
+            from ..program_include import changed_includes
+            files = changed_includes(record)
+            if files:
+                # A shared file is newer than this part.
+                data['includes_changed'] = files
+                data.setdefault('warnings', []).append({
+                    'code': 'INCLUDE_CHANGED', 'files': [item['file'] for item in files],
+                    'missing': [item['file'] for item in files if item['change'] == 'missing'],
+                    'action': "mode='edit' with parameters={} runs the program of this part with the files as they are now; "
+                              'of a missing file the part keeps the text'})
             changed = stale_footprints(record)
             if changed:
                 # A footprint source changed since this part was built.
@@ -1905,6 +2235,11 @@ class ShapeProgramOperations:
                     'code': 'FOOTPRINT_SOURCE_CHANGED', 'parts': [item['part'] for item in changed],
                     'action': 'an edit of this part (the same program) draws the pocket again from the changed part'})
             data['document_editable_meaning'] = 'embedded_program_available'
+            if data['document']['type'] == 1:
+                from .part_color import colour_facts
+                colour = colour_facts(doc)
+                if colour:
+                    data['part_color'] = colour
             if record:
                 if record['native'].get('placement_features'):
                     from .shape_placement import pending_placements
@@ -1945,6 +2280,7 @@ class ShapeProgramOperations:
         feature_health answered healthy. Additive fields: kernel_faults [{body, count, codes}] (only faulty bodies)
         and kernel_check {checked_bodies, elapsed_ms, unreadable_bodies}: a body whose Check3 cannot be read is listed
         there and not counted as checked; null with kernel_check.error when the check fails as a whole."""
+        from .com_lists import every_solid_body
         from .model_inspection import kernel_fault_brief
         started = time.perf_counter()
         unreadable = []
@@ -1954,7 +2290,7 @@ class ShapeProgramOperations:
             if is_rpc_disconnect(exc):
                 raise
             return {'kernel_faults': None, 'kernel_check': {'error': f'{type(exc).__name__}: {exc}'[:200]}}
-        checked = len(self._get_solid_bodies(doc) or []) - len(unreadable)
+        checked = len(every_solid_body(self, doc)) - len(unreadable)
         result = {'kernel_faults': found,
                   'kernel_check': {'checked_bodies': checked,
                                    'elapsed_ms': round((time.perf_counter() - started) * 1000, 1),
@@ -2007,7 +2343,8 @@ class ShapeProgramOperations:
 
     def observe_model(self, directory=None, document_path=None, expected_revision=None,
                       components=None, views=None, width=1000, sections=None, flat=False, overwrite=False,
-                      cameras=None, fit='model', color_by='none', highlight=None, bodies=None, display='current'):
+                      cameras=None, fit='model', color_by='none', highlight=None, bodies=None, display='current',
+                      hide=None, opaque=None, explode=None, section=None, labels=None, pose=None, compare_with=None):
         from .shape_observation import observe
         try:
             if directory is None:
@@ -2019,10 +2356,15 @@ class ShapeProgramOperations:
             if highlight is not None and (not isinstance(highlight, list) or
                                           not all(isinstance(h, str) and h for h in highlight)):
                 raise ProgramError('INVALID_ARGUMENT', 'highlight is a list of component names')
-            if str(document_path or '').lower().endswith('.sldasm') and (color_by == 'body' or highlight):
-                # AS1: the coloured views are drawn from the tessellation of the bodies of a part.
-                raise ProgramError('ASSEMBLY_NOT_SUPPORTED', 'color_by and highlight colour the bodies of a part; an '
-                                   'assembly is observed with its own colours (components=[names] frames some)')
+            # A picture is of the model as it is now, unless the caller holds a revision.
+            expected_revision = expected_revision or 'current'
+            is_assembly = str(document_path or '').lower().endswith('.sldasm')
+            arranged = any((hide, opaque, explode, section, labels, pose))
+            arrange = None
+            if arranged or (is_assembly and highlight):
+                # Components hidden, moved, cut and named in the pictures only.
+                from .arranged_view import arrangement
+                arrange = arrangement(hide, opaque, explode, section, labels, pose, highlight if is_assembly else None)
             chosen = views
             if cameras:
                 # views=[] beside cameras means the cameras alone (it was refused).
@@ -2032,18 +2374,51 @@ class ShapeProgramOperations:
                                                     'cameras, or neither for front, right and isometric')
             if isinstance(chosen, list) and len(chosen) > 6:
                 raise ProgramError('INVALID_VIEWS', f'views and cameras together are at most 6 ({len(chosen)} given)')
+            # The labels stand beside the picture: it is cropped before they are written.
+            before_labels = {'crop': crop_to_content} if arrange and fit == 'content' else {}
+            if compare_with:
+                others = {'components': components, 'bodies': bodies, 'sections': sections, 'hide': hide, 'opaque': opaque,
+                          'explode': explode, 'section': section, 'labels': labels, 'pose': pose, 'highlight': highlight,
+                          'color_by': color_by != 'none'}
+                return self._result(True, 'Two models with one camera', data=self._compared_views(
+                    directory, document_path, expected_revision, compare_with, chosen, width, display, flat, overwrite,
+                    [name for name, value in others.items() if value], fit == 'content'))
             data = observe(self, directory, document_path, expected_revision, components, chosen, width,
-                           sections, flat, overwrite, bodies, display)
-            if fit == 'content':
+                           sections, flat, overwrite, bodies, display,
+                           **({'arrange': arrange, **before_labels} if arrange else {}))
+            if fit == 'content' and not before_labels:
                 for frame in data.get('images') or []:
                     crop_to_content(frame)
-            if color_by == 'body' or highlight:
+            if is_assembly and (color_by == 'body' or highlight):
+                from .arranged_view import drawn_views
+                data['images'] = list(data.get('images') or []) + drawn_views(
+                    self, self.app.ActiveDoc, arrange or {}, document_path, chosen, width, color_by == 'body',
+                    data.get('directory') or directory)
+            elif color_by == 'body' or highlight:
                 data['images'] = list(data.get('images') or []) + self._colored_views(
                     data, document_path, chosen, width, color_by == 'body', highlight or [])
             return self._result(True, 'Revision-checked native model observation', data=data)
         except Exception as exc:
             return self._error(getattr(exc, 'code', 'OBSERVATION_FAILED'), str(exc),
-                               details=getattr(exc, 'details', {}))
+                               details=getattr(exc, 'details', {}), fix=getattr(exc, 'fix', None))
+
+    def _compared_views(self, directory, document_path, expected_revision, compare_with, views, width, display, flat,
+                        overwrite, more, crop=False):
+        """The document beside another one, a kept state of it or a program, both framed as one. more: names
+        of the options given that arrange one model."""
+        from .compared_view import compared
+        from .shape_observation import observe
+        if more:
+            raise ProgramError('INVALID_ARGUMENT', f"compare_with does not go with {', '.join(more)}: they arrange one "
+                               'model. It takes views, cameras, width, fit, display, flat and overwrite',
+                               argument='compare_with', unsupported=more)
+
+        def observe_one(path, box, folder, main):
+            return observe(self, folder, path, expected_revision if main else 'current', None, views, width, None,
+                           flat, overwrite if main else True, None, display, frame_box=box)
+        data, images, other = compared(self, observe_one, document_path, compare_with, views, width, directory,
+                                       **({'crop': content_rectangle} if crop else {}))
+        return {**data, 'images': images, 'compared': other}
 
     def _colored_views(self, data, document_path, views, width, by_body, highlight):
         """Images rendered from the tessellation: one colour per body, or the faces of components tinted.
@@ -2067,9 +2442,10 @@ class ShapeProgramOperations:
                     name = str(com_get(body, 'Name'))
                     if name not in meshes:
                         continue    # a hidden body is not drawn
-                    for index, face in enumerate(com_get(body, 'GetFaces') or []):
+                    from .com_lists import body_faces
+                    for index, face in enumerate(body_faces(body, ('GetFeature',), typed)):
                         try:
-                            feature = com_get(typed(face, 'IFace2'), 'GetFeature')
+                            feature = com_get(face, 'GetFeature')
                             label = str(com_get(feature, 'Name')) if feature is not None else None
                         except Exception:
                             label = None
@@ -2125,37 +2501,41 @@ class ShapeProgramOperations:
 
     def inspect_model(self, document_path, expected_revision, components=None, sections=None, precision='summary',
                       body_pairs=None, printability=None, interference=None, insertion=None, motion=None,
-                      smoothness=None):
+                      smoothness=None, checks=None):
         from .model_inspection import inspect_model
         try:
-            return self._result(True,'Native model inspection',data=inspect_model(
-                self,document_path,expected_revision,components,sections,precision,body_pairs,printability,
-                interference,insertion,motion,smoothness))
+            data = inspect_model(self,document_path,expected_revision,components,sections,precision,body_pairs,
+                                 printability,interference,insertion,motion,smoothness,
+                                 **({'checks': checks} if checks is not None else {}))
+            from .graphics_mesh import inspection_message
+            return self._result(True, inspection_message(data), data=data)
         except Exception as exc:
-            return self._error(getattr(exc,'code','INSPECTION_FAILED'),str(exc),details=getattr(exc,'details',{}))
+            return self._error(getattr(exc,'code','INSPECTION_FAILED'),str(exc),details=getattr(exc,'details',{}),
+                               fix=getattr(exc,'fix',None))
 
     def export_model(self, document_path, expected_revision, directory, expected_bodies=None, deviation_mm=.02,
                      mesh_cleanup='none', diagnostics_directory=None, replace=False, appearance=False, max_bodies=64,
-                     print=True, print_settings=None):
+                     print=True, print_settings=None, step=True):
         # print: the print files; the name shadows the builtin here only.
         from .model_delivery import export_model
         try:
             return self._result(True,'Validated files published',data=export_model(
                 self,document_path,expected_revision,directory,expected_bodies,deviation_mm,mesh_cleanup,
                 diagnostics_directory,replace,appearance,max_bodies,
-                False if print is False else (print_settings if print_settings is not None else True)))
+                False if print is False else (print_settings if print_settings is not None else True),
+                step is not False))
         except Exception as exc:
             details = getattr(exc,'details',{})
             return self._error(getattr(exc,'code','EXPORT_FAILED'),str(exc),details=details,
                                stage=details.get('stage','export'),
                                com_hresult=details.get('com_hresult',getattr(exc,'hresult',None)))
 
-    def compare_mesh(self, document_path, reference_mesh, expected_revision=None, transform=None, align='none',
+    def compare_mesh(self, document_path, reference_mesh=None, expected_revision=None, transform=None, align='none',
                      tolerance_mm=.3, bodies=None, exclude=None, views=None, directory=None,
                      sample_spacing_mm=None, max_clusters=None, include=None, visible_only=False,
                      ignore_interfaces=False, metrics=None, normal_threshold_deg=8., crease_angle_deg=25.,
                      crease_step_mm=None, accept=None, sections=None, baseline=None, feature_images=None,
-                     documents=None):
+                     documents=None, reference_meshes=None, ignore_inside=False, clusters='significant'):
         """Deviation of the built bodies from a reference 3D mesh, both ways, in clusters.
 
         Beyond distances: surface orientation, crease lines and sub-tolerance offsets (findings),
@@ -2167,7 +2547,7 @@ class ShapeProgramOperations:
                                 tolerance_mm, bodies, exclude, views, directory, sample_spacing_mm, max_clusters,
                                 include, visible_only, ignore_interfaces, metrics, normal_threshold_deg,
                                 crease_angle_deg, crease_step_mm, accept, sections, baseline, feature_images,
-                                documents)
+                                documents, reference_meshes, ignore_inside, clusters)
             return self._result(True, 'Built bodies compared with the reference mesh', data=data)
         except Exception as exc:
             return self._error(getattr(exc, 'code', 'MESH_COMPARISON_FAILED'), str(exc),
@@ -2221,11 +2601,12 @@ class ShapeProgramOperations:
     def probe_model(self, mode, document_path=None, expected_revision=None, source='native', code=None,
                     parameters=None, rays=None, hits='first', frame=None, box=None, step_mm=None, points=None,
                     threshold_mm=None, plane=None, reference_mesh=None, transform=None, tolerance_mm=None,
-                    bodies=None, image=True, directory=None, base='plane'):
+                    bodies=None, image=True, directory=None, base='plane', code_path=None, precision='exact'):
         """Measure the built part, or its draft, in a frame of your own (S8): rays, height maps, sections and a
         difference map against a reference mesh. Read-only."""
         from .model_probe import probe_model
         try:
+            code = program_text(code, code_path)
             program = None
             chosen = None
             if source == 'draft' and mode == 'rays' and code is None and document_path is not None:
@@ -2235,7 +2616,8 @@ class ShapeProgramOperations:
             if source == 'draft':
                 if (code is None) == (document_path is None):
                     raise ProgramError('INVALID_ARGUMENT',
-                                       "source='draft' takes code or document_path (the program of the saved part)")
+                                       "source='draft' takes code, code_path or document_path (the program of the "
+                                       'saved part)')
                 if code is not None:
                     program = run_program(code, parameters)
                 else:
@@ -2243,10 +2625,10 @@ class ShapeProgramOperations:
                     current = {k: v['value'] for k, v in record['program']['parameters'].items()}
                     _, program, _ = edited_program(record, None, None, parameters, lambda: current)
             elif code is not None or parameters:
-                raise ProgramError('INVALID_ARGUMENT', "code and parameters apply to source='draft'")
+                raise ProgramError('INVALID_ARGUMENT', "code, code_path and parameters apply to source='draft'")
             data = probe_model(self, mode, document_path, expected_revision, source, program, rays, hits, frame,
                                box, step_mm, points, threshold_mm, plane, reference_mesh, transform, tolerance_mm,
-                               bodies, image, directory, base)
+                               bodies, image, directory, base, precision)
             if program is not None:
                 data['parameters'] = {k: v['value'] for k, v in program['parameters'].items()}
             if chosen:
@@ -2280,6 +2662,11 @@ class ShapeProgramOperations:
                 warnings.extend(program_warnings(program))
             # Extents are advisory: a draft defect must never fail a valid program.
             return {'unavailable': f'{type(exc).__name__}: {exc}'}, []
+        # How many faces every body will have.
+        from ..face_count import foretold
+        counts = foretold(program, drafted)
+        if counts:
+            draft['predicted_faces'] = counts
         if warnings is not None:
             warnings.extend(program_warnings(program, drafted))
             warnings.extend(skin_warnings(program, drafted))
@@ -2298,7 +2685,7 @@ class ShapeProgramOperations:
     def compare_reference(self, image_path=None, view='front', code=None, parameters=None, document_path=None,
                           height_mm=None, levels=24, tolerance_mm=1.5, align='bbox', background=None,
                           threshold=32, directory=None, source='draft', transform=None, reference_mesh=None,
-                          documents=None):
+                          documents=None, code_path=None):
         """Compare the silhouette of a program or a saved part with a reference image or mesh.
 
         source='draft' predicts the silhouette from the program without COM;
@@ -2318,8 +2705,9 @@ class ShapeProgramOperations:
                 raise ProgramError('INVALID_ARGUMENT', 'image_path (an image or a mesh) or reference_mesh is required')
             if source not in {'draft', 'native'}:
                 raise ProgramError('INVALID_ARGUMENT', "source is 'draft' or 'native'")
+            code = program_text(code, code_path)
             if (code is None) == (document_path is None):
-                raise ProgramError('INVALID_ARGUMENT', 'Pass either code or document_path')
+                raise ProgramError('INVALID_ARGUMENT', 'Pass either code (or code_path) or document_path')
             frames = None
             from ..mesh_compare import is_mesh_path
             if is_mesh_path(image_path):
@@ -2434,11 +2822,22 @@ class ShapeProgramOperations:
         current = {k: v['value'] for k, v in record['program']['parameters'].items()}
         new_code, program, changed = edited_program(record, code, patch, parameters, lambda: current)
         reconcile, _, _ = prepare_reconcile(record, program)
-        warnings = []
+        if program.get('folders'):
+            # A folder name a feature of the part has is refused before the build.
+            from .tree_edits import refuse_folder_conflicts
+            refuse_folder_conflicts(record['program'], program, record['native'].get('feature_inventory'),
+                                    record['native'].get('ownership'), reconcile.get('deleted') or ())
+        from ..record_codec import forecast, nearly_full
+        use = forecast(program, new_code, before=record)
+        warnings = [item for item in (nearly_full(use),) if item]
         draft, images = self._draft(program, draft_views, draft_components, draft_directory, warnings)
+        from ..part_weight import planned
+        weight, jumped = planned(program, draft, record.get('native') or {})
+        warnings.extend(jumped)
         warnings, accepted = finalize_warnings(warnings, program, accept_warnings, record.get('warning_ids'))
-        data = {'status': 'PROGRAM_VALIDATED', **program, **component_budget(program),
-                'document': str(path), 'plan': edit_plan(reconcile),
+        from ..program_include import told
+        data = {'status': 'PROGRAM_VALIDATED', **told(program), **component_budget(program), 'record': use,
+                'document': str(path), 'plan': edit_plan(reconcile), **weight,
                 'changed_source_lines': changed, 'patch_applied': patch is not None,
                 'source_sha256': source_sha256(new_code),
                 'embedded_source_sha256': source_sha256(record.get('source')),
@@ -2448,9 +2847,10 @@ class ShapeProgramOperations:
                                            if name in program['parameters']}} if parameters else {}),
                 **({'accepted_warnings': accepted} if accepted else {}),
                 **({'code_path': code_path} if code_path else {})}
-        if code is not None or patch is not None:
+        if code is not None or patch is not None or program.get('includes'):
             from .shape_working_view import changed_components
-            data['source_diff'] = source_diff(record.get('source'), new_code)
+            if code is not None or patch is not None:
+                data['source_diff'] = source_diff(record.get('source'), new_code)
             data['changed_components'] = changed_components(record['program'], program)
         return self._result(True, 'Edit plan computed without CAD mutation', data=data)
 
@@ -2459,7 +2859,8 @@ class ShapeProgramOperations:
                            expected_revision=None, patch=None, draft_views=None,
                            draft_components=None, draft_directory=None, code_path=None,
                            accept_warnings=None, components=None, observe_views=None, observe_cameras=None,
-                           validation='auto', checks_budget_sec=None, replace=False):
+                           validation='auto', checks_budget_sec=None, replace=False, resume=False, to=None,
+                           part_programs=None, poses=None):
         started = time.monotonic()
         committed_document = None
         program = None
@@ -2480,23 +2881,44 @@ class ShapeProgramOperations:
             if patch is not None and not (mode in {'edit', 'preview'} or (mode == 'analyze' and document_path)):
                 raise ProgramError('INVALID_ARGUMENT',
                     'patch edits the embedded program: use mode=edit, or analyze with document_path')
+            if document_path is None and mode in {'analyze', 'create'} and not str(code or '').strip():
+                # A client that drops an argument it does not know (source_path) sends no program at all.
+                raise ProgramError('EMPTY_PROGRAM', 'There is no program: pass code, or code_path=<absolute path of the '
+                                   'program file>; with document_path the program of that document is taken',
+                                   arguments=['code', 'code_path', 'document_path'])
             from ..shape_warnings import validate_accept
             validate_accept(accept_warnings)
             from .assembly_program import is_assembly_request
             # Replace rebuilds a part a shape program made.
-            if not isinstance(replace, bool) or (replace and (mode != 'create' or
-                                                             is_assembly_request(code, output_path, document_path))):
-                raise ProgramError('INVALID_ARGUMENT', 'replace=true is for mode=create over a part a shape program '
-                                   'made (an assembly is changed by mode=edit)', argument='replace')
+            if not isinstance(replace, bool) or (replace and mode != 'create'):
+                raise ProgramError('INVALID_ARGUMENT', 'replace=true is for mode=create over a part or an assembly a '
+                                   'program made', argument='replace')
+            if to is not None and mode != 'revert':
+                raise ProgramError('INVALID_ARGUMENT', 'to names the kept state that mode=revert puts back',
+                                   argument='to')
+            # Resume goes on from the kept build of a create that failed.
+            if not isinstance(resume, bool) or (resume and (mode != 'create' or
+                                                           is_assembly_request(code, output_path, document_path))):
+                raise ProgramError('INVALID_ARGUMENT', 'resume=true is for mode=create of a part whose last create '
+                                   'failed', argument='resume')
             if is_assembly_request(code, output_path, document_path):
                 # An assembly program (assembly(name), asm.part, asm.check).
                 if components is not None or draft_views:
                     raise ProgramError('INVALID_ARGUMENT', 'An assembly program takes code (or patch), mode, '
                                        'output_path, document_path, expected_revision and parameters')
                 from .assembly_build import execute_assembly_program
+                from .graphics_mesh import unmeasured_words
                 # AS6: parameters set the asm.parameter values, as they set model.parameter in a shape program.
-                data = execute_assembly_program(self, code, mode, output_path, document_path, expected_revision,
-                                                patch, parameters, checks_budget_sec)
+                chosen = {key: value for key, value in (('replace', replace or None), ('to', to), ('poses', poses),
+                                                         ('part_programs', part_programs), ('code_path', code_path))
+                          if value is not None}
+                # The service says when its native work begins (assembly_build.begins).
+                self._assembly_execution = execution
+                try:
+                    data = execute_assembly_program(self, code, mode, output_path, document_path, expected_revision,
+                                                    patch, parameters, checks_budget_sec, **chosen)
+                finally:
+                    self._assembly_execution = None
                 passed = data.get('checks_passed', True)
                 return self._result(True, {'PROGRAM_VALIDATED': 'Assembly program validated without CAD mutation',
                                            'NATIVE_GEOMETRY_CREATED': 'Assembly created',
@@ -2504,7 +2926,11 @@ class ShapeProgramOperations:
                                            'NATIVE_GEOMETRY_REVERTED': 'Assembly reverted'}[data['status']] +
                                     ('' if passed else '; checks failed: ' + ', '.join(
                                         item['kind'] for item in data.get('checks') or []
-                                        if item.get('passed') is False)), data=data)
+                                        if item.get('passed') is False)) +
+                                    unmeasured_words(data.get('unmeasured_components')), data=data)
+            if part_programs is not None or poses is not None:
+                raise ProgramError('INVALID_ARGUMENT', 'part_programs and poses try new parts in a built assembly: '
+                                   'mode=analyze with document_path of its .SLDASM', argument='part_programs')
             if checks_budget_sec is not None:
                 # The budget is of the checks of an assembly program.
                 raise ProgramError('INVALID_ARGUMENT', 'checks_budget_sec is for an assembly program (create or edit)',
@@ -2513,8 +2939,8 @@ class ShapeProgramOperations:
                 raise ProgramError('INVALID_ARGUMENT', 'components selects what mode=preview builds')
             if mode == 'revert':
                 if code is not None or patch is not None or parameters or output_path:
-                    raise ProgramError('INVALID_ARGUMENT', 'revert takes only document_path and expected_revision')
-                return self._revert_shape_program(document_path, expected_revision, observe, execution)
+                    raise ProgramError('INVALID_ARGUMENT', 'revert takes only document_path, expected_revision and to')
+                return self._revert_shape_program(document_path, expected_revision, observe, execution, to)
             if mode == 'edit':
                 if output_path:
                     raise ProgramError('INVALID_ARGUMENT','edit uses document_path, not output_path')
@@ -2539,14 +2965,19 @@ class ShapeProgramOperations:
             timer = PhaseTimer(self._runtime.record_progress) if mode == 'create' else None
             phase(timer, 'preflight')
             program = run_program(code, parameters)
-            plan_recipes(program,{k:f'D{i+1}@ShapeParameters' for i,k in enumerate(program['parameters'])})
+            specs = plan_recipes(program,{k:f'D{i+1}@ShapeParameters' for i,k in enumerate(program['parameters'])})
+            from ..record_codec import forecast, nearly_full, refuse_oversized
             if mode == "analyze":
-                warnings = []
+                # How much of its room the record of the part will take.
+                use = forecast(program, code, specs)
+                from ..curve_costs import curves_warning
+                warnings = [item for item in (nearly_full(use), curves_warning(specs)) if item]
                 draft, images = self._draft(program, draft_views, draft_components, draft_directory, warnings)
                 warnings, accepted = finalize_warnings(warnings, program, accept_warnings)
+                from ..program_include import told
                 return self._result(True, "Shape program compiled without CAD mutation",
-                                    data={"status": "PROGRAM_VALIDATED", **program, **component_budget(program),
-                                          "source_sha256": source_sha256(code),
+                                    data={"status": "PROGRAM_VALIDATED", **told(program), **component_budget(program),
+                                          "record": use, "source_sha256": source_sha256(code),
                                           **({'code_path': code_path} if code_path else {}),
                                           **({'accepted_warnings': accepted} if accepted else {}),
                                           "draft": draft, "images": images, "warnings": warnings})
@@ -2557,6 +2988,13 @@ class ShapeProgramOperations:
             if replacing and not replace:
                 raise ProgramError("OUTPUT_EXISTS", "Choose a new output path; existing files are preserved "
                                    "(replace=true rebuilds a part a shape program made, keeping it for revert)")
+            refuse_oversized(program, code, specs)
+            from ..build_refusals import refuse_folding_tubes
+            refuse_folding_tubes(program, accept_warnings)
+            from .failed_build import discard_failed, failed_path, keep_failed, open_failed
+            if resume and not failed_path(path).is_file():
+                raise ProgramError('NO_FAILED_BUILD', 'resume=true goes on from a failed create, and there is none for '
+                                   'this output path: create without resume', expected_file=str(failed_path(path)))
             if not self.is_connected:
                 connected = self.connect()
                 if not connected.get("success"):
@@ -2571,15 +3009,34 @@ class ShapeProgramOperations:
             expect_progress(self._runtime, None, 'create')
             execution.update(native_mutation_started=True, phase='create')
             phase(timer, 'native_create')
-            made = self.create_new_part()
-            if not made.get("success"):
-                return made
-            doc = self.app.ActiveDoc
+            edits = {}
+            if resume:
+                doc, working = open_failed(self, path)
+                execution['resumed_from'] = str(failed_path(path))
+                compiler = None
+            else:
+                made = self.create_new_part()
+                if not made.get("success"):
+                    return made
+                doc = self.app.ActiveDoc
+                compiler = ParametricCompiler(self, doc)
             title = self._get_doc_title(doc)
-            compiler = ParametricCompiler(self, doc)
+            exchanging = False
             try:
                 with command_scope(self.app), build_scope(doc):
-                    native = compiler.compile(program, timer=timer)
+                    if resume:
+                        # The components equal to the kept ones stay, the reconcile of an edit builds the others.
+                        updated = set(changed_components(working['program'], program))
+                        edits = reconcile_native(self, doc, working, program, timer=timer)
+                        preserved = edits.get('preserved_components') or []
+                        execution['resumed'] = {
+                            'from': execution['resumed_from'],
+                            'kept_components': sum(name not in updated for name in preserved),
+                            'updated_components': [name for name in preserved if name in updated],
+                            'built_components': list(edits.get('rebuilt_components') or [])}
+                        native = working['native']
+                    else:
+                        native = compiler.compile(program, timer=timer)
                     native['document']=str(path)
                     native['program_hash']=program['program_hash']
                     if program.get('folders'):
@@ -2590,39 +3047,82 @@ class ShapeProgramOperations:
                     record={'schema_version':2,'model_id':uuid.uuid4().hex,'revision':uuid.uuid4().hex,
                             'program':program,'native':native,'source':code}
                     phase(timer, 'record')
-                    write_record(doc,record)
+                    record_use = size_of(write_record(doc,record))
                     if program.get('appearances'):
                         phase(timer, 'appearance')
                         from .appearance import apply_program_appearance
                         execution['appearance'] = apply_program_appearance(self, doc, record)
+                    from .part_color import apply_program_color
+                    colour = apply_program_color(doc, program, (parked or {}).pop('part_color', None))
+                    if colour:
+                        execution['part_color'] = colour
                 if self._get_doc_title(self.app.ActiveDoc) != self._get_doc_title(doc):
                     raise ProgramError("DOCUMENT_CHANGED", "The active document changed during compilation")
                 phase(timer, 'save')
-                saved = self.save_document(str(path))
+                held = parked is not None and 'held_by' in parked
+                if held:
+                    from .held_replacement import clean_holders, mend_holders, put_in_place, temporary_path
+                    built_path = temporary_path(path)
+                else:
+                    built_path = path
+                saved = self.save_document(str(built_path))
                 if not saved.get("success"):
                     raise ProgramError("SAVE_FAILED", saved.get("message", "Cannot save native part"))
-                if not path.is_file() or path.stat().st_size == 0:
+                if not built_path.is_file() or built_path.stat().st_size == 0:
                     raise ProgramError("SAVE_FAILED", "Native output file is missing")
+                if held:
+                    # The held part is read again from the new file, in the open documents that use it.
+                    phase(timer, 'replace_held')
+                    exchanging = True
+                    clean = clean_holders(self, parked['held_by'])
+                    doc = put_in_place(self, path, built_path, record['revision'])
+                    parked.update(mend_holders(self, path, parked['held_by'], clean))
+                    if self._get_doc_title(self.app.ActiveDoc) != self._get_doc_title(doc):
+                        self.open_document(str(path))
                 committed_document = str(path)
                 release_undo(doc)
-            except Exception:
+            except Exception as exc:
                 # The compiler owns only this newly-created document. Never
                 # delete features in a pre-existing user's part during recovery.
+                if committed_document is None and not exchanging:
+                    # What came out is kept beside the output path, for a look and for resume=true.
+                    phase(timer, 'keep_failed')
+                    placer = getattr(exc, 'placer', None)
+                    if placer is not None:
+                        placer.finish()
+                    kept = keep_failed(self, doc, path, program, code, getattr(exc, 'compiler', compiler), exc)
+                    if kept is None and resume:
+                        kept = {'kept': True, 'path': str(failed_path(path)), 'unchanged': True}
+                    if kept is not None:
+                        execution['failed_build'] = kept
                 try:
                     self.app.CloseDoc(self._get_doc_path(doc) or self._get_doc_title(doc) or title)
                 except Exception:
                     pass
                 if parked is not None:
                     # H-10: the replaced part comes back where it was.
-                    execution['replaced'] = {**parked, 'put_back': unpark_replaced(path, parked)}
+                    execution['replaced'] = {**parked, 'put_back': unpark_replaced(path, parked, self)}
                 raise
             native["document"] = str(path)
             native["program_hash"] = program["program_hash"]
+            discard_failed(self, path)
             frames = []
             phase(timer, 'checks')
             drafted = draft_for_checks(program)
             warnings = program_warnings(program, drafted)
-            warnings.extend(body_health_warnings(self, doc, native))
+            warnings.extend(item for item in (nearly_full(record_use),) if item)
+            kernel_check = {}
+            warnings.extend(body_health_warnings(self, doc, native, report=kernel_check))
+            mesh_check = {}
+            if validation != 'fast':
+                phase(timer, 'mesh_check')
+                warnings.extend(built_mesh_warnings(self, doc, native, drafted, warnings, None, mesh_check))
+            warnings = settled_warnings(warnings, native, kernel_check, mesh_check)
+            warnings.extend(measured_warnings(native))
+            keep_part_draft(code, program, drafted)
+            from ..part_weight import built as built_weight
+            weight, heavier = built_weight(path, native, program, (execution.get('replaced') or {}), drafted)
+            warnings.extend(heavier)
             memory = memory_warning(warnings, self._sw_app)
             if restart_note:
                 warnings.append(restart_note)
@@ -2630,6 +3130,7 @@ class ShapeProgramOperations:
             phase(timer, 'sidecar')
             atomic_json_write(str(path.with_suffix(".shape.json")), {
                 **record,'native_file_sha256':hashlib.sha256(path.read_bytes()).hexdigest(),
+                **committed_state(self, doc, record),
                 'warning_ids': warning_ids(finalize_warnings(copy.deepcopy(warnings), program)[0])})
             working_view = {'status': 'SKIPPED_WITHOUT_VIEWS', 'verified': True}
             if observe:
@@ -2653,8 +3154,9 @@ class ShapeProgramOperations:
             invalid_body_followup(warnings, None, None)
             warnings, accepted = finalize_warnings(warnings, program, accept_warnings)
             timings = timer.result()
-            if compiler.component_timings:
-                timings['components'] = dict(compiler.component_timings)
+            component_timings = compiler.component_timings if compiler is not None else edits.get('component_timings')
+            if component_timings:
+                timings['components'] = dict(component_timings)
             record_timings(path, 'create', timings)
             return self._result(True, "Native shape program created",
                                 data={**self._public_shape_native(native),
@@ -2664,9 +3166,14 @@ class ShapeProgramOperations:
                                       **({'code_path': code_path} if code_path else {}),
                                       **({'accepted_warnings': accepted} if accepted else {}),
                                       **({'memory': memory} if memory else {}),
+                                      **({'mesh_check': mesh_check} if mesh_check else {}), **weight,
                                       **({'appearance': execution['appearance']}
                                          if execution.get('appearance') else {}),
+                                      **({'part_color': execution['part_color']}
+                                         if execution.get('part_color') else {}),
                                       **({'folders': execution['folders']} if execution.get('folders') else {}),
+                                      **({'record': record_use} if record_use else {}),
+                                      **({'resumed': execution['resumed']} if execution.get('resumed') else {}),
                                       # H-10: the part this create replaced (mode=revert puts it back).
                                       **({'replaced': execution['replaced']} if execution.get('replaced') else {}),
                                       "images": frames, "warnings": warnings,
@@ -2720,30 +3227,39 @@ class ShapeProgramOperations:
         if not isinstance(record, dict) or not record.get('program'):
             raise ProgramError('REPLACE_REFUSED', 'The record beside the part holds no shape program',
                                output_path=str(path))
-        closed = False
+        closed, held = False, {}
         doc = self.open_document_at(str(path))
         if doc is not None:
             if bool(com_get(doc, 'GetSaveFlag', default=False)):
                 raise ProgramError('DOCUMENT_DIRTY', 'The part to replace is open with unsaved changes: save or close '
                                    'it first (replace keeps the saved file for revert)', document=str(path))
             self.app.CloseDoc(self._get_doc_path(doc) or self._get_doc_title(doc))
-            if self.open_document_at(str(path)) is not None:
-                raise ProgramError('REPLACE_REFUSED', 'An open assembly or drawing holds the part: close the documents '
-                                   'that use it, then create again', output_path=str(path))
             closed = True
+            if self.open_document_at(str(path)) is not None:
+                # An open assembly or drawing keeps the part loaded; the new
+                # one is built beside it and takes its place at the end (held_replacement).
+                from .held_replacement import holders_of
+                held = {'held_by': holders_of(self, path)}
+        from ..part_weight import standing
+        size = standing(path, record.get('native'))
         checksum = hashlib.sha256(path.read_bytes()).hexdigest()
         checkpoint = Path(tempfile.gettempdir()) / 'SolidworksMCP' / ('shape-replace-' + uuid.uuid4().hex + '.SLDPRT')
         checkpoint.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(path, checkpoint)
         entry = keep_history(path, checkpoint, record, checksum)
-        path.unlink()
-        sidecar.unlink()
+        if not held:
+            path.unlink()
+            sidecar.unlink()
         # No previous_revision: the record's revision is its own id, not the document revision the tools take
         # (MCP check of 6.46.0rc58); history and previous_sha256 name the old part.
-        return {'history': str(entry), 'previous_sha256': checksum, 'closed': closed}
+        # The colour of the part (set_part_color) goes to the part built in its place.
+        colour = record.get('part_color')
+        return {'history': str(entry), 'previous_sha256': checksum, 'closed': closed, **size, **held,
+                **({'part_color': colour} if colour else {})}
 
-    def _revert_shape_program(self, document_path, expected_revision, observe, execution):
-        """Restore the saved state before the last committed edit; no native rebuild."""
+    def _revert_shape_program(self, document_path, expected_revision, observe, execution, to=None):
+        """Restore the saved state before the last committed edit, or the kept state named by to (its pin label or id);
+        no native rebuild."""
         timer = PhaseTimer(self._runtime.record_progress)
         timer.start('preflight')
         path = Path(document_path or '')
@@ -2765,10 +3281,15 @@ class ShapeProgramOperations:
                 raise ProgramError('DOCUMENT_DIRTY', 'Save or discard manual changes before reverting',
                                    document=str(path))
         entries = history_entries(path)
-        if not entries:
+        if to is not None:
+            from .state_history import find_state
+            entry = find_state(path, to)
+        elif not entries:
             raise ProgramError('NO_HISTORY', 'No earlier state of this part is kept; history holds the last '
-                               f'{HISTORY_DEPTH} edits made by this server')
-        entry = entries[-1]
+                               f'{HISTORY_DEPTH} edits made by this server, and the states pinned with the expert tool '
+                               'history')
+        else:
+            entry = entries[-1]
         previous = json.loads(entry.with_suffix('.shape.json').read_text(encoding='utf-8'))
         if hashlib.sha256(entry.read_bytes()).hexdigest() != previous.get('native_file_sha256'):
             raise ProgramError('HISTORY_CORRUPT', 'The kept state does not match its record; nothing was changed')
@@ -2791,7 +3312,12 @@ class ShapeProgramOperations:
         try:
             self.app.CloseDoc(self._get_doc_path(doc) or self._get_doc_title(doc))
             # 6.46.0rc13: an open assembly that holds the part keeps it loaded and its file locked (held_parts).
-            from .held_parts import put_back
+            from .held_parts import held_document, put_back
+            holders, clean = [], set()
+            if held_document(self, path) is not None:
+                from .held_replacement import clean_holders, holders_of
+                holders = holders_of(self, path)
+                clean = clean_holders(self, holders)
             put_back(self, path, entry)
             atomic_json_write(str(current_sidecar), previous)
             opened = self.open_document(str(path))
@@ -2801,6 +3327,13 @@ class ShapeProgramOperations:
             restored_record = read_record(doc)
             if not restored_record or restored_record.get('revision') != previous.get('revision'):
                 raise ProgramError('REVERT_FAILED', 'The restored part does not carry the expected program revision')
+            mended = {}
+            if holders:
+                # The part a replace=true built anew goes again; the mates made on it follow.
+                from .held_replacement import mend_holders
+                mended = mend_holders(self, path, holders, clean)
+                if self._get_doc_title(self.app.ActiveDoc) != self._get_doc_title(doc):
+                    self.open_document(str(path))
         except Exception as exc:
             restored = False
             try:
@@ -2822,10 +3355,14 @@ class ShapeProgramOperations:
                                details={**getattr(exc, 'details', {}), **execution, 'source_preserved': restored,
                                         'native_file_preserved': restored, 'checkpoint': str(safety),
                                         'timings_ms': timer.result(), **failure_trace(exc)})
-        # The restored entry is consumed: a second revert goes one edit further back.
-        for stale in (entry, entry.with_suffix('.shape.json'), safety):
-            try: stale.unlink()
-            except OSError: pass
+        if to is None:
+            # The restored entry is consumed: a second revert goes one edit further back.
+            for stale in (entry, entry.with_suffix('.shape.json'), safety):
+                try: stale.unlink()
+                except OSError: pass
+        else:
+            # A named state stays, and what was there goes into the history: a plain revert undoes this one.
+            keep_history(path, safety, record, checksum)
         warnings = []
         working_view = {'status': 'SKIPPED_WITHOUT_VIEWS', 'verified': True}
         if observe:
@@ -2850,13 +3387,15 @@ class ShapeProgramOperations:
             readback = {'revision': observed_revision(doc, restored_record),
                         'parameters': global_values(doc, restored_record), 'body_state': self._shape_body_state()}
         warnings.extend(extent_warnings(readback['body_state'], restored_record['native']))
-        return self._result(True, 'Restored the state before the last edit', data={
+        return self._result(True, 'Restored the state before the last edit' if to is None else
+                            f'Restored the kept state {to!r}; revert without to undoes this', data={
             **self._public_shape_native(restored_record['native']), 'document': str(path),
             'status': 'NATIVE_GEOMETRY_REVERTED', 'committed_document': str(path), 'native_file_preserved': True, 'native_mutation_started': True,
             **readback,
             'preserved_components': list(restored_record['native'].get('components', {})),
             'rebuilt_components': [], 'added_components': [], 'removed_components': [],
             'edit_strategy': 'restore_saved_state', 'history_depth': len(history_entries(path)),
+            **({'restored_state': to} if to is not None else {}), **mended,
             'timings_ms': timer.result(), 'working_view': working_view, 'images': images, 'warnings': warnings,
             'acceptance': 'EXECUTED_NOT_DELIVERY_VALIDATED'})
 
@@ -2870,6 +3409,7 @@ class ShapeProgramOperations:
         timer.start('preflight')
         previous_ids=previous_warning_ids(path)
         restart_note=prepare_build_memory(self) if path.is_absolute() and path.is_file() else None
+        restart_note=execution.pop('restart_note',None) or restart_note
         if not path.is_absolute():
             raise ProgramError('DOCUMENT_MISMATCH','Edit requires the absolute path of a saved part')
         if not path.is_file(): raise ProgramError('DOCUMENT_UNSAVED','Save the document before editing')
@@ -2891,17 +3431,31 @@ class ShapeProgramOperations:
                                    document=str(path))
             execution['source_preserved'] = True
             patched=patch is not None
+            given=code
             code,program,changed_lines=edited_program(record,code,patch,parameters,lambda:global_values(doc,record))
-            reconcile,_,_=prepare_reconcile(record,program)
+            again=execution.get('built_again') or ()
+            reconcile,_,_=prepare_reconcile(record,program,again)
+            if program.get('folders'):
+                from .shape_parametric import feature_inventory
+                from .tree_edits import refuse_folder_conflicts
+                refuse_folder_conflicts(record['program'],program,lambda:feature_inventory(self,doc),
+                                        record['native'].get('ownership'),reconcile.get('deleted') or ())
             updated=changed_components(record['program'],program)
             focus_names=changed_body_names(record['program'],program,record['native'].get('components',{}))
             before_bodies=body_facts(self,doc,focus_names)
+        # A record that cannot fit is refused before the first native change.
+        from ..record_codec import refuse_oversized
+        refuse_oversized(program,code,before=record)
+        from ..build_refusals import refuse_folding_tubes
+        refuse_folding_tubes(program,accept_warnings,set(reconcile['build'])|set(updated))
         blocked=self.ui_preflight('execute_model_code',{},mutating=True)
         if blocked: return blocked
         timer.start('checkpoint')
         checkpoint=Path(tempfile.gettempdir())/'SolidworksMCP'/('shape-edit-'+uuid.uuid4().hex+'.SLDPRT')
         checkpoint.parent.mkdir(parents=True,exist_ok=True)
         shutil.copyfile(path,checkpoint)
+        from ..part_weight import built as built_weight, standing
+        weight_before=standing(path,record['native'])
         checksum=hashlib.sha256(path.read_bytes()).hexdigest()
         # Recovery after a lost owner process needs these facts in the session journal.
         journal=getattr(self._runtime,'journal_sink',None)
@@ -2917,8 +3471,13 @@ class ShapeProgramOperations:
         try:
             timer.start('native_update')
             with command_scope(self.app), build_scope(doc):
-                if reconcile['remove'] or reconcile['build'] or reconcile['added_parameters']:
-                    edits=reconcile_native(self,doc,working,program,timer=timer)
+                if (reconcile['remove'] or reconcile['build'] or reconcile['added_parameters'] or
+                        reconcile.get('removed_parameters')):
+                    # A part whose file is the one the last commit wrote has no hand
+                    # edits to look for, so only what this edit touches is compared with the record.
+                    from .revision_state import committed_bytes
+                    edits=reconcile_native(self,doc,working,program,timer=timer,again=again,
+                                           full=validation=='full' or not committed_bytes(path,checksum))
                 else:
                     edits=update_native(self,doc,working,program,timer=timer,changed=set(updated))
                 if Path(self._get_doc_path(self.app.ActiveDoc)).resolve()!=path.resolve():
@@ -2934,7 +3493,7 @@ class ShapeProgramOperations:
                 # The record names the part where it is now: a copied or moved part kept the path it was created at,
                 # and the edit answered that (the user's original) as its document (6.46.0rc62, a copy of a game model).
                 working['native']['document']=str(path)
-                write_record(doc,working)
+                execution['record']=size_of(write_record(doc,working))
                 # The colours of the bodies this edit changed. Every face of
                 # a large part took 25.6 s for two small bodies; a program with mirrors keeps the whole repaint (the
                 # colours of the mirror copies follow their seeds).
@@ -2944,6 +3503,10 @@ class ShapeProgramOperations:
                     timer.start('appearance')
                     from .appearance import apply_program_appearance
                     execution['appearance']=apply_program_appearance(self,doc,working,bodies=painted)
+                if program.get('part_color'):
+                    # One value of the part, whatever was rebuilt.
+                    from .part_color import apply_program_color
+                    execution['part_color']=apply_program_color(doc,program)
                 # D6: the rules the part keeps (set_face_colors keep=true) come after the program colours.
                 from .colour_rules import apply_kept
                 kept=apply_kept(self,doc,working,include_program=False,reason='edit',bodies=painted)
@@ -2969,10 +3532,21 @@ class ShapeProgramOperations:
                         restored=observed_revision(active,read_record(active))==expected_revision
             except Exception:
                 pass
+            if restored and len(again)<3:
+                # A crumb of a cut came or went with the new values: once more, with that cut built anew.
+                from .boolean_crumbs import holders
+                found=holders(getattr(exc,'details',{}),program)-set(again)
+                if found:
+                    execution.update(built_again=sorted({*again,*found}),restart_note=restart_note)
+                    logger.info('An edit in place stopped at a crumb, building anew: %s',', '.join(sorted(found)))
+                    checkpoint.unlink(missing_ok=True)
+                    return self._edit_shape_program(given,parameters,document_path,expected_revision,observe,execution,
+                                                    patch,accept_warnings,validation)
             predicted,causes=failure_causes(exc,program)
             return self._error(getattr(exc,'code','NATIVE_EDIT_FAILED'),str(exc),
                 stage=getattr(exc,'details',{}).get('stage','native_edit'),
                 document_restored=restored,
+                fix=getattr(exc,'fix',None) if restored else None,
                 likely_causes=causes,
                 details={**getattr(exc,'details',{}), **execution, 'source_preserved':restored, 'native_file_preserved':restored,
                          'checkpoint':str(checkpoint),'committed':committed,
@@ -2988,6 +3562,8 @@ class ShapeProgramOperations:
         timer.start('checks')
         drafted=draft_for_checks(program)
         warnings=program_warnings(program,drafted)
+        from ..record_codec import nearly_full
+        warnings.extend(item for item in (nearly_full(execution.get('record')),) if item)
         changed_names=set(changed_body_names(record['program'],program,working['native'].get('components',{})) or [])
         # R-04: validation='auto' (the default) checks only the changed bodies when they are fewer than half of the
         # part; export_model checks every body before delivery.
@@ -2996,7 +3572,21 @@ class ShapeProgramOperations:
                                     len(changed_names)*2<len(all_bodies))
         validation_used=('fast' if validation=='fast' else 'fast (auto)' if fast else 'full')
         # fast: the kernel check and exact extents cover only the bodies this edit changed.
-        warnings.extend(body_health_warnings(self,doc,working['native'],names=changed_names if fast else None))
+        kernel_check={}
+        warnings.extend(body_health_warnings(self,doc,working['native'],names=changed_names if fast else None,
+                                             report=kernel_check))
+        mesh_check={}
+        if validation!='fast':
+            # The meshes of the changed bodies, of all of them on validation='full'.
+            timer.start('mesh_check')
+            warnings.extend(built_mesh_warnings(self,doc,working['native'],drafted,warnings,
+                                                changed_names if changed_names and validation!='full' else None,
+                                                mesh_check))
+        warnings=settled_warnings(warnings,working['native'],kernel_check,mesh_check)
+        warnings.extend(measured_warnings(working['native'],record['native']))
+        keep_part_draft(working.get('source'),program,drafted)
+        weight,heavier=built_weight(path,working['native'],program,weight_before,drafted)
+        warnings.extend(heavier)
         release_undo(doc)
         memory=memory_warning(warnings, self._sw_app)
         if restart_note:
@@ -3012,6 +3602,7 @@ class ShapeProgramOperations:
         from ..shape_warnings import ids as warning_ids
         try: atomic_json_write(str(path.with_suffix('.shape.json')),{
             **working,'native_file_sha256':hashlib.sha256(path.read_bytes()).hexdigest(),
+            **committed_state(self,doc,working),
             'warning_ids':warning_ids(finalize_warnings(copy.deepcopy(warnings),program)[0])})
         except Exception as exc: warnings.append({'code':'SIDECAR_WRITE_FAILED','message':str(exc)})
         images=[]
@@ -3062,9 +3653,12 @@ class ShapeProgramOperations:
             'source_sha256':source_sha256(code),
             **({'accepted_warnings':accepted} if accepted else {}),
             **({'memory':memory} if memory else {}),
+            **({'mesh_check':mesh_check} if mesh_check else {}),**weight,
             **({'appearance':execution['appearance']} if (execution or {}).get('appearance') else {}),
             **({'colour_rules':execution['colour_rules']} if (execution or {}).get('colour_rules') else {}),
             **({'folders':execution['folders']} if (execution or {}).get('folders') else {}),
+            **({'record':execution['record']} if (execution or {}).get('record') else {}),
+            **({'built_again':execution['built_again']} if execution.get('built_again') else {}),
             'history_depth':len(history_entries(path)),
             'timings_ms':timings,'validation':validation_used,
             **({'overhead':overhead} if overhead else {}),

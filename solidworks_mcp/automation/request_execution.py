@@ -51,6 +51,10 @@ def request_spec(name, arguments):
     key = args.pop('idempotency_key', None)
     # H-05: the text of code_path and script_path is part of the request, not only their path.
     args.update(content_hashes(args))
+    if name == 'execute_model_code':
+        # And so are the files its programs name (model.include, part_from_program).
+        from ..program_include import request_files
+        args.update(request_files(args))
     if name == 'export_model' and key is not None:
         raise RequestConflict('INVALID_ARGUMENT','export_model protects a new directory; native-only receipt replay is not valid for external files')
     shape = name == 'execute_model_code' and args.get('mode', 'analyze') in {'create','edit','revert'}
@@ -82,6 +86,20 @@ def create_left_nothing(prior, spec):
     Either it failed before saving, or the part it saved has been deleted since.
     """
     return spec['creating'] and prior['status'] != 'RUNNING' and not Path(spec['document']).exists()
+
+
+def may_run_again(prior, current):
+    """The repeat of a failed request that is a new attempt: the document is where that attempt found it, and it was
+    stopped by cancel_operation or refused before SolidWorks changed anything. Such a reason may lie outside the document
+    and be gone by now (28.12.2026: the document in the way was closed as the refusal asked, and the same edit answered
+    with the old refusal). A failure of the native work itself stays: its repeat takes a new idempotency_key.
+    """
+    if prior['status'] != 'FAILED' or current is None or current != (prior.get('before') or prior.get('after')):
+        return False
+    error = ((prior.get('result') or {}).get('data') or {}).get('error') or {}
+    details = error.get('details') or {}
+    return error.get('code') == 'OPERATION_CANCELLED' or (
+        details.get('native_mutation_started') is False and details.get('phase') == 'preflight')
 
 
 def outcome_undone(prior, current):
@@ -129,7 +147,8 @@ def native_state(automation, target):
             raise RequestConflict('DOCUMENT_DIRTY', 'Save the assembly before an idempotent mutation: ' +
                                   ASSEMBLY_DIRTY_REASONS.get(reason, 'it has unsaved changes'),
                                   dirty_reason=reason, current_revision=revision, **facts,
-                                  recommended_actions=dirty_actions(target, assembly=True))
+                                  recommended_actions=dirty_actions(target, assembly=True,
+                                                                    unsaved=facts.get('unsaved_documents') or ()))
         return revision, {'document': canonical_path(target), 'configuration': configuration, 'model_id': None,
                           'saved_file_sha256': hashlib.sha256(path.read_bytes()).hexdigest()}
     if kind != 1:
@@ -173,7 +192,7 @@ def unsaved_changes(automation, target):
     return 'UNSAVED_DISPLAY_CHANGES', {'inventory': 'INVENTORY_MATCH'}
 
 
-def dirty_actions(document, assembly=False):
+def dirty_actions(document, assembly=False, unsaved=()):
     """Save keeps the changes; the revision of the saved state is read again afterwards.
 
     save_document with document_path saves THIS document in place. The
@@ -182,7 +201,10 @@ def dirty_actions(document, assembly=False):
     """
     from ..error_actions import action, expert
     what = 'assembly' if assembly else 'part'
-    return [expert('save_document', f'Keeps the unsaved changes in the {what}', document_path=document),
+    # A save of the assembly does not keep the changes of its parts: each is named.
+    return [*[expert('save_document', 'Keeps the unsaved changes of a part of the assembly', document_path=str(path))
+              for path in list(unsaved)[:8]],
+            expert('save_document', f'Keeps the unsaved changes in the {what}', document_path=document),
             action('get_model_context', f'Read data.revision of the saved {what} and repeat the call with it',
                    document_path=document)]
 
@@ -214,6 +236,11 @@ def target_state(automation, name, target, auto_saved):
                                   'failed', dirty_reason='referenced_parts_rebuilt',
                                   save_errors=outcome.get('errors'), save_warnings=outcome.get('warnings'),
                                   recommended_actions=dirty_actions(target, assembly=True)) from exc
+        try:
+            from .document_refresh import keep_assembly_identity
+            keep_assembly_identity(automation, doc, target)
+        except Exception:
+            pass                        # the record then names the earlier file: the revision still is that of the state
         revision, before = native_state(automation, target)
         auto_saved.update({'reason': 'referenced_parts_rebuilt',
                            'revision_unchanged': revision == exc.details.get('current_revision')})
@@ -243,7 +270,7 @@ def execute_request(automation, name, arguments, callback, journal=None):
             if prior['status'] == 'RUNNING':
                 return journal.replay(prior, None)
             state = target_state(automation, name, spec['target'], assembly_saved)
-            if not outcome_undone(prior, state[1]):
+            if not outcome_undone(prior, state[1]) and not may_run_again(prior, state[1]):
                 result = journal.replay(prior, state[1])
                 return result
             retried, prior = prior, None
@@ -261,6 +288,11 @@ def execute_request(automation, name, arguments, callback, journal=None):
                 # One diagnosis: the revision and whether the document is also unsaved.
                 message = 'The requested starting revision changed'
                 details = {'current_revision': revision, 'document_dirty': before is None}
+                # An edited part changes the revision of its assembly: say which.
+                from .document_refresh import stale_details
+                words, changed = stale_details(arguments.get('expected_revision'), revision)
+                message += f' ({words})' if words else ''
+                details.update(changed)
                 if before is None:
                     # The revision describes the program, parameters, features and solids: when it moved
                     # while the part is unsaved, the unsaved changes are more than view or display.

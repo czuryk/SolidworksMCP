@@ -36,6 +36,23 @@ class BodyFilterTests(unittest.TestCase):
         self.assertEqual(written, ['Box:1'])
         self.assertEqual((report['faces_painted'], report['faces_unchanged'], report['bodies']), (2, 1, ['Box']))
 
+    def test_a_repaint_of_some_bodies_does_not_name_the_rules_of_the_others(self):
+        record = {'native': {'components': {'Star': {'bodies': ['Star']}, 'Block': {'bodies': ['Block']},
+                                            'Slot': {'bodies': [], 'consumed_by': 'Block'}}},
+                  'program': {'nodes': [{'id': 'Lens', 'kind': 'split_region', 'geometry': {'seeds': ['Star']}}]}}
+        rules = [{'rgb': [1, 2, 3], **where} for where in (
+            {'component': 'Star'}, {'component': 'Slot'}, {'region': 'Lens'}, {'body': 'Star'}, {'body': 'Block'},
+            {'component': 'Gone'})]
+        with patch.object(appearance, 'collect_faces', return_value=[]), \
+                patch('solidworks_mcp.automation.shape_regions.resolve_zone', return_value=[]), \
+                patch.object(appearance, '_consumed_rules', return_value={}):
+            def silent(bodies):
+                return appearance.paint_faces(SimpleNamespace(), SimpleNamespace(GraphicsRedraw2=lambda: None), record, rules,
+                                              propagate_mirror=False, bodies=bodies)['rules_without_faces']
+            self.assertEqual(silent(['Block']), ['Slot', 'Block', 'Gone'])
+            self.assertEqual(silent(['Star']), ['Star', 'Lens', 'Star', 'Gone'])
+            self.assertEqual(len(silent(None)), len(rules))
+
 
 class DeferTests(unittest.TestCase):
     def setUp(self):

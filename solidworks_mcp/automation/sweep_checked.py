@@ -496,7 +496,10 @@ def select_path(doc, path, append):
     return None
 
 
-def configure(data, kind, diameter_mm, scoped, merge, advanced_smoothing):
+MINIMUM_TWIST = 10                 # swTangencyType_e, the path alignment of a path in space
+
+
+def configure(data, kind, diameter_mm, scoped, merge, advanced_smoothing, path_alignment=0):
     """The definition fields: those of the boss as create_swept_member set them since 6.5.2, those of the cut as
     model.groove (6.41); a round profile by CircularProfile and its diameter in metres."""
     if kind == 'boss':
@@ -514,7 +517,9 @@ def configure(data, kind, diameter_mm, scoped, merge, advanced_smoothing):
         data.MergeSmoothFaces = True
         data.Direction = 0
     data.TwistControlType = 0
-    data.PathAlignmentType = 0
+    # Of straight runs and arcs in several planes a sketched circle leaves cylinders and tori only with minimum twist
+    # (measured 28.12.2026); without it every face is a spline 0.1 % too small.
+    data.PathAlignmentType = path_alignment
     data.ThinFeature = False
     data.FeatureScope = True
     data.AutoSelect = not scoped
@@ -522,7 +527,8 @@ def configure(data, kind, diameter_mm, scoped, merge, advanced_smoothing):
     data.CircularProfileDiameter = (float(diameter_mm) / 1000.) if diameter_mm is not None else 0.0
 
 
-def build_sweep(doc, kind, path, profile=None, diameter_mm=None, scope=(), merge=False, advanced_smoothing=True):
+def build_sweep(doc, kind, path, profile=None, diameter_mm=None, scope=(), merge=False, advanced_smoothing=True,
+                path_alignment=0):
     """One native sweep: (the feature or None, the selection contract). The profile sketch (mark 1) or a round
     profile of diameter_mm, the path sketch as a feature object (mark 4), the scope bodies (mark 8, AutoSelect off),
     then CreateDefinition and CreateFeature. SweepSelectionError when a selection fails."""
@@ -545,7 +551,7 @@ def build_sweep(doc, kind, path, profile=None, diameter_mm=None, scope=(), merge
         data = manager.CreateDefinition(SWEEP_CUT if kind == 'cut' else SWEEP)
         if data is None:
             raise RuntimeError('CreateDefinition gave no sweep definition')
-        configure(data, kind, diameter_mm, bool(scope), merge, advanced_smoothing)
+        configure(data, kind, diameter_mm, bool(scope), merge, advanced_smoothing, path_alignment)
         feature = manager.CreateFeature(data)
     finally:
         doc.ClearSelection2(True)

@@ -30,12 +30,13 @@ def digest(value):
                                      ensure_ascii=True, allow_nan=False).encode()).hexdigest()
 
 
-# Hashes of the argument files (request_execution.CONTENT_ARGUMENTS).
-FILE_HASH_FIELDS = ('code_sha256', 'script_sha256')
+# Hashes of the argument files (request_execution.CONTENT_ARGUMENTS), and of the
+# program files the program names (program_include.request_files).
+FILE_HASH_FIELDS = ('code_sha256', 'script_sha256', 'files_sha256')
 
 
 def request_files(request):
-    """{code_sha256, script_sha256} of a request, as its receipt keeps them."""
+    """{code_sha256, script_sha256, files_sha256} of a request, as its receipt keeps them."""
     arguments = (request or {}).get('arguments') or {}
     return {field: arguments[field] for field in FILE_HASH_FIELDS if arguments.get(field)}
 

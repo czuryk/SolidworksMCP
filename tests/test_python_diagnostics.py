@@ -5,6 +5,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 from solidworks_mcp import server
+from solidworks_mcp.automation import output_router
 from solidworks_mcp.automation.python_diagnostics import execution_failure
 from solidworks_mcp.automation.runtime import enrich_legacy_error
 from solidworks_mcp.shape_program import ProgramError
@@ -14,6 +15,7 @@ class PythonDiagnosticsTests(unittest.TestCase):
     def run_code(self, code, *, extra=None, guard=None):
         automation = SimpleNamespace(is_connected=True, app=SimpleNamespace(ActiveDoc=None))
         context = {'result': None, 'com_get': Mock(), **(extra or {})}
+        output_router.install()             # the first script of a process does this, and it stays
         before = sys.stdout, sys.stderr
         with patch.object(server, 'sw_automation', automation), \
              patch.object(server, '_build_exec_context', return_value=context), \
@@ -64,6 +66,21 @@ class PythonDiagnosticsTests(unittest.TestCase):
         self.assertEqual(result['data']['stdout'], 'ok\n')
         self.assertEqual(result['data']['result'], "{'value': 3}")
         self.assertNotIn('error', result['data'])
+
+    def test_a_raw_import_is_told_of_import_file(self):
+        """LoadFile4 of an STL answered None, import_file was there."""
+        code = ("# app.LoadFile4 in a comment is no call\napp = Loader()\nfound = app.LoadFile4('a.stl', 'r', None, 0)\n"
+                "app.LoadFile4('b.stl', 'r', None, 0)\nprint(found)")
+        loader = lambda: SimpleNamespace(LoadFile4=lambda *rest: None)
+        result = self.run_code(code, extra={'Loader': loader})
+        tip, = result['data']['tips']
+        self.assertEqual((tip['call'], tip['line']), ('LoadFile4', 3))
+        self.assertIn('import_file', tip['use'])
+        self.assertIn('=== Tip ===', result['message'])
+        failed = self.run_code(code + '.Visible', extra={'Loader': loader})
+        self.assertFalse(failed['success'])
+        self.assertEqual([item['line'] for item in failed['data']['tips']], [3])
+        self.assertNotIn('tips', self.run_code("text = 'LoadFile4('\nprint(text)")['data'])
 
     def test_native_error_code_and_details_retained(self):
         result = self.run_code("raise error", extra={'error': ProgramError(

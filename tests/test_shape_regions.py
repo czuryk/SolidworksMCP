@@ -63,7 +63,9 @@ class ZoneTests(unittest.TestCase):
         program = run_program(ZONE + "model.combine('Both', [box, model.dome('Cap', 6, 4, center=(0, 20, 0))])\n")
         self.assertEqual(sorted(draft_extents(program)['bodies']), ['Both'])
         failure(self, ZONE + "model.combine('Bad', [zone, box])\n", 'INVALID_COMPONENT_TYPE')
-        failure(self, ZONE + "model.split_region('Again', box, disc)\n", 'COMPONENT_CONSUMED')
+        # 6.46.0rc68: an outline that is used again is copied (refused before: COMPONENT_CONSUMED).
+        again = run_program(ZONE + "model.split_region('Again', box, disc, direction=(0, -1, 0))\n")
+        self.assertIn('Again_Outline', [node['id'] for node in again['nodes']])
         failure(self, BOX + DISC + "model.combine('Both', [box, model.dome('Cap', 6, 4)])\n"
                 "model.split_region('Late', box, disc)\n", 'HOST_CONSUMED')
         failure(self, FLAT + "model.split_region('OnSheet', flat, window)\n", 'INVALID_COMPONENT_TYPE')

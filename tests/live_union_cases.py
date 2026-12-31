@@ -86,7 +86,7 @@ async def acceptance(run,args):
                 assert math.isclose(actual,bridge_volume,rel_tol=1e-6),(label,actual,bridge_volume)
             evidence['inspection']=facts
             await run.call('get_model_context',{'components':['Frame']})
-            await run.expert('close_document',save=False)
+            await run.expert('close_document',document_path=str(path),save=False)
         else:
             assert not path.exists(),path
             assert result['data']['error']['code'] in {

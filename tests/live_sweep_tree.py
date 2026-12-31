@@ -23,6 +23,7 @@ The report is <output>/report.json.
 import asyncio
 import json
 import math
+from pathlib import Path
 
 import live_common
 from live_common import run  # noqa: E402
@@ -31,11 +32,11 @@ _call = live_common.call
 
 
 async def call(name, arguments, quiet=False):
-    """live_common.call that waits while another process writes to SolidWorks (CAD_SESSION_BUSY): other sessions
-    may share SolidWorks, so every step below also names its document."""
+    """live_common.call that waits while another session holds SolidWorks (SESSION_LEASED; before 6.46.0rc68
+    CAD_SESSION_BUSY): other sessions may share SolidWorks, so every step below also names its document."""
     for _ in range(200):
         result, seconds, text = await _call(name, arguments, quiet)
-        if result.get('error_name') != 'CAD_SESSION_BUSY' and 'CAD_SESSION_BUSY' not in text[:300]:
+        if result.get('error_name') not in ('CAD_SESSION_BUSY', 'SESSION_LEASED'):
             return result, seconds, text
         await asyncio.sleep(3)
     return result, seconds, text
@@ -53,7 +54,10 @@ async def python(code, path=None):
     arguments = {'code': code, **({'document_path': str(path)} if path else {})}
     result, _, text = await expert('execute_python', arguments, True)
     assert result.get('success'), text[:3000]
-    return json.loads((result.get('data') or {}).get('stdout', '').strip().splitlines()[-1])
+    data = result.get('data') or {}
+    # A long output comes clipped, the whole text is in the file the answer names.
+    printed = Path(data['stdout_path']).read_text(encoding='utf-8') if data.get('stdout_path') else data.get('stdout', '')
+    return json.loads(printed.strip().splitlines()[-1])
 
 SWEEP = r"""import json, math
 from tests.live_tree_part import ok

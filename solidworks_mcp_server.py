@@ -30,6 +30,10 @@ package_dir = os.path.dirname(os.path.abspath(__file__))
 if package_dir not in sys.path:
     sys.path.insert(0, package_dir)
 
+# OpenBLAS (numpy and scipy) reserves a buffer per processor thread, 1.5 GB on 24
+# threads for every server process, idle ones too. Four threads are enough for this server; a value set outside wins.
+os.environ.setdefault("OPENBLAS_NUM_THREADS", "4")
+
 # Import and run server
 from solidworks_mcp.server import run
 

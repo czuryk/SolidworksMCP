@@ -21,7 +21,8 @@ from .com_utils import com_get, read_scope, typed
 PRIMITIVES = {'revolve', 'prism', 'rounded_prism', 'tube', 'dome', 'ellipsoid', 'sectioned_solid', 'loft',
               'variable_tube', 'anchored_extrude', 'surface_patch', 'surface_panel', 'extrude',
               # Surfaces define the faces of a knit or a thickened solid; knit and cut_with_surface rank as Booleans.
-              'boundary_surface', 'loft_surface', 'planar_surface', 'offset_surface', 'thicken'}
+              'boundary_surface', 'loft_surface', 'planar_surface', 'offset_surface', 'thicken',
+              'revolve_outline', 'sweep', 'loft_outlines'}
 
 
 def _target(automation, document_path, expected_revision, assembly=False):
@@ -64,7 +65,7 @@ def assembled(meshes, bodies=None):
     return {'triangles': np.vstack([meshes[name]['triangles'] for name in names]),
             'body': np.concatenate([np.full(len(meshes[name]['triangles']), i) for i, name in enumerate(names)]),
             'faces': np.concatenate([meshes[name]['faces'] for name in names]), 'bodies': names, 'hidden': [],
-            'labelled': True}
+            'normals': np.vstack([meshes[name]['normals'] for name in names]), 'labelled': True}
 
 
 def label_boxes(model):
@@ -104,9 +105,41 @@ def compared_model(automation, document_path, expected_revision, bodies=None, do
     return doc, record, revision, capture(automation, doc, revision, bodies), {'kind': 'part'}
 
 
+def component_places(automation, doc, scope, model):
+    """{component: {'part': file name, 'matrix': 3x4 rows (mm) or None}} of the compared model, for reference_meshes
+    that name a component; None for one part."""
+    if scope['kind'] == 'documents':
+        return {name.rsplit(':', 1)[0]: {'part': name.rsplit(':', 1)[0], 'matrix': None} for name in model['bodies']}
+    if scope['kind'] != 'assembly':
+        return None
+    from .assembly_reading import components as tree_components, transform_array
+    from .motion_rules import affine
+    places = {}
+    from .assembly_reading import program_names
+    written = {native: name for name, native in program_names(doc).items()}
+    with read_scope(automation):
+        for item in tree_components(automation, doc, recursive=True):
+            try:
+                name = str(com_get(item, 'Name2', default='') or '')
+                part = Path(str(com_get(item, 'GetPathName', default='') or '')).stem
+                places[name] = {'part': part, 'matrix': affine(transform_array(item)),
+                                **({'name': written[name]} if name in written else {})}
+            except Exception:
+                continue                    # A suppressed component has no transform.
+    return places
+
+
+def _references(result, entries, labelled, model):
+    """The coverage of every mesh of reference_meshes, with its name."""
+    from ..reference_set import report
+    components = sorted({name.rsplit(':', 1)[0] for name in model['bodies']}) if labelled else None
+    result['references'] = report(entries, result.get('references') or {}, components)
+
+
 def capture(automation, doc, revision, bodies=None):
-    """Tessellated bodies: concatenated triangles with body and face index per triangle. Without bodies the visible
-    ones; 'hidden' names the hidden bodies left out (a named body counts even when hidden)."""
+    """Tessellated bodies: concatenated triangles with body and face index per triangle and the normals of the faces at
+    their corners. Without bodies the visible ones; 'hidden' names the hidden bodies left out (a named body counts even
+    when hidden)."""
     from .native_mesh import document_meshes, hidden_solid_names, mesh_cache_key
     with read_scope(automation):
         meshes = document_meshes(automation, doc, set(bodies) if bodies else None, detail=True,
@@ -120,7 +153,8 @@ def capture(automation, doc, revision, bodies=None):
     triangles = np.vstack([meshes[name]['triangles'] for name in names])
     body = np.concatenate([np.full(len(meshes[name]['triangles']), i) for i, name in enumerate(names)])
     faces = np.concatenate([meshes[name]['faces'] for name in names])
-    return {'triangles': triangles, 'body': body, 'faces': faces, 'bodies': names, 'hidden': hidden}
+    return {'triangles': triangles, 'body': body, 'faces': faces, 'bodies': names, 'hidden': hidden,
+            'normals': np.vstack([meshes[name]['normals'] for name in names])}
 
 
 def hidden_note(model):
@@ -168,9 +202,10 @@ def _chain(drafted, name):
 
 
 def _moved_bounds(item, steps):
-    """Bounds of a drafted component after the given steps: ('place', geometry) or ('mirror', plane)."""
-    from ..shape_draft import MIRROR_AXIS, _rotation, item_bounds
-    from ..shape_solids import solid_bounds
+    """Bounds of a drafted component after the given steps: ('place' | 'mirror' | 'scale', geometry)."""
+    from ..shape_draft import _rotation, item_bounds
+    from ..shape_motions import mirror_motion, mirror_plane, points as moved_points, scaling
+    from ..shape_solids import mirrored_solid, solid_bounds
     if not steps:
         return item_bounds(item)
     if item.get('solid') is not None:
@@ -179,10 +214,10 @@ def _moved_bounds(item, steps):
             if kind == 'place':
                 solid = solid.transform(np.column_stack([_rotation(value['rotation']),
                                                          np.asarray(value['origin'], float)]))
+            elif kind == 'scale':
+                solid = solid.transform(scaling(value['factors'], value['about']))
             else:
-                normal = [0., 0., 0.]
-                normal[MIRROR_AXIS[value]] = 1.
-                solid = solid.mirror(tuple(normal))
+                solid = mirrored_solid(solid, *mirror_plane(value))
         return solid_bounds(solid)
     if not item['pieces']:
         return None
@@ -191,25 +226,27 @@ def _moved_bounds(item, steps):
         if kind == 'place':
             points = points @ _rotation(value['rotation']).T + np.asarray(value['origin'], float)
         else:
-            points = points * np.where(np.arange(3) == MIRROR_AXIS[value], -1., 1.)
+            points = moved_points(scaling(value['factors'], value['about']) if kind == 'scale' else mirror_motion(value),
+                                  points)
     return points.min(axis=0), points.max(axis=0)
 
 
 def world_boxes(drafted, nodes):
     """{entry: {'box': (low, high), 'component', 'body'}} of every drafted component in model coordinates.
 
-    A component inside a place() is drafted in its local frame; the placements its result passes
+    A component inside a place() or a scale() is drafted in its local frame; those its result passes
     through (consumed_by chain) move it to where the built body is. 'body' is the final component
     that holds it. A mirror copies its seeds: every component of a mirrored seed also gets an
     entry '<component> (mirror <name>)' where the copy is, so a defect on a mirrored leg names the
     components it was built from.
     """
     geometry = {node['id']: node for node in nodes}
-    places = {name: node['geometry'] for name, node in geometry.items() if node['kind'] == 'place'}
+    places = {name: (node['kind'], node['geometry']) for name, node in geometry.items()
+              if node['kind'] in ('place', 'scale')}
     result = {}
     for name, item in drafted.items():
         chain = _chain(drafted, name)
-        steps = [('place', places[owner]) for owner in chain if owner in places]
+        steps = [places[owner] for owner in chain if owner in places]
         bounds = _moved_bounds(item, steps)
         if bounds is not None:
             result[name] = {'box': (np.asarray(bounds[0], float), np.asarray(bounds[1], float)),
@@ -219,15 +256,15 @@ def world_boxes(drafted, nodes):
             continue
         seeds = set(node['geometry'].get('seeds') or [])
         after = _chain(drafted, mirror)
-        tail = [('place', places[owner]) for owner in after if owner in places]
+        tail = [places[owner] for owner in after if owner in places]
         body = after[-1] if after else mirror
         for name, item in drafted.items():
             chain = [name] + _chain(drafted, name)
             if not seeds & set(chain):
                 continue
             upto = chain[:min(chain.index(seed) for seed in seeds & set(chain)) + 1]
-            steps = [('place', places[owner]) for owner in upto[1:] if owner in places]
-            bounds = _moved_bounds(item, steps + [('mirror', node['geometry']['plane'])] + tail)
+            steps = [places[owner] for owner in upto[1:] if owner in places]
+            bounds = _moved_bounds(item, steps + [('mirror', node['geometry'])] + tail)
             if bounds is not None:
                 result[f'{name} (mirror {mirror})'] = {
                     'box': (np.asarray(bounds[0], float), np.asarray(bounds[1], float)),
@@ -366,12 +403,13 @@ def _json_default(value):
     return str(value)
 
 
-def compare_mesh(automation, document_path, reference_mesh, expected_revision=None, transform=None,
+def compare_mesh(automation, document_path, reference_mesh=None, expected_revision=None, transform=None,
                  align='none', tolerance_mm=.3, bodies=None, exclude=None, views=None, directory=None,
                  sample_spacing_mm=None, max_clusters=None, include=None, visible_only=False,
                  ignore_interfaces=False, metrics=None, normal_threshold_deg=8., crease_angle_deg=25.,
                  crease_step_mm=None, accept=None, sections=None, baseline=None, feature_images=None,
-                 documents=None):
+                 documents=None, reference_meshes=None, ignore_inside=False, clusters='significant'):
+    from .. import reference_set
     from ..mesh_compare import (MAX_CLUSTERS, angle_map, compare_meshes, crease_overlay,
                                 fit_translation, heat_map, load_reference, triangle_deviation)
     from ..mesh_features import field_delta
@@ -386,11 +424,27 @@ def compare_mesh(automation, document_path, reference_mesh, expected_revision=No
     feature_images = ([] if feature_images is None else feature_images)
     if not isinstance(feature_images, list) or any(v not in {'normal', 'creases'} for v in feature_images):
         raise ProgramError('INVALID_ARGUMENT', "feature_images is a list of 'normal' and 'creases'")
-    reference, reference_info = load_reference(reference_mesh, transform)
+    if clusters not in {'significant', 'all'}:
+        raise ProgramError('INVALID_ARGUMENT', "clusters is 'significant' or 'all' (no area threshold)")
+    if isinstance(reference_mesh, (list, dict)):
+        reference_mesh, reference_meshes = None, reference_mesh
+    if (reference_mesh is None) == (reference_meshes is None):
+        raise ProgramError('INVALID_ARGUMENT', 'Give reference_mesh (one path) or reference_meshes (a list of {path, '
+                                               'transform, component})')
+    # Files are read before SolidWorks is touched: a wrong path costs nothing.
+    loaded = parts = entries = None
+    if reference_meshes is None:
+        reference, reference_info = load_reference(reference_mesh, transform)
+    else:
+        loaded = reference_set.load(reference_meshes, transform)
     mark = time.perf_counter()
     # R-07: an assembly, or the part with documents=[...], is compared as one model.
     doc, record, revision, model, scope = compared_model(automation, document_path, expected_revision, bodies,
                                                          documents)
+    if loaded is not None:
+        wanted = any(item['component'] for item in loaded)
+        reference, reference_info, parts, entries = reference_set.join(
+            loaded, component_places(automation, doc, scope, model) if wanted else None)
     labelled = bool(model.get('labelled'))
     timings['tessellation'] = round((time.perf_counter() - mark) * 1000)
     mark = time.perf_counter()
@@ -426,10 +480,14 @@ def compare_mesh(automation, document_path, reference_mesh, expected_revision=No
     signature = _signature(reference_info, bodies, include, exclude, accept, tolerance_mm)
     baseline_field, baseline_path = _load_baseline(baseline, target, signature)
     result = compare_meshes(model, reference, tolerance_mm, exclude, sample_spacing_mm,
-                            max_clusters or MAX_CLUSTERS, include, visible_only, ignore_interfaces,
+                            max_clusters or (100 if clusters == 'all' else MAX_CLUSTERS), include, visible_only,
+                            ignore_interfaces, reference_parts=parts, ignore_inside=bool(ignore_inside),
+                            every_cluster=clusters == 'all',
                             metrics=metrics, normal_threshold_deg=normal_threshold_deg,
                             crease_angle_deg=crease_angle_deg, crease_step_mm=crease_step_mm, accept=accept,
                             sections=sections, reference_oriented=bool(reference_info.get('watertight')))
+    if entries is not None:
+        _references(result, entries, labelled, model)
     timings['compare'] = round((time.perf_counter() - mark) * 1000)
     mark = time.perf_counter()
     # Name the components at every cluster and finding: the owners of its model faces, then nearby draft solids.

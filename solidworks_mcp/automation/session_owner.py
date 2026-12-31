@@ -6,6 +6,9 @@ of the client, and MCP gives no session identity, so the lease is voluntary: a s
 a token; restart_solidworks and the automatic restart before a build refuse while another token holds it; every
 session sees who holds it (get_executor_status: session_owner). A lease ends with release, with its ttl, or when the
 server process that wrote it is gone.
+
+Since 6.46.0rc68 a call that changes documents needs the token of a lease that holds (lease_work): the
+sessions of one server process look alike, the token tells them apart.
 """
 
 from __future__ import annotations
@@ -99,7 +102,8 @@ def session_lease(action='status', label=None, ttl_sec=DEFAULT_TTL_SEC, token=No
         path.parent.mkdir(parents=True, exist_ok=True)
         atomic_json_write(str(path), fresh)
         return {'ok': True, 'token': fresh['token'], 'owner': public(fresh, now),
-                'note': 'Keep the token: restart_solidworks takes it as lease_token; renew before expires_in_sec'}
+                'note': 'Keep the token: every call that changes documents takes it as lease_token (expert_tools '
+                        'beside name); renew before expires_in_sec, release at the end'}
     if action == 'renew':
         if record is None or token != record.get('token'):
             return {'ok': False, 'reason': 'LEASE_NOT_HELD', 'owner': public(record, now)}
@@ -120,12 +124,40 @@ def session_lease(action='status', label=None, ttl_sec=DEFAULT_TTL_SEC, token=No
 
 
 class SessionOwnerOperations:
-    def session_lease(self, action='status', label=None, ttl_sec=DEFAULT_TTL_SEC, token=None, force=False):
+    def session_lease(self, action='status', label=None, ttl_sec=DEFAULT_TTL_SEC, token=None, force=False,
+                      wait_sec=0, close_opened=False):
+        """wait_sec is served by the server (it waits outside the CAD queue); here it changes nothing."""
+        from .lease_work import close_opened as close_documents
+        from .lease_work import forget_opened, opened_under
+        documents = {}
+        if action == 'release':
+            record = live_owner()
+            if record is not None and (token == record.get('token') or force):
+                # What this session opened under the lease, closed on request while the lease still holds.
+                if close_opened:
+                    documents = close_documents(self, token)
+                else:
+                    mine, other = opened_under(token)
+                    documents = {**({'opened_documents': mine} if mine else {}),
+                                 **({'opened_without_token': other} if other else {})}
         answer = session_lease(action, label, ttl_sec, token, bool(force))
+        if answer.get('ok') and action in {'acquire', 'release'} and not (
+                action == 'acquire' and token and token == answer.get('token')):
+            forget_opened()
+        return self.lease_answer({**answer, **documents})
+
+    def lease_answer(self, answer):
+        """The answer of session_lease as a tool result."""
+        answer = dict(answer)
         if not answer.pop('ok'):
             reason = answer.pop('reason')
             return self._error(reason, answer.pop('message', reason), details=answer or None)
         owner = answer.get('owner')
         message = (f"Session leased by {owner['label']!r} for {owner['expires_in_sec']} s" if owner else
                    'No session lease')
+        if answer.get('opened_documents'):
+            message += (f"; {len(answer['opened_documents'])} documents opened under it stay open "
+                        '(close_opened=true closes the unchanged ones)')
+        if answer.get('closed'):
+            message += f"; closed {len(answer['closed'])} documents opened under it"
         return self._result(True, message, data=answer)

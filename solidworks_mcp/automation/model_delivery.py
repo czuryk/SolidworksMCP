@@ -103,6 +103,25 @@ def bbox_location(automation, body, inspection, record):
     return location
 
 
+def excused_extent(automation, body, mesh, triangles, bbox):
+    """The sides where the STL of a body reaches beyond the native box although it is right, or None."""
+    from ..extent_excuse import excuse, only_the_box
+    from .model_inspection import nearest_face
+    if not only_the_box(mesh):
+        return None
+    try:
+        with read_scope(automation):
+            def distance(point):
+                found = nearest_face(body, point)
+                return found['distance_mm'] if found else None
+            return excuse(mesh, triangles, bbox, distance)
+    except Exception as exc:
+        from .com_utils import is_rpc_disconnect
+        if is_rpc_disconnect(exc):
+            raise
+        return None
+
+
 def stl_attempt(settings, export, mesh):
     """One write of a body STL: how it was written, how long it took, whether it passed."""
     tessellation = (export or {}).get('tessellation') or {}
@@ -214,79 +233,114 @@ def placement_matrix(component):
     return placement
 
 
-def assembly_print(automation, doc, staging, manifest, options, register, progress):
+def print_meshes(automation, model, solids, part, delivered, known, folder, settings):
+    """({body: STL file}, {body: defects of a mesh nothing closes}) of one part for the print project of an assembly.
+
+    The meshes the delivery has checked are taken as they are: known {body: file} of a part checked body by body,
+    delivered, the STL of a part of one body. Written a second time the two side panels of a machine were open in the
+    project although the delivery had closed them with a wider angle (acceptance of 6.46.0rc68), and it took three
+    minutes more. A part of several bodies whose STL passed as one mesh is written here body by body and checked."""
+    from ..mesh_cleanup import write_binary_stl
+    from .assembly_delivery import source_changed
+    from .mesh_health import body_topology
+    from .native_stl import NativeStlSession
+    from .part_window import another_mesh, rebuilt, window_of
+    if known and set(solids) <= set(known):
+        return {name: known[name] for name in solids}, {}
+    if len(solids) == 1 and part['bodies'] == 1:
+        return {name: delivered for name in solids}, {}
+    written = {}
+    with NativeStlSession(automation, model, settings, bodies=solids) as session:
+        for number, (name, body) in enumerate(solids.items()):
+            target = folder / f'{number:03d}.stl'
+            result = session.export(body, str(target))
+            if result.get('ok') and target.is_file():
+                written[name] = target
+    missing = sorted(set(solids) - set(written))
+    if missing:
+        raise ProgramError('STL_EXPORT_FAILED', f"No STL for the bodies {', '.join(missing[:6])} of "
+                           f"{part['file']}", part=part['file'], bodies=missing)
+    defects = {name: body_topology(automation._load_stl_triangles(str(path), 1000000)) for name, path in written.items()}
+    wrong = {name: found for name, found in defects.items() if found}
+    if wrong:
+        bodies = {name: solids[name] for name in wrong}
+        with window_of(automation, model, bodies) as living, automation._stl_export_scope(model, settings):
+            if rebuilt(living, bodies):
+                raise source_changed(part['file'])
+            for name, body in living.items():
+                mesh, trial, _ = another_mesh(automation, model, body, settings, settings['deviation_mm'],
+                                              lambda triangles: not body_topology(triangles))
+                if trial is not None:
+                    write_binary_stl(written[name], mesh)
+                    del wrong[name]
+    return written, wrong
+
+
+def assembly_print(automation, doc, staging, manifest, options, register, progress, scratch, body_files):
     """R-03 for an assembly, by bodies: every body of every part an object (a print_group of a part program one
     object of its bodies), coloured and ruled by that part's program, once per component instance and placed as it
-    for the Assembly view. The bodies of a part come from one 3MF SaveAs of its document (NativeStlSession), in part
-    coordinates. Before 6.46.0rc60 an assembly gave one object per part, so its multi-colour parts had to be
-    delivered one by one."""
+    for the Assembly view. The meshes lie in part coordinates (print_meshes); scratch is a folder for them, body_files
+    the ones export_assembly left there. Before 6.46.0rc60 an assembly gave one object per part, so its multi-colour
+    parts had to be delivered one by one."""
     from ..print_project import build_print, safe_leaf
     from .build_assembly import find_component
-    from .native_stl import NativeStlSession
     from .shape_parametric import read_record
-    scratch = Path(tempfile.mkdtemp(prefix='.solidworks-mcp-print-bodies-', dir=str(staging.parent)))
-    bodies, rules, components_of = [], {'settings': {}, 'groups': [], 'options': []}, {}
-    try:
-        for index, part in enumerate(manifest['parts']):
-            instances = [name for name in part.get('components') or [] if name]
-            with read_scope(automation):
-                first = find_component(doc, instances[0]) if instances else None
-                model = com_get(first, 'GetModelDoc2', default=None) if first is not None else None
-                solids = {}
-                for body in list(com_get(model, 'GetBodies2', 0, True, default=None) or []) if model is not None else []:
-                    body = typed(body, 'IBody2') or body
-                    solids[str(com_get(body, 'Name'))] = body
-                record = read_record(model) if model is not None and solids else None
-                colours = delivery_colours(model, record, list(solids.values()), list(solids)) if solids else {}
-                placements = {name: placement_matrix(found) for name in instances
-                              for found in [find_component(doc, name)] if found is not None}
-            if not solids:
+    bodies, rules, components_of, still_open = [], {'settings': {}, 'groups': [], 'options': []}, {}, {}
+    for index, part in enumerate(manifest['parts']):
+        instances = [name for name in part.get('components') or [] if name]
+        with read_scope(automation):
+            first = find_component(doc, instances[0]) if instances else None
+            model = com_get(first, 'GetModelDoc2', default=None) if first is not None else None
+            solids = {}
+            for body in list(com_get(model, 'GetBodies2', 0, True, default=None) or []) if model is not None else []:
+                body = typed(body, 'IBody2') or body
+                solids[str(com_get(body, 'Name'))] = body
+            record = read_record(model) if model is not None and solids else None
+            colours = delivery_colours(model, record, list(solids.values()), list(solids)) if solids else {}
+            placements = {name: placement_matrix(found) for name in instances
+                          for found in [find_component(doc, name)] if found is not None}
+        if not solids:
+            continue
+        if progress:
+            progress('print_bodies', part=part['file'], bodies=len(solids))
+        folder = scratch / f'{index:03d}_{safe_leaf(Path(part["file"]).stem)}'
+        written, open_here = print_meshes(automation, model, solids, part, staging / part['stl'], body_files.get(part['path']),
+                                          folder, manifest['stl_settings'])
+        still_open.update({f"{part['file']}:{name}": found for name, found in open_here.items()})
+        program = (record or {}).get('program') or {}
+        members = {name: item.get('bodies') or [] for name, item in
+                   (((record or {}).get('native') or {}).get('components') or {}).items()}
+        for instance in instances:
+            if instance not in placements:
                 continue
-            if progress:
-                progress('print_bodies', part=part['file'], bodies=len(solids))
-            folder = scratch / f'{index:03d}_{safe_leaf(Path(part["file"]).stem)}'
-            written = {}
-            with NativeStlSession(automation, model, manifest['stl_settings'], bodies=solids) as session:
-                for number, (name, body) in enumerate(solids.items()):
-                    target = folder / f'{number:03d}.stl'
-                    result = session.export(body, str(target))
-                    if result.get('ok') and target.is_file():
-                        written[name] = target
-            missing = sorted(set(solids) - set(written))
-            if missing:
-                raise ProgramError('STL_EXPORT_FAILED', f"No STL for the bodies {', '.join(missing[:6])} of "
-                                   f"{part['file']}", part=part['file'], bodies=missing)
-            program = (record or {}).get('program') or {}
-            members = {name: item.get('bodies') or [] for name, item in
-                       (((record or {}).get('native') or {}).get('components') or {}).items()}
-            for instance in instances:
-                if instance not in placements:
-                    continue
-                found, mapped = instance_rules(instance, program.get('print'), members)
-                rules['settings'].update(found['settings'])
-                rules['groups'] += found['groups']
-                rules['options'] += found['options']
-                components_of.update(mapped)
-                for name in solids:
-                    bodies.append({'name': f'{instance}:{name}', 'stl': str(written[name]),
-                                   'colour': colours.get(name), 'placement': placements[instance]})
-        resolve_replaces(rules, bodies)
-        return build_print(staging, bodies, options, rules, components_of, Path(manifest['source']['path']).stem,
-                           register, progress)
-    finally:
-        shutil.rmtree(scratch, ignore_errors=True)
+            found, mapped = instance_rules(instance, program.get('print'), members)
+            rules['settings'].update(found['settings'])
+            rules['groups'] += found['groups']
+            rules['options'] += found['options']
+            components_of.update(mapped)
+            for name in solids:
+                bodies.append({'name': f'{instance}:{name}', 'stl': str(written[name]),
+                               'colour': colours.get(name), 'placement': placements[instance]})
+    resolve_replaces(rules, bodies)
+    section = build_print(staging, bodies, options, rules, components_of, Path(manifest['source']['path']).stem,
+                          register, progress)
+    return {**section, **({'open_meshes': still_open} if still_open else {})}
 
 
 def export_assembly_delivery(automation, doc, source, revision, target, replacing, deviation_mm, appearance,
-                             expected_bodies, timer, print_options=None):
+                             expected_bodies, timer, print_options=None, step=True):
     """The delivery of an assembly (assembly_delivery.export_assembly) staged and published like a part delivery."""
     from .assembly_delivery import export_assembly
+    from .publish import discard, publish
     target.parent.mkdir(parents=True, exist_ok=True)
     staging = Path(tempfile.mkdtemp(prefix='.solidworks-mcp-delivery-', dir=target.parent))
-    files, committed, stage = [], False, 'preflight'
+    scratch = Path(tempfile.mkdtemp(prefix='.solidworks-mcp-print-bodies-', dir=target.parent))
+    files, committed, stage, warnings, failure, body_files = [], False, 'preflight', [], None, {}
 
     def progress(label, **details):
         nonlocal stage
+        from .cancellation import check
+        check(f'the export stage {label}')      # The staging folder goes, the target stays as it was
         stage = label
         timer.start(label)
         automation._runtime.record_progress(label, **details)
@@ -300,13 +354,15 @@ def export_assembly_delivery(automation, doc, source, revision, target, replacin
 
     try:
         manifest, parts = export_assembly(automation, doc, source, revision, target, staging, progress,
-                                          checked_file, files, deviation_mm, appearance, expected_bodies)
+                                          checked_file, files, deviation_mm, appearance, expected_bodies, step,
+                                          warnings, scratch, body_files)
         if print_options is not None:
             # Print STL of every part and the Bambu Studio project.
             progress('print_project')
             try:
                 manifest['print'] = assembly_print(automation, doc, staging, manifest, print_options,
-                                                   lambda relative, kind, body: checked_file(relative, kind), progress)
+                                                   lambda relative, kind, body: checked_file(relative, kind), progress,
+                                                   scratch, body_files)
             except Exception as exc:
                 # The print files never block the delivery itself.
                 manifest['print'] = {'error': f'{type(exc).__name__}: {exc}'[:300]}
@@ -318,44 +374,32 @@ def export_assembly_delivery(automation, doc, source, revision, target, replacin
             if file_hash(staging / item['path']) != item['sha256']:
                 raise ProgramError('ARTIFACT_CHANGED', 'A staged file changed')
         progress('atomic_publish')
-        if replacing:
-            owned, foreign = own_delivery(target)
-            if not owned:
-                raise ProgramError('OUTPUT_EXISTS', 'Delivery directory changed during export', foreign=foreign)
-            retired = target.with_name('.solidworks-mcp-replaced-' + uuid.uuid4().hex)
-            target.rename(retired)
-            try:
-                staging.rename(target)
-                committed = True
-            except Exception:
-                retired.rename(target)
-                raise
-            shutil.rmtree(retired, ignore_errors=True)
-        else:
-            if target.exists():
-                raise ProgramError('OUTPUT_EXISTS', 'Delivery directory appeared during export')
-            staging.rename(target)
-            committed = True
+        told = publish(staging, target, own_delivery if replacing else None)
+        committed = True
         automation._runtime.increment('cad_result_files', len(files) + 1)
         return {'status': 'EXPORT_VALIDATED', 'directory': str(target), 'manifest': str(target / 'manifest.json'),
                 'manifest_sha256': manifest_sha, 'files': files, 'acceptance': manifest['acceptance'],
                 'kind': 'assembly', 'component_count': len(manifest['components']), 'parts': parts,
                 **({'print': print_summary(manifest['print'])} if manifest.get('print') else {}),
                 'document_path': str(source), 'revision': revision, 'source_preserved': True,
-                'replaced_previous_delivery': replacing, 'timings_ms': timer.result()}
+                'replaced_previous_delivery': replacing, 'timings_ms': timer.result(),
+                **({'publish': told} if told else {}), **({'warnings': warnings} if warnings else {})}
     except ProgramError as exc:
+        failure = exc
         exc.details.update(delivery_committed=committed, partial_files=[item['path'] for item in files],
                            timings_ms=timer.result())
         exc.details.setdefault('stage', stage)
         raise
     except Exception as exc:
         from .com_utils import is_rpc_disconnect
-        raise ProgramError('RPC_CONNECTION_LOST' if is_rpc_disconnect(exc) else 'EXPORT_FAILED', str(exc),
-                           com_hresult=getattr(exc, 'hresult', None), stage=stage, delivery_committed=committed,
-                           partial_files=[item['path'] for item in files], timings_ms=timer.result()) from exc
+        failure = ProgramError('RPC_CONNECTION_LOST' if is_rpc_disconnect(exc) else 'EXPORT_FAILED', str(exc),
+                               com_hresult=getattr(exc, 'hresult', None), stage=stage, delivery_committed=committed,
+                               partial_files=[item['path'] for item in files], timings_ms=timer.result())
+        raise failure from exc
     finally:
-        if not committed and staging.is_dir() and staging.parent == target.parent:
-            shutil.rmtree(staging)
+        shutil.rmtree(scratch, ignore_errors=True)
+        if not committed and staging.parent == target.parent:
+            discard(staging, failure)
 
 
 DEFAULT_MAX_BODIES, MAX_BODIES_LIMIT = 64, 1000
@@ -374,19 +418,21 @@ def print_summary(section):
         if project.get('colours_merged'):
             brief['colours_merged'] = project['colours_merged']
         brief['check'] = project.get('check')
-    return {'stl': len(section.get('stl') or []), 'stl_directory': 'print/stl', 'project': brief}
+    return {'stl': len(section.get('stl') or []), 'stl_directory': 'print/stl', 'project': brief,
+            **({'open_meshes': section['open_meshes']} if section.get('open_meshes') else {})}
 
 
 def export_model(automation, document_path, expected_revision, directory,
                  expected_bodies=None, deviation_mm=.02, mesh_cleanup='none', diagnostics_directory=None,
-                 replace=False, appearance=False, max_bodies=None, print_request=True):
+                 replace=False, appearance=False, max_bodies=None, print_request=True, step=True):
     """Checked SLDPRT, STEP, per-body STL and manifest published in one rename.
 
     The STL meshes come from SolidWorks itself: one 3MF of all bodies, split per body, with the
     system STL options set once and restored (native_stl.py). max_bodies (finishing pass, 6.46.0rc27): a part of more
     than 64 bodies is refused as before unless the call raises the limit explicitly (up to 1000): every body is still
-    checked and written, the call takes longer.
+    checked and written, the call takes longer. step=False writes no STEP: a delivery for printing.
     """
+    from .publish import discard, publish
     if max_bodies is None:
         max_bodies = DEFAULT_MAX_BODIES
     # Print files by default; print=False turns them off.
@@ -437,7 +483,7 @@ def export_model(automation, document_path, expected_revision, directory,
     if is_assembly(doc):
         # STEP, STL per part, 3MF and the table of components and parts.
         return export_assembly_delivery(automation, doc, Path(document_path), revision, target, replacing,
-                                        deviation_mm, appearance, expected_bodies, timer, print_opts)
+                                        deviation_mm, appearance, expected_bodies, timer, print_opts, step)
     source = Path(document_path)
     # The preflight reads run in one command scope: outside it every COM read of a large part costs
     # 0.1-0.4 s, and this check made 90 % of an export. Its result is cached per revision.
@@ -446,7 +492,8 @@ def export_model(automation, document_path, expected_revision, directory,
             raise ProgramError('DOCUMENT_DIRTY','Save manual edits before exporting the native part',
                                document=str(source))
         if int(com_get(doc.Extension,'NeedsRebuild2')) != 0:
-            raise ProgramError('REBUILD_REQUIRED','Rebuild and save the source before delivery')
+            raise ProgramError('REBUILD_REQUIRED','Rebuild and save the source before delivery',
+                               document=str(source))
         if com_get(doc,'GetActiveSketch2') is not None:
             raise ProgramError('ACTIVE_SKETCH','Close the active sketch before export')
         state = geometry_state(doc); source_sha=file_hash(source)
@@ -492,12 +539,18 @@ def export_model(automation, document_path, expected_revision, directory,
             raise ProgramError('NATIVE_BODY_INVALID','Native body failed kernel/volume checks: '+fact['name']+
                                (' (faulty faces of '+', '.join(faulty[0]['components'])+')'
                                 if faulty and faulty[0]['components'] else ''),**details)
+    # A part somebody saved since its last edit is compared whole here.
+    from .hand_edits import before_delivery
+    timer.start('program_check')
+    changed=before_delivery(automation,doc,source,source_sha,record)
     target.parent.mkdir(parents=True,exist_ok=True)
     staging=Path(tempfile.mkdtemp(prefix='.solidworks-mcp-delivery-',dir=target.parent))
-    stage='native_copy'; committed=False
-    files=[]
+    stage='native_copy'; committed=False; failure=None
+    files=[]; warnings=changed
     def progress(label,**details):
         nonlocal stage
+        from .cancellation import check
+        check(f'the export stage {label}')      # The staging folder goes, the target stays as it was
         stage=label;timer.start(label);automation._runtime.record_progress(label,**details)
     leaves=stl_leaves(names)
     def checked_file(relative,kind,inspection=None,body=None):
@@ -517,6 +570,14 @@ def export_model(automation, document_path, expected_revision, directory,
         location = bbox_location(automation, body, inspection, record)
         if location:
             details['location'] = location
+        try:
+            # Where the mesh is open and which components meet there.
+            from .mesh_health import named_places
+            places, count = named_places(triangles, record, name)
+            if places:
+                details['places'], details['place_count'] = places, count
+        except Exception:
+            pass
         if cleanup_error is not None:
             details['cleanup_error'] = {'code':getattr(cleanup_error,'code','MESH_CLEANUP_FAILED'),
                                         'message':str(cleanup_error),
@@ -537,7 +598,7 @@ def export_model(automation, document_path, expected_revision, directory,
                 details['diagnostics_write_error'] = str(exc)
             finally:
                 if temporary.is_dir() and temporary.parent == diagnostic_target.parent:
-                    shutil.rmtree(temporary)
+                    shutil.rmtree(temporary, ignore_errors=True)
         raise ProgramError('STL_VALIDATION_FAILED', 'Exported mesh failed structural checks', **details)
     user_selection=None
     try:
@@ -545,28 +606,31 @@ def export_model(automation, document_path, expected_revision, directory,
         shutil.copyfile(source,staging/'model.SLDPRT')
         checked_file('model.SLDPRT','sldprt',automation._inspect_sldprt(str(staging/'model.SLDPRT')))
         if files[-1]['sha256']!=source_sha:raise ProgramError('NATIVE_COPY_MISMATCH','Native copy differs from source')
-        unchanged();progress('step_export')
+        unchanged()
         # STEP, 3MF and STL are written from the whole part with nothing selected: the user's
         # selection is recorded and cleared here and selected again when the export ends.
         from .native_stl import UserSelection, selection_manager
         with read_scope(automation):
             user_selection=UserSelection(doc,selection_manager(doc))
-        applied=None
-        if appearance:
-            # AP214 with face/edge properties and appearances: the colours travel with the STEP.
-            from .export_options import STEP_APPEARANCE, export_with_preferences
-            result,applied=export_with_preferences(automation,staging/'model.step',STEP_APPEARANCE)
-        else:
-            result=automation.export_file(str(staging/'model.step'))
-        if not result.get('success'):raise ProgramError('STEP_EXPORT_FAILED',result.get('message','STEP failed'))
-        unchanged()
-        step=automation._inspect_step(str(staging/'model.step'))
-        if step['solid_body_count']!=len(bodies) or step['closed_shell_count']<len(bodies):
-            raise ProgramError('STEP_BODY_MISMATCH','STEP solid/shell count differs from native bodies',inspection=step)
-        if appearance:
-            from .export_options import step_colours
-            step['appearance']={**step_colours(staging/'model.step'),'options':applied}
-        step['unit']=verify_step_units(staging/'model.step');checked_file('model.step','step',step)
+        if step:
+            progress('step_export')
+            applied=None
+            if appearance:
+                # AP214 with face/edge properties and appearances: the colours travel with the STEP.
+                from .export_options import STEP_APPEARANCE, export_with_preferences
+                result,applied=export_with_preferences(automation,staging/'model.step',STEP_APPEARANCE)
+            else:
+                result=automation.export_file(str(staging/'model.step'))
+            if not result.get('success'):raise ProgramError('STEP_EXPORT_FAILED',result.get('message','STEP failed'))
+            unchanged()
+            found=automation._inspect_step(str(staging/'model.step'))
+            if found['solid_body_count']!=len(bodies) or found['closed_shell_count']<len(bodies):
+                raise ProgramError('STEP_BODY_MISMATCH','STEP solid/shell count differs from native bodies',
+                                   inspection=found)
+            if appearance:
+                from .export_options import step_colours
+                found['appearance']={**step_colours(staging/'model.step'),'options':applied}
+            found['unit']=verify_step_units(staging/'model.step');checked_file('model.step','step',found)
         if appearance:
             # 3MF keeps colours per face; its objects are renamed after the bodies they hold.
             progress('3mf_export')
@@ -605,6 +669,10 @@ def export_model(automation, document_path, expected_revision, directory,
                 triangles=automation._load_stl_triangles(str(path),1000000)
                 native_points=by_name[name].get('extreme_points_mm')
                 mesh=inspect_mesh(triangles,by_name[name]['volume'],by_name[name]['bbox'],deviation_mm,native_points)
+                sides=excused_extent(automation,body,mesh,triangles,by_name[name]['bbox'])
+                if sides:
+                    from ..extent_excuse import accept
+                    warnings.append(accept(mesh,sides,name))
                 cleanup = None
                 attempts = [stl_attempt(settings, export, mesh)]
                 if not mesh['passed']:
@@ -701,7 +769,9 @@ def export_model(automation, document_path, expected_revision, directory,
             'acceptance':{'status':'EXPORT_VALIDATED','native_kernel':'PASS','mesh_structure':'PASS',
                 'shape_likeness':'NOT_CHECKED','native_parameter_cycle':'NOT_CHECKED',
                 'manufacturing_clearances':'NOT_CHECKED','wall_thickness':'NOT_CHECKED',
-                'mesh_self_intersections':'NOT_CHECKED','unity_rig':'NOT_CHECKED'},
+                'mesh_self_intersections':'NOT_CHECKED','unity_rig':'NOT_CHECKED',
+                **({} if step else {'step':'NOT_REQUESTED'})},
+            **({'warnings':warnings} if warnings else {}),
             'native_copy':'identical_saved_bytes',
             **({'print': print_section} if print_section is not None else {}),
             'commit_method':'replace_own_delivery_rename' if replacing else 'new_directory_rename'}
@@ -712,21 +782,7 @@ def export_model(automation, document_path, expected_revision, directory,
         unchanged();progress('atomic_publish')
         # Windows rename fails when the destination exists; it never replaces
         # an existing delivery directory. Staging is on the same volume.
-        if replacing:
-            # Move the previous delivery aside, publish, then drop it; restore it if publishing fails.
-            owned,foreign=own_delivery(target)
-            if not owned:raise ProgramError('OUTPUT_EXISTS','Delivery directory changed during export',foreign=foreign)
-            retired=target.with_name('.solidworks-mcp-replaced-'+uuid.uuid4().hex)
-            target.rename(retired)
-            try:
-                staging.rename(target);committed=True
-            except Exception:
-                retired.rename(target)
-                raise
-            shutil.rmtree(retired,ignore_errors=True)
-        else:
-            if target.exists():raise ProgramError('OUTPUT_EXISTS','Delivery directory appeared during export')
-            staging.rename(target);committed=True
+        told=publish(staging,target,own_delivery if replacing else None);committed=True
         automation._runtime.increment('cad_result_files',len(files)+1)
         return {'status':'EXPORT_VALIDATED','directory':str(target),'manifest':str(target/'manifest.json'),
                 'manifest_sha256':manifest_sha,'files':files,'acceptance':manifest['acceptance'],
@@ -734,8 +790,10 @@ def export_model(automation, document_path, expected_revision, directory,
                 'document_path':str(source),'revision':revision,'source_preserved':True,
                 'replaced_previous_delivery':replacing,'timings_ms':timer.result(),
                 **({'print': print_summary(print_section)} if print_section is not None else {}),
+                **({'publish':told} if told else {}),**({'warnings':warnings} if warnings else {}),
                 **({'preflight_cache':facts['delivery_check']} if facts.get('delivery_check') else {})}
     except ProgramError as exc:
+        failure = exc
         exc.details.update(delivery_committed=committed, partial_files=[item['path'] for item in files],
                            staging_directory=str(staging), partial_delivery_published=committed,
                            timings_ms=timer.result(), runtime=automation._runtime.reader_snapshot())
@@ -750,10 +808,11 @@ def export_model(automation, document_path, expected_revision, directory,
         raise
     except Exception as exc:
         from .com_utils import is_rpc_disconnect
-        raise ProgramError('RPC_CONNECTION_LOST' if is_rpc_disconnect(exc) else 'EXPORT_FAILED', str(exc),
-                           com_hresult=getattr(exc, 'hresult', None), stage=stage, delivery_committed=committed,
-                           partial_files=[item['path'] for item in files], staging_directory=str(staging),
-                           timings_ms=timer.result(), runtime=automation._runtime.reader_snapshot()) from exc
+        failure = ProgramError('RPC_CONNECTION_LOST' if is_rpc_disconnect(exc) else 'EXPORT_FAILED', str(exc),
+                               com_hresult=getattr(exc, 'hresult', None), stage=stage, delivery_committed=committed,
+                               partial_files=[item['path'] for item in files], staging_directory=str(staging),
+                               timings_ms=timer.result(), runtime=automation._runtime.reader_snapshot())
+        raise failure from exc
     finally:
         if user_selection is not None:
             # Cleanup must not hide the outcome of the export (a lost RPC fails here too).
@@ -763,5 +822,5 @@ def export_model(automation, document_path, expected_revision, directory,
             except Exception as exc:
                 logger.warning('The selection could not be restored after the export: %s', exc)
         # Only remove the unique directory allocated by this call.
-        if not committed and staging.is_dir() and staging.parent==target.parent:
-            shutil.rmtree(staging)
+        if not committed and staging.parent==target.parent:
+            discard(staging,failure)

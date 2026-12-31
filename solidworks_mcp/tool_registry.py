@@ -6,7 +6,7 @@ import inspect
 from typing import Any, Dict
 
 from mcp.types import Tool
-from .shape_tools import SHAPE_TOOLS, SHAPE_TOOL_NAMES
+from .shape_tools import REFERENCE_TRANSFORM, SHAPE_TOOLS, SHAPE_TOOL_NAMES
 
 
 def _object(description, properties=None, required=None):
@@ -20,6 +20,33 @@ def _array(description, items=None):
             "items": items or {"type": "object",
                                "additionalProperties": True}}
 
+
+PIXEL = {"type": "array", "minItems": 2, "maxItems": 2, "items": {"type": "number"}}
+POINT_3D = {"type": "array", "minItems": 3, "maxItems": 3, "items": {"type": "number"}}
+# What stands around something, for the tools that work without SolidWorks (automation/scene_meshes.py).
+SCENE_ITEM = {"type": "object", "additionalProperties": False, "properties": {
+    "document_path": {"type": "string", "description": "Part or assembly made by a program (absolute path): its draft, "
+                                                       "component by component"},
+    "mesh_path": {"type": "string", "description": "Absolute path of a .stl, .3mf or .obj"},
+    "units": {"type": "string", "enum": ["mm", "cm", "m", "inch"], "default": "mm"},
+    "box": {"type": "array", "minItems": 6, "maxItems": 6, "items": {"type": "number"},
+            "description": "[x0, y0, z0, x1, y1, z1] in mm"},
+    "exclude": {"type": "array", "items": {"type": "string"}, "description": "Components of the assembly left out"},
+    "at": POINT_3D,
+    "rotate": {"type": "array", "description": "['Z', degrees] or a list of them, as in asm.part"},
+    "name": {"type": "string"}}}
+CAMERA_ARGUMENTS = {
+    "camera": {"type": "object", "description": "The camera solve_camera answered with, or a picture of observe_model with "
+                                                "its mapping"},
+    "camera_path": {"type": "string", "description": "Instead of camera: the .json solve_camera saved"}}
+
+HOSE_END = {"type": "object", "additionalProperties": False, "properties": {
+    "point": {"type": "array", "minItems": 3, "maxItems": 3, "items": {"type": "number"}},
+    "direction": {"type": "array", "minItems": 3, "maxItems": 3, "items": {"type": "number"}},
+    "document_path": {"type": "string", "description": "Absolute path of the part or assembly with the port"},
+    "component": {"type": "string", "description": "Component of the assembly that has the port"},
+    "port": {"type": "string"},
+    "reverse": {"type": "boolean", "default": False}}}
 
 NEW_TOOLS = SHAPE_TOOLS + [
     Tool(name="run_transaction",
@@ -152,8 +179,8 @@ NEW_TOOLS = SHAPE_TOOLS + [
                      'that assembly with its components. 3D Interconnect is off unless interconnect=true; system '
                      'options are restored; a modal dialog left open is closed and named (dialogs_closed). A mesh '
                      '(.stl, .3mf, .obj, .ply) is cleaned first (vertices welded, degenerate and repeated facets '
-                     'dropped, normals from the winding: cleaning) and imported silently as a graphics body (default), '
-                     'a surface or a solid (closed, up to 40000 facets); with save_as the cleaned mesh is kept '
+                     'dropped, normals from the winding: cleaning) and imported as a graphics body (default), '
+                     'a surface or a solid (closed, up to 40000 facets, checked too); with save_as the cleaned mesh is kept '
                      'beside the part (<part>.mesh.stl) and assembly checks measure the part by it. save_as saves the '
                      'part (.SLDPRT) or the assembly and its parts beside it (.SLDASM) in a folder made for it. A '
                      'failure after the file opened names what stays open (IMPORT_FAILED, SAVE_FAILED, document).',
@@ -169,6 +196,15 @@ NEW_TOOLS = SHAPE_TOOLS + [
              "save_as": {"type": "string", "description": "New absolute .SLDPRT path to save the imported part "
                                                           "(.SLDASM for a STEP that holds an assembly: its parts are "
                                                           "saved beside it)"}}}),
+    Tool(name="bind_mesh",
+         description='Bind a mesh to a saved part that holds only graphics bodies (a bought part imported as STL), so '
+                     'that every assembly measures it: clearance, interference and motion. stl is the file it came '
+                     'from; its box must be that of the part (MESH_EXTENTS_DIFFER names the shift or the scale). '
+                     'Without stl the mesh is read from SolidWorks. Writes <part>.mesh.stl beside the part.',
+         inputSchema=_object("Bind a mesh to a part", {
+             "document_path": {"type": "string", "description": "Absolute path of the .SLDPRT"},
+             "stl": {"type": "string", "description": "Absolute path of the STL, 3MF, OBJ or PLY file"},
+             "units": {"type": "string", "enum": ["mm", "cm", "m", "inch"], "default": "mm"}}, ["document_path"])),
     Tool(name="list_external_references",
          description='External references of the active (or named) part: model, feature, status (broken, locked, '
                      'in_context, out_of_context, dangling). A part with references that are not broken opens with '
@@ -190,26 +226,326 @@ NEW_TOOLS = SHAPE_TOOLS + [
              "confirm_insert_features": {"type": "boolean", "default": False},
              "checkpoint": {"type": "boolean", "default": True}}}),
     Tool(name="session_lease",
-         description='A lease of the SolidWorks session for one session of the client (voluntary): acquire with a '
-                     'label gives a token; while another token holds it restart_solidworks and the automatic restart '
-                     'before a build refuse (SESSION_LEASED) and get_executor_status shows session_owner. renew keeps '
-                     'it (ttl_sec, default 3600), release ends it; it also ends when its server process is gone.',
+         description='A lease of SolidWorks for one session: acquire with a label gives a token. While it holds, '
+                     'every call that changes documents needs it as lease_token (expert_tools: beside name) and is '
+                     'refused with SESSION_LEASED without; reading needs none, and no restart happens. acquire with '
+                     'wait_sec waits for the end of another lease and of the operation that runs. renew keeps it '
+                     '(ttl_sec, default 3600). release ends it and lists the documents opened under it; '
+                     'close_opened=true closes the unchanged ones. It also ends when its server process is gone. Take '
+                     'it in a message of its own and build after the answer.',
          inputSchema={"type": "object", "additionalProperties": False, "required": [], "properties": {
              "action": {"type": "string", "enum": ["status", "acquire", "renew", "release"], "default": "status"},
              "label": {"type": "string", "maxLength": 80},
              "ttl_sec": {"type": "number", "minimum": 60, "maximum": 14400, "default": 3600},
              "token": {"type": "string"},
+             "wait_sec": {"type": "number", "minimum": 0, "maximum": 3600, "default": 0,
+                          "description": "acquire: wait this long for another session (a client with a shorter call "
+                                         "limit repeats the call)"},
+             "close_opened": {"type": "boolean", "default": False,
+                              "description": "release: close the documents opened under the lease; one with unsaved "
+                                             "changes stays open"},
              "force": {"type": "boolean", "default": False,
                        "description": "Take or end a lease another session holds (ask the user first)"}}}),
+    Tool(name="cancel_operation",
+         description='Ask a long operation to stop between two native SolidWorks calls (COM-free, answers at once): '
+                     'operation_id of a RUNNING answer, or none for the operation that runs now. The checks of an '
+                     'assembly stop with reason CANCELLED and keep what they measured; a create or edit that stops '
+                     'fails with OPERATION_CANCELLED and the document goes back; a motion sweep, an export and a '
+                     'script that calls progress() stop at their next step. A queued operation is withdrawn. The '
+                     'native call that runs now always ends first. Collect the answer with wait_operation.',
+         inputSchema={"type": "object", "additionalProperties": False, "required": [], "properties": {
+             "operation_id": {"type": "string"}}}),
+    Tool(name="history",
+         description='The kept states of a part or an assembly made by a program, with dates: the last three edits and '
+                     'the pinned ones. pin="before RC" keeps the saved state under that label for good (an assembly '
+                     'with the parts its program builds); state=<id> pins an older one, unpin=<label> lets it go. '
+                     'execute_model_code(mode="revert", to=<label or id>) puts a state back and leaves it kept; what '
+                     'was there goes into the history. Works without SolidWorks.',
+         inputSchema=_object("Kept states", {
+             "document_path": {"type": "string", "description": "Absolute path of the .SLDPRT or .SLDASM"},
+             "pin": {"type": "string", "minLength": 1, "maxLength": 80, "description": "Label to keep the state under"},
+             "state": {"type": "string", "description": "With pin: the id of the kept state to pin (default: the "
+                                                        "saved document)"},
+             "unpin": {"type": "string", "description": "Label of a pinned state to delete"}}, ["document_path"])),
+    Tool(name="rebuild_references",
+         description='Rebuild and save the documents that use a changed part or assembly: mirrored and derived parts, '
+                     'assemblies and drawings under directory (default: its folder with the subfolders), found '
+                     'without opening them. A document open with unsaved changes is skipped; closed ones are opened '
+                     'and closed again. dry_run=true only lists them.',
+         inputSchema=_object("Rebuild references", {
+             "document_path": {"type": "string", "description": "Absolute path of the changed document"},
+             "directory": {"type": "string", "description": "Absolute folder to search"},
+             "dry_run": {"type": "boolean", "default": False}}, ["document_path"])),
+    Tool(name="set_part_color",
+         description='Colour whole parts with one value each (no face is touched, an edit keeps it): parts by path, or every '
+                     'part of an assembly except those that show colours of their own (kept). A component the assembly '
+                     'shows in the colour its part had gets the new one and keeps its transparency (components). Shape '
+                     'and revision stay, the parts are saved with their records; closed ones are opened and closed '
+                     'again. dry_run=true reads the colours. In a program: model.part_color.',
+         inputSchema=_object("Set part colour", {
+             "rgb": {"description": "[r,g,b] 0-255 or \"#rrggbb\""},
+             "transparency": {"type": "number", "minimum": 0, "maximum": 1, "description": "0 opaque; as it is by default"},
+             "look": {"type": "string", "enum": ["matte", "satin", "gloss"], "description": "Shine; matte is a filament"},
+             "parts": {"type": "array", "minItems": 1, "maxItems": 400, "items": {"type": "string"},
+                       "description": "Absolute .SLDPRT paths"},
+             "assembly": {"type": "string", "description": "Absolute .SLDASM path: all its parts"},
+             "exclude": {"type": "array", "items": {"type": "string"},
+                         "description": "Parts or components of the assembly to leave as they are"},
+             "components": {"type": "string", "enum": ["same", "all", "keep"], "default": "same",
+                            "description": "Components with an appearance in the assembly: those in the colour of their "
+                                           "part, all, or none"},
+             "save": {"type": "boolean", "default": True},
+             "dry_run": {"type": "boolean", "default": False}}, [])),
+    Tool(name="drive_mate",
+         description='Move an assembly by one of its distance or angle mates (a closed chain too: SolidWorks solves it) to '
+                     'each of values and back. positions says how far every component went at each value; branch_jump '
+                     'and not_solved say where the mechanism does not follow. With views, cameras or directory the '
+                     'positions are photographed in one frame: a sheet and single files. keep=true leaves the '
+                     'assembly at the last value, unsaved. Whether anything touches on the way is asked of '
+                     'asm.check.motion(mate=, values=) or inspect_model(checks=...).',
+         inputSchema={"type": "object", "additionalProperties": False, "required": ["document_path", "mate", "values"],
+                      "properties": {
+             "document_path": {"type": "string", "description": "Absolute path of the .SLDASM"},
+             "mate": {"type": "string", "description": "Name of the driving mate"},
+             "values": {"type": "array", "minItems": 1, "maxItems": 24, "items": {"type": "number"},
+                        "description": "Values to stop at: degrees or mm, inside the range of the mate"},
+             "step": {"type": "number", "exclusiveMinimum": 0, "description": "Between two solved positions (default 2)"},
+             "views": {"type": "array", "maxItems": 6, "uniqueItems": True, "items": {"type": "string", "enum": [
+                 "front", "back", "right", "left", "top", "bottom", "isometric"]}},
+             "cameras": {"type": "array", "maxItems": 6, "items": {"type": "object"},
+                         "description": "Cameras as in observe_model: {name, direction, up}"},
+             "directory": {"type": "string", "description": "Absolute folder of the pictures (default observations "
+                                                            "beside the assembly)"},
+             "width": {"type": "integer", "minimum": 256, "maximum": 2000, "default": 900},
+             "display": {"type": "string", "enum": ["current", "shaded", "shaded_edges"], "default": "current"},
+             "hide": {"type": "array", "items": {"type": "string"}, "description": "Components left out of the pictures"},
+             "keep": {"type": "boolean", "default": False, "description": "Stay at the last value"},
+             "expected_revision": {"type": "string", "description": "Default: the revision it has now"}}}),
+    Tool(name="route_hose",
+         description='The shape a hose or a cable takes between two ports, without SolidWorks: an elastic rod held at '
+                     'both ends. Answers length_mm, min_bend_radius_mm and where, the gap to every obstacle near it and '
+                     'points for model.tube(name, points, radius) in the coordinates of the ports. Without length the '
+                     'most even bend is taken, and a longer one when that is tighter than min_bend_radius (lengthened). '
+                     'The rod bends around obstacles to keep clearance; 1.5 diameters at each port are left out of it. '
+                     'passed=false names the reason: BENDS_TOO_TIGHT, TOO_CLOSE or TOUCHES.',
+         inputSchema={"type": "object", "additionalProperties": False, "required": ["start", "end", "diameter"],
+                      "properties": {
+             "start": {**HOSE_END, "description": "Where the hose begins: point and the direction it runs there, or a "
+                                                  "port of a part or of a component of an assembly (it leaves along "
+                                                  "the port axis; reverse turns that)"},
+             "end": {**HOSE_END, "description": "Where it ends: point and the direction it still runs in, or a port "
+                                                "(it comes in against the port axis)"},
+             "diameter": {"type": "number", "exclusiveMinimum": 0, "description": "Outer diameter in mm"},
+             "min_bend_radius": {"type": "number", "exclusiveMinimum": 0, "description": "Of the centre line, mm"},
+             "length": {"type": "number", "exclusiveMinimum": 0, "description": "Cut length in mm, with both grips"},
+             "obstacles": {"type": "array", "maxItems": 64, "items": SCENE_ITEM},
+             "clearance": {"type": "number", "minimum": 0, "default": 0, "description": "Gap to keep, mm"},
+             "grip": {"type": "number", "minimum": 0, "default": 0,
+                      "description": "Straight length inside each fitting, mm"}}}),
+    Tool(name="mesh_geometry",
+         description='Exact numbers for a shape program from a CAD part that came as triangles (.stl, .3mf, .obj, .glb), '
+                     'without SolidWorks. cad_faces: planes with their true outline of lines and arcs, cylinders, cones, '
+                     'spheres and tori with axis and radius, the largest first; faces=[numbers] gives whole outlines. sketch: '
+                     'a section as closed loops, also of a mesh with a missing face. Segments go into model.outline as they '
+                     'are. stations: sections along axis at the offsets at with equal numbers of points for model.curve and '
+                     'loft_surface. features: holes (through or blind, steps), pins, pockets, bosses. mate_search: at and '
+                     'rotate of asm.part that put the pins of documents[0] into the holes of documents[1]. overlap: the '
+                     'overlap or gap of every pair of documents. save_path keeps all numbers as .json, or as .py constants.',
+         inputSchema={"type": "object", "additionalProperties": False, "required": ["mode"], "properties": {
+             "mode": {"type": "string", "enum": ["cad_faces", "sketch", "stations", "features", "mate_search", "overlap"]},
+             "reference_mesh": {"type": "string", "description": "Absolute path of the mesh"},
+             "transform": REFERENCE_TRANSFORM,
+             "documents": {"type": "array", "minItems": 1, "maxItems": 32, "items": SCENE_ITEM,
+                           "description": "Instead of reference_mesh: meshes and drafts of built parts, placed"},
+             "zone": {"type": "array", "minItems": 2, "maxItems": 2, "items": POINT_3D,
+                      "description": "[[min x, y, z], [max x, y, z]]: only the triangles that reach into it"},
+             "plane": {"type": "object", "additionalProperties": False, "description": "sketch: {plane: 'Front' | 'Top' | "
+                       "'Right', offset} or {origin, normal, x_dir}; the segments are in its coordinates", "properties": {
+                           "plane": {"type": "string", "enum": ["Front", "Top", "Right"]}, "offset": {"type": "number"},
+                           "origin": POINT_3D, "normal": POINT_3D, "x_dir": POINT_3D}},
+             "axis": {"type": "string", "enum": ["X", "Y", "Z"], "default": "Z", "description": "stations: square to it"},
+             "at": {"type": "array", "minItems": 1, "maxItems": 200, "items": {"type": "number"},
+                    "description": "stations: offsets along axis, mm"},
+             "points": {"type": "integer", "minimum": 3, "maximum": 512, "default": 24, "description": "stations"},
+             "near": {**POINT_3D, "description": "stations: which of several curves (default the longest)"},
+             "types": {"type": "array", "items": {"type": "string", "enum": [
+                 "plane", "cylinder", "cone", "sphere", "torus", "extruded", "freeform"]}, "description": "cad_faces: only these"},
+             "faces": {"type": "array", "minItems": 1, "maxItems": 60, "items": {"type": "integer", "minimum": 1},
+                       "description": "cad_faces: these numbers of the first answer, with all segments"},
+             "limit": {"type": "integer", "minimum": 1, "maximum": 500, "default": 40},
+             "min_area_mm2": {"type": "number", "minimum": 0, "default": 1},
+             "tolerance_mm": {"type": "number", "exclusiveMinimum": 0,
+                              "description": "How far corners lie beside one surface or curve (default 0.003)"},
+             "max_clearance_mm": {"type": "number", "minimum": 0, "default": 1, "description": "mate_search: hole over pin"},
+             "save_path": {"type": "string", "description": "Absolute .json or .py"}}}),
+    Tool(name="print_check",
+         description='What a printer needs to know of a built part, of a draft before it is built (source="draft", code or '
+                     'code_path) or of an .stl/.3mf (mesh_path). thickness: walls thinner than min_mm (1.2) with place, area '
+                     'and component, in zone and bodies; two faces that run together to an edge are marked wedge_deg. '
+                     'narrow_slots: gaps narrower than min_mm (0.4), which a slicer closes. row: along path {from, to}, a '
+                     'line on the surface (mid makes it an arc), every stretch deeper than depth_mm with its length and the '
+                     'gap to the next. printability: support, walls, slots and overhangs with the options of inspect_model.',
+         inputSchema={"type": "object", "additionalProperties": False, "required": ["mode"], "properties": {
+             "mode": {"type": "string", "enum": ["thickness", "narrow_slots", "row", "printability"]},
+             "document_path": {"type": "string", "description": "Absolute path of the part"},
+             "source": {"type": "string", "enum": ["native", "draft"],
+                        "description": "native: the built part (default with document_path); draft: its program"},
+             "code": {"type": "string", "maxLength": 150000}, "code_path": {"type": "string"},
+             "parameters": {"type": "object", "additionalProperties": {"type": "number"}},
+             "mesh_path": {"type": "string"}, "units": {"type": "string", "enum": ["mm", "cm", "m", "inch"], "default": "mm"},
+             "bodies": {"type": "array", "minItems": 1, "items": {"type": "string"}},
+             "zone": {"type": "array", "minItems": 2, "maxItems": 2, "items": POINT_3D,
+                      "description": "[[min x, y, z], [max x, y, z]]"},
+             "min_mm": {"type": "number", "exclusiveMinimum": 0, "maximum": 50},
+             "path": {"type": "object", "additionalProperties": False, "required": ["from", "to"], "properties": {
+                 "from": POINT_3D, "mid": POINT_3D, "to": POINT_3D,
+                 "direction": {**POINT_3D, "description": "The way into the surface (default against its normal)"}}},
+             "depth_mm": {"type": "number", "exclusiveMinimum": 0, "maximum": 100, "default": 0.2},
+             "printability": {"type": "object", "description": "The options of inspect_model(printability)"},
+             "expected_revision": {"type": "string"}}}),
+    Tool(name="export_print_set",
+         description='Keep one folder of print files for a set of parts: an STL per printed object, turned onto its print face '
+                     '(up, or model.print_settings, or the best face), standing on the table, checked (closed, as large as '
+                     'its solid; contact, overhang, size of the table). items names parts or single bodies, assembly takes '
+                     'all its parts (parts, exclude) with their number. print_set.json says of every file which part, '
+                     'revision and shape it is. A repeated call writes what changed since, moves the old versions to retire '
+                     'and never touches files it did not write. dry_run=true tells what changed since the last call. '
+                     'frame="part" keeps the coordinates of the part. Which version lies in a slicer project: identify_print.',
+         inputSchema=_object("Export print set", {
+             "directory": {"type": "string", "description": "Absolute path of the folder; made when missing"},
+             "items": {"type": "array", "minItems": 1, "maxItems": 400, "items": {
+                 "type": "object", "additionalProperties": False, "required": ["document_path"], "properties": {
+                     "document_path": {"type": "string", "description": "Absolute path of the .SLDPRT"},
+                     "body": {"type": "string", "description": "One body (default: a file per body or print group)"},
+                     "bodies": {"type": "array", "minItems": 1, "items": {"type": "string"},
+                                "description": "Several bodies in one file"},
+                     "up": {"description": "Up on the printer: X, Y, Z, -X, -Y, -Z or [x, y, z] of the part"},
+                     "name": {"type": "string", "description": "File name without .stl (default: the part)"},
+                     "quantity": {"type": "integer", "minimum": 1, "maximum": 1000, "default": 1}}}},
+             "assembly": {"type": "string", "description": "Absolute .SLDASM path instead of items"},
+             "parts": {"type": "array", "minItems": 1, "items": {"type": "string"},
+                       "description": "Only these parts of the assembly (file, component or name in its program)"},
+             "exclude": {"type": "array", "items": {"type": "string"}, "description": "Parts of the assembly to leave out"},
+             "frame": {"type": "string", "enum": ["print", "part"], "default": "print"},
+             "table": {"type": "array", "minItems": 2, "maxItems": 3, "items": {"type": "number"},
+                       "description": "[x, y, height] of the printer in mm (default: the one Bambu Studio has chosen)"},
+             "deviation_mm": {"type": "number", "minimum": 0.001, "maximum": 0.5, "default": 0.02},
+             "retire": {"type": "string", "default": "Obsolete", "description": "Subfolder of the replaced versions"},
+             "retire_others": {"type": "boolean", "default": False,
+                               "description": "Files of earlier calls this call does not name go there too"},
+             "adopt": {"type": "boolean", "default": False,
+                       "description": "STL of other programs under the names of this call go there instead of a refusal"},
+             "skip_failed": {"type": "boolean", "default": False,
+                             "description": "Write the good files when the mesh of another fails its checks"},
+             "dry_run": {"type": "boolean", "default": False}}, ["directory"])),
+    Tool(name="identify_print",
+         description='Which parts, and which versions of them, lie in a slicer project, a 3MF or an STL, without SolidWorks: '
+                     'every mesh is compared by volume, surface and moments with the versions export_print_set wrote down '
+                     '(print_set.json, old ones too) and with the STL files in directories (default: the folder of the file, '
+                     'for an old version in Obsolete its print set). '
+                     'state: current, retired (with its date), file (an STL of no print set) or unknown with nearest and '
+                     'differs_by; a mirrored part is told from its twin. For a project print_sets names the parts of the set that '
+                     'are not in it and the counts that differ.',
+         inputSchema=_object("Identify print", {
+             "file": {"type": "string", "description": "Absolute path of the .3mf or .stl"},
+             "directories": {"type": "array", "minItems": 1, "maxItems": 12, "items": {"type": "string"},
+                             "description": "Absolute folders to look in, with three levels of subfolders"}}, ["file"])),
+    Tool(name="pack_and_go",
+         description='Copy an assembly, a part or a drawing with everything it refers to into a new folder (Pack and Go), the '
+                     'folders below root kept. The records of this server go along with their paths turned to the copy, so '
+                     'the copy can be edited by its programs. references says whether the copies refer to files of the new '
+                     'folder only; that cannot be read while documents of the same names are open (not_checked).',
+         inputSchema=_object("Pack and go", {
+             "document_path": {"type": "string", "description": "Absolute path of the .SLDASM, .SLDPRT or .SLDDRW"},
+             "directory": {"type": "string", "description": "Absolute path of a new or empty folder"},
+             "keep_folders": {"type": "boolean", "default": True, "description": "false: all files in one folder"},
+             "root": {"type": "string", "description": "Folder whose structure is kept (default: the common one)"},
+             "drawings": {"type": "boolean", "default": False, "description": "Drawings of these parts too"},
+             "also": {"type": "array", "items": {"type": "string"},
+                      "description": "Files and folders below root to copy as they are, such as Programs"},
+             "dry_run": {"type": "boolean", "default": False}}, ["document_path", "directory"])),
+    Tool(name="solve_camera",
+         description='The camera of a photograph (or a parallel view) from points known on the model, without SolidWorks: '
+                     'answers camera, the error of every point in pixels, rms_px, suspect (one point named or clicked '
+                     'wrongly) and the photo with the points marked. Six or more points, spread over the depth, make a safe '
+                     'camera; four on one face still answer. overlay_model draws the model over the photo with it, '
+                     'photo_to_model turns pixels into model coordinates, observe_with goes into cameras of observe_model.',
+         inputSchema={"type": "object", "additionalProperties": False, "required": ["points"], "properties": {
+             "points": {"type": "array", "minItems": 4, "maxItems": 256, "items": {
+                 "type": "object", "additionalProperties": False, "required": ["model", "px"], "properties": {
+                     "model": {**POINT_3D, "description": "Model coordinates in mm"},
+                     "px": {**PIXEL, "description": "Pixel of the picture from its top left corner"}}}},
+             "image": {"type": "string", "description": "Absolute path of the photo"},
+             "size_px": {**PIXEL, "description": "[width, height] when there is no file"},
+             "kind": {"type": "string", "enum": ["auto", "perspective", "orthographic"], "default": "auto"},
+             "cropped": {"type": "boolean", "default": False, "description": "The photo was cut out of a larger one: its "
+                                                                             "middle is not the middle of the lens"},
+             "lens": {"type": "boolean", "default": False, "description": "Also solve the bend of a wide lens (k1)"},
+             "save_path": {"type": "string", "description": "Absolute .json to keep the camera in"},
+             "directory": {"type": "string", "description": "Absolute folder of the picture"}}}),
+    Tool(name="overlay_model",
+         description='The visible edges of parts and assemblies drawn over a photograph through a camera of solve_camera, '
+                     'one colour per component, without SolidWorks (from the drafts of their programs or meshes). Shows '
+                     'at once whether a part is where the photo has it. not_in_picture names what the camera does not see.',
+         inputSchema={"type": "object", "additionalProperties": False, "required": ["image", "documents"], "properties": {
+             "image": {"type": "string", "description": "Absolute path of the photo the camera was solved for"},
+             "documents": {"type": "array", "minItems": 1, "maxItems": 64, "items": SCENE_ITEM},
+             **CAMERA_ARGUMENTS,
+             "fill": {"type": "number", "minimum": 0, "maximum": 1, "default": 0.18,
+                      "description": "How strongly the faces are tinted; 0 draws the edges alone"},
+             "width": {"type": "integer", "minimum": 256, "maximum": 4000, "default": 1600},
+             "directory": {"type": "string", "description": "Absolute folder of the picture"}}}),
+    Tool(name="photo_to_model",
+         description='Pixels of a photograph in model coordinates, without SolidWorks: the line of sight of each pixel meets '
+                     'plane {origin, normal} (with x_dir also on_plane [x, y], ready for model.outline on that plane), or '
+                     'the first surface of documents (component, point and normal). For a sketch drawn on a photo: where '
+                     'its corners lie on the model. Needs the camera of solve_camera.',
+         inputSchema={"type": "object", "additionalProperties": False, "required": ["px"], "properties": {
+             "px": {"type": "array", "minItems": 1, "maxItems": 2000, "items": PIXEL,
+                    "description": "Pixels [u, v] of the photo"},
+             **CAMERA_ARGUMENTS,
+             "plane": {"type": "object", "additionalProperties": False, "required": ["origin", "normal"], "properties": {
+                 "origin": POINT_3D, "normal": POINT_3D, "x_dir": POINT_3D}},
+             "documents": {"type": "array", "minItems": 1, "maxItems": 64, "items": SCENE_ITEM}}}),
+    Tool(name="blueprint",
+         description='A scanned drawing laid on a view of the model, without SolidWorks. The first call gives image, view and '
+                     'points {px, mm: [right, up]} (or model: [x, y, z]): the scan is straightened (turned, stretched, taken '
+                     'at a slant) with the error of every point, and kept under name. Later calls need the name only: '
+                     'window=[right0, up0, right1, up1] in mm shows what is drawn there with a mm grid; documents lists '
+                     'lines_without_edge (drawn, but the model has no edge within max_gap_mm) and edges_without_line, with '
+                     'their ends in mm and a picture; refine=true first moves the fit so that the edges of the model lie on '
+                     'the drawn lines (points clicked 2-3 pixels off are enough then).',
+         inputSchema={"type": "object", "additionalProperties": False, "required": ["name"], "properties": {
+             "name": {"type": "string", "minLength": 1, "maxLength": 64, "description": "One name for one view of a sheet"},
+             "image": {"type": "string", "description": "Absolute path of the scan (first call)"},
+             "view": {"type": "string", "enum": ["front", "back", "right", "left", "top", "bottom"],
+                      "description": "View of the model the drawing shows (default front)"},
+             "points": {"type": "array", "minItems": 2, "maxItems": 200, "items": {
+                 "type": "object", "additionalProperties": False, "required": ["px"], "properties": {
+                     "px": PIXEL, "mm": {**PIXEL, "description": "[right, up] in the view, mm"},
+                     "model": {**POINT_3D, "description": "Instead of mm: a point of the model"}}}},
+             "fit": {"type": "string", "enum": ["auto", "similarity", "affine", "homography"], "default": "auto",
+                     "description": "similarity: turned; affine: also stretched; homography: also seen at a slant"},
+             "window": {"type": "array", "minItems": 4, "maxItems": 4, "items": {"type": "number"}},
+             "documents": {"type": "array", "minItems": 1, "maxItems": 64, "items": SCENE_ITEM},
+             "max_gap_mm": {"type": "number", "exclusiveMinimum": 0, "default": 1},
+             "min_length_mm": {"type": "number", "exclusiveMinimum": 0, "default": 2,
+                               "description": "Shorter lines and edges are not listed"},
+             "refine": {"type": "boolean", "default": False},
+             "width": {"type": "integer", "minimum": 256, "maximum": 4000, "default": 1600},
+             "directory": {"type": "string", "description": "Absolute folder of the pictures"}}}),
     Tool(name="server_memory",
-         description='Memory of the MCP server process itself (not SolidWorks): private MB, object types, and with '
-                     'tracemalloc the lines that allocated most. start_tracing=true starts tracemalloc (it sees only '
-                     'later allocations; SOLIDWORKS_MCP_TRACEMALLOC=1 starts it with the server).',
+         description='Memory of the MCP server process itself (not SolidWorks): private MB, every cache with its '
+                     'entries and MB, object types, and with tracemalloc the lines that allocated most. '
+                     'clear_caches=true empties the draft caches (limited to SOLIDWORKS_MCP_DRAFT_CACHE_MB, 512). '
+                     'start_tracing=true starts tracemalloc (it sees only later allocations; '
+                     'SOLIDWORKS_MCP_TRACEMALLOC=1 starts it with the server).',
          inputSchema={"type": "object", "additionalProperties": False, "required": [], "properties": {
              "start_tracing": {"type": "boolean", "default": False},
              "stop_tracing": {"type": "boolean", "default": False},
              "top": {"type": "integer", "minimum": 1, "maximum": 50, "default": 12},
-             "object_types": {"type": "boolean", "default": True}}}),
+             "object_types": {"type": "boolean", "default": True},
+             "clear_caches": {"type": "boolean", "default": False}}}),
     Tool(name="register_helpers",
          description='Register helper Python files that every execute_python runs first, in the namespace of the '
                      'script, like exec of the file. Each is compiled once and again only when the file changes, '
@@ -250,6 +586,9 @@ NEW_TOOLS = SHAPE_TOOLS + [
                          "description": "ForceRebuild3 before reading (What's Wrong dialogs stay closed)"},
              "bodies": {"type": "boolean", "default": False,
                         "description": "IBody2.Check3 of every solid body: kernel_faults [{body, count, codes}]"},
+             "parts": {"type": "boolean", "default": False,
+                       "description": "Assembly: errors, bodies, faces and volume of every part file in one answer; "
+                                      "with rebuild=true each part is rebuilt first and what changed is named"},
              "end_refs": {"type": "boolean", "default": False,
                           "description": "Check the references of extrudes up to a body, surface or vertex: each "
                                          "rolls back and rebuilds (10 s per extrude on an 860-feature part)"},
@@ -721,7 +1060,7 @@ NEW_TOOLS = SHAPE_TOOLS + [
              'before the first presentation of the document. The speed is step_deg per delay_ms: the '
              'default 0.5 degrees every 33 ms (30 frames per second, the rate of screen recorders) turns '
              'once in about 24 s. A turn longer than the call answers RUNNING: collect it with '
-             'wait_operation; other CAD calls answer CAD_SESSION_BUSY meanwhile. Only the view changes: '
+             'wait_operation; other CAD calls wait meanwhile (QUEUED). Only the view changes: '
              'geometry, display mode and the file stay as they are; planes and sketches stay hidden '
              'until restore.'),
          inputSchema={
@@ -803,6 +1142,9 @@ MUTATING_TOOLS -= {"get_model_context", "model_api_lookup", "measure_reference",
                    "inspect_model", "compare_mesh", "section_reference", "probe_reference", "probe_model",
                    # Camera only: no receipt, no document snapshot, never saved.
                    "present_model",
+                   # 6.46.0rc68: computed from files and drafts, no document is touched.
+                   "route_hose", "solve_camera", "overlay_model", "photo_to_model", "blueprint", "mesh_geometry",
+                   "print_check", "identify_print",
                    # A checkpoint is a copy beside the part; the part itself is not changed.
                    "create_checkpoint", "list_checkpoints",
                    # Reads the tree; rebuild=true recomputes it without changing a definition.
@@ -810,9 +1152,11 @@ MUTATING_TOOLS -= {"get_model_context", "model_api_lookup", "measure_reference",
                    # Reads the external references of a part.
                    "list_external_references",
                    # Memory of the server process; no document is touched.
-                   "server_memory",
+                   "server_memory", "history",
                    # A lease record beside the executor journal; no document is touched.
                    "session_lease",
+                   # Sets a flag the running operation reads between two native calls.
+                   "cancel_operation",
                    # Server-side state of execute_python only; no document is touched.
                    "register_helpers", "reset_namespace",
                    # Reads the colour rules a part keeps.
@@ -869,12 +1213,18 @@ def dispatch_new_tool(automation, name: str, arguments: Dict[str, Any]):
             # The revision without the exact extents of every body. The Claude desktop bridge
             # fills in every declared default (include_source=false, check_edit_compatibility=false): those are no
             # request (6.45.0rc8 through MCP refused them).
-            extra = sorted(key for key in set(arguments) - {'document_path'}
-                           if arguments[key] not in (None, False, '', [], {}))
+            given = {key: value for key, value in arguments.items()
+                     if key != 'document_path' and value not in (None, False, '', [], {})}
+            extra = sorted(set(given) - {'include_source', 'source_path', 'explain', 'parts'})
             if extra:
-                return automation._error("INVALID_ARGUMENT", "detail=revision takes document_path only",
-                                         details={"unknown": extra})
-            return automation.model_revision(document_path=arguments.get('document_path'))
+                return automation._error("INVALID_ARGUMENT", "detail=revision takes document_path, include_source, "
+                                         "source_path, explain and parts", details={"unknown": extra})
+            return automation.model_revision(document_path=arguments.get('document_path'), **given)
+        if name == 'get_model_context':
+            for key in ('explain', 'parts'):
+                if arguments.pop(key, None):
+                    return automation._error("INVALID_ARGUMENT", f"{key} goes with detail=revision",
+                                             details={"argument": key})
         unknown = sorted(set(arguments or {}) - set(signature.parameters))
         if unknown:
             return automation._error(

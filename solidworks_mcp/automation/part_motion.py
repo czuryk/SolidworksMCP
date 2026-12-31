@@ -30,7 +30,6 @@ JOINT_KEYS = {'name', 'bodies', 'axis', 'angles', 'travel', 'parent'}
 PART_MOTION_KEYS = {'joints', 'pose', 'documents', 'min_clearance_mm', 'ignore'}
 MAX_JOINTS = 8
 MAX_DOCUMENTS = 8
-MARGIN_MM = 5.          # pairs whose boxes stay farther apart than this (plus the minimum clearance) are not measured
 IDENTITY = [1., 0., 0., 0., 1., 0., 0., 0., 1., 0., 0., 0., 1., 0., 0., 0.]
 
 
@@ -197,8 +196,10 @@ def part_motion(automation, doc, document_path, options):
                 obstacles.append((f'{Path(path).stem}:{com_get(body, "Name")}', copy))
     if options['documents']:
         activate_target(automation, document_path)
+    from .cancellation import stopper
+    from .pair_order import pair_memory
     try:
-        with read_scope(automation):
+        with read_scope(automation), pair_memory() as memory:
             bodies = {str(com_get(body, 'Name')): body for body in automation._get_solid_bodies(doc) or []}
             unknown = sorted({name for joint in joints for name in joint['bodies']} - set(bodies))
             if unknown:
@@ -213,7 +214,6 @@ def part_motion(automation, doc, document_path, options):
                                        **exc.details) from None
             owner = {body: joint['name'] for joint in joints for body in joint['bodies']}
             ignored = {tuple(sorted(pair)) for pair in options['ignore']}
-            margin = options['min_clearance_mm'] + MARGIN_MM
             runtime = getattr(automation, '_runtime', None)
             answers = []
             for joint in joints:
@@ -248,9 +248,10 @@ def part_motion(automation, doc, document_path, options):
                     transform = utility.CreateTransform(array_r8(delta))
                     for _, copy in moving:
                         copy.ApplyTransform(transform)
+                        memory.moved(copy)
                     current[0] = position
                     pairs = {}
-                    overlap, clearance, nearest = measure_copies(doc, moving, others, ignored, margin,
+                    overlap, clearance, nearest = measure_copies(doc, moving, others, ignored,
                                                                  options['min_clearance_mm'], pairs)
                     return {'overlap_mm3': overlap, 'clearance_mm': clearance, 'nearest': nearest,
                             'pairs': list(pairs.values())}
@@ -261,7 +262,8 @@ def part_motion(automation, doc, document_path, options):
                             runtime.record_progress(label, completed=done, total=total, unit='positions')
                         except Exception:
                             pass        # Telemetry never stops a check.
-                found = sweep(joint['positions'], measure, options['min_clearance_mm'], progress=progress)
+                found = sweep(joint['positions'], measure, options['min_clearance_mm'], progress=progress,
+                              stop=stopper())
                 answers.append({'joint': name, 'kind': joint['kind'],
                                 **({'parent': joint['parent']} if joint['parent'] else {}),
                                 'moving': [body for body, _ in moving],
@@ -277,6 +279,7 @@ def part_motion(automation, doc, document_path, options):
             'min_clearance_mm': options['min_clearance_mm'],
             **({'ignore': [list(pair) for pair in options['ignore']]} if options['ignore'] else {}),
             'method': 'copies of the bodies of each joint (and of the joints riding on it) turned or slid position by '
-                      'position against copies of the other bodies (and of documents): Boolean intersection and '
-                      'ClosestDistance; the other joints held at pose; the part does not move',
+                      'position against copies of the other bodies (and of documents): ClosestDistance from the nearest '
+                      'boxes on, and the Boolean intersection where bodies touch; the other joints held at pose; the '
+                      'part does not move',
             'elapsed_ms': round((time.perf_counter() - started) * 1000)}

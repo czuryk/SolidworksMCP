@@ -51,7 +51,9 @@ def acceptance(path):
     assert path.read_bytes()==original
     doc=sw.app.ActiveDoc
     assert read_record(doc)['native']['feature_refs']==refs
-    assert sw.observe_model(str(path.parent/'boolean_views'))['success']
+    seen=sw.observe_model(str(path.parent/'boolean_views'),document_path=str(path),expected_revision='current')
+    assert seen['success'],seen
+    assert sw.close_document(save=False,document_path=str(path))['success']
     return {'status':'EXPLICIT_BOOLEAN_SCOPE_ROLLBACK_PASS','measured':measured,
             'unrelated_body_preserved':True,'disjoint_union_edit_rolled_back':True,
             'checkpoint_sha256':hashlib.sha256(original).hexdigest()}

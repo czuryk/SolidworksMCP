@@ -20,9 +20,9 @@ def body_mesh(body):
     rays are reliable whatever sense the face has, and they give the true surface normal
     anywhere on a triangle (a facet normal near a sharp edge can be far from it).
     """
+    from .com_lists import body_faces
     pieces, normals, owners = [], [], []
-    for index, face in enumerate(com_get(body, 'GetFaces') or []):
-        face = typed(face, 'IFace2')
+    for index, face in enumerate(body_faces(body, ('GetTessTriangles', 'GetTessNorms'), typed)):
         points = np.asarray(face.GetTessTriangles(True) or (), dtype=float).reshape(-1, 3, 3)
         if not len(points):
             continue

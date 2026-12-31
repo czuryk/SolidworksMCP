@@ -52,10 +52,11 @@ def _outward(face):
 
 def analytic_faces(body):
     """Cylindrical and planar faces of a body: [{'kind', 'index', ...}] in mm, outward normals."""
+    from .com_lists import body_faces
     result = []
-    for index, face in enumerate(com_get(body, 'GetFaces') or []):
+    faces = body_faces(body, ('GetSurface', 'GetBox', 'GetTessNorms', 'GetTessTriangles', 'FaceInSurfaceSense'), typed)
+    for index, face in enumerate(faces):
         try:
-            face = typed(face, 'IFace2')
             surface = com_get(face, 'GetSurface')
             box = list(com_get(face, 'GetBox') or [])
             box = (np.asarray(box[:3], float) * 1000., np.asarray(box[3:6], float) * 1000.) if len(box) >= 6 else None

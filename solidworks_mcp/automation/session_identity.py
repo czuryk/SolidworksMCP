@@ -322,6 +322,12 @@ def solidworks_memory(app=None):
             state['action'] = ('SolidWorks holds a lot of committed memory and will soon show a low-memory dialog. '
                                'Run expert_tools restart_solidworks with save_unsaved=true (saves the open documents '
                                f'and opens them again) before more builds; {automatic}.')
+        try:
+            # A system short of memory is not SolidWorks holding it; the largest holder is named.
+            from .memory_blame import explain
+            state = explain(state)
+        except Exception:
+            pass
     return state
 
 
@@ -338,14 +344,38 @@ def process_snapshot():
         return {'probe_error': str(exc), 'mcp': OWN_PROCESS}
 
 
-def solidworks_processes():
-    class ProcessEntry(ctypes.Structure):
-        _fields_ = [('dwSize', wintypes.DWORD), ('cntUsage', wintypes.DWORD),
-                    ('th32ProcessID', wintypes.DWORD), ('th32DefaultHeapID', ctypes.c_size_t),
-                    ('th32ModuleID', wintypes.DWORD), ('cntThreads', wintypes.DWORD),
-                    ('th32ParentProcessID', wintypes.DWORD), ('pcPriClassBase', wintypes.LONG),
-                    ('dwFlags', wintypes.DWORD), ('szExeFile', wintypes.WCHAR * 260)]
+class ProcessEntry(ctypes.Structure):
+    _fields_ = [('dwSize', wintypes.DWORD), ('cntUsage', wintypes.DWORD),
+                ('th32ProcessID', wintypes.DWORD), ('th32DefaultHeapID', ctypes.c_size_t),
+                ('th32ModuleID', wintypes.DWORD), ('cntThreads', wintypes.DWORD),
+                ('th32ParentProcessID', wintypes.DWORD), ('pcPriClassBase', wintypes.LONG),
+                ('dwFlags', wintypes.DWORD), ('szExeFile', wintypes.WCHAR * 260)]
 
+
+def process_parents():
+    """{pid: pid of the process that started it} of every running process; empty when the table cannot be read."""
+    kernel = ctypes.WinDLL('kernel32', use_last_error=True)
+    kernel.CreateToolhelp32Snapshot.argtypes = [wintypes.DWORD, wintypes.DWORD]
+    kernel.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
+    kernel.Process32FirstW.argtypes = [wintypes.HANDLE, ctypes.POINTER(ProcessEntry)]
+    kernel.Process32NextW.argtypes = [wintypes.HANDLE, ctypes.POINTER(ProcessEntry)]
+    kernel.CloseHandle.argtypes = [wintypes.HANDLE]
+    snapshot, parents = kernel.CreateToolhelp32Snapshot(2, 0), {}
+    if snapshot == ctypes.c_void_p(-1).value:
+        return parents
+    try:
+        entry = ProcessEntry()
+        entry.dwSize = ctypes.sizeof(entry)
+        present = kernel.Process32FirstW(snapshot, ctypes.byref(entry))
+        while present:
+            parents[int(entry.th32ProcessID)] = int(entry.th32ParentProcessID)
+            present = kernel.Process32NextW(snapshot, ctypes.byref(entry))
+    finally:
+        kernel.CloseHandle(snapshot)
+    return parents
+
+
+def solidworks_processes():
     kernel = ctypes.WinDLL('kernel32', use_last_error=True)
     kernel.CreateToolhelp32Snapshot.argtypes = [wintypes.DWORD, wintypes.DWORD]
     kernel.CreateToolhelp32Snapshot.restype = wintypes.HANDLE

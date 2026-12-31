@@ -213,7 +213,8 @@ class ToolTests(unittest.TestCase):
         plain = dispatch_new_tool(server.sw_automation, 'execute_model_code', {'code': FIXTURE})
         self.assertEqual(len(plain['data']['draft']['bodies']), 9)
         self.assertNotIn('images', plain['data'])
-        self.assertLessEqual(len(json.dumps(plain['data'], separators=(',', ':'))), 2950)   # Includes warnings (with warning_id), source_sha256 and three numerical budget fields.
+        self.assertLessEqual(len(json.dumps(plain['data'], separators=(',', ':'))), 3420)   # Includes warnings (with warning_id; UNION_INPUTS_TOUCH since 6.46.0rc68), source_sha256, three
+        # numerical budget fields and the predicted face counts.
 
     def test_draft_options_are_validated(self):
         bad = dispatch_new_tool(server.sw_automation, 'execute_model_code', {'code': FIGURE, 'draft_views': ['iso']})

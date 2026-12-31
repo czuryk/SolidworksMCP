@@ -1,12 +1,10 @@
 """Native equation-backed shape recipes; no callbacks are needed to rebuild."""
 
 import base64
-import hashlib
 import json
 import logging
 import math
 import os
-import zlib
 import copy
 from pathlib import Path
 
@@ -17,6 +15,7 @@ from ..shape_program import ProgramError
 from ..shape_equations import (plan_recipes, topology, native_parameter_name,
                                reverse_native_curve, retained_native_curve)
 from .shape_native import NativeCompiler
+from .loft_picks import PICK_VIEWS, pick_view  # noqa: F401 (PICK_VIEWS for the tests)
 from .com_utils import (com_get, typed, select_by_id2, create_select_data,
                         resolve_solidworks_constant, feature_face_count)
 from .runtime import phase
@@ -43,7 +42,8 @@ def persist(doc, obj):
 
 def restore(doc, reference):
     raw=VARIANT(pythoncom.VT_ARRAY|pythoncom.VT_UI1,base64.b64decode(reference))
-    result=typed(doc.Extension,'IModelDocExtension').GetObjectByPersistReference3(raw)
+    from .com_utils import document_extension
+    result=(document_extension(doc) or typed(doc.Extension,'IModelDocExtension')).GetObjectByPersistReference3(raw)
     obj,status=result
     if obj is None or status!=0:
         raise ProgramError('NATIVE_MAPPING_STALE','A persisted native object no longer resolves')
@@ -69,20 +69,49 @@ def _remember_record(doc,header,raw):
 
 
 def write_record(doc, record):
-    raw=json.dumps(record,separators=(',',':'),ensure_ascii=True).encode()
-    encoded=base64.b64encode(zlib.compress(raw)).decode()
-    chunks=[encoded[i:i+1000] for i in range(0,len(encoded),1000)]
-    if len(chunks)>256: raise ProgramError('RECORD_LIMIT','Native record exceeds 256 KB compressed')
+    # Version 3 (record_codec) takes 30-60 % less room than version 2; both are read.
+    from .. import record_codec
+    encoded,checksum,raw=record_codec.encode(record)
+    size=record_codec.CHUNK_CHARS
+    chunks=[encoded[i:i+size] for i in range(0,len(encoded),size)]
+    if len(chunks)>record_codec.MAX_CHUNKS:
+        error=ProgramError('RECORD_LIMIT','The native record of this part does not fit into its properties',
+                           **record_codec.usage(len(encoded)))
+        error.fix='code'                # as record_codec.refuse_oversized, which tells it before a build
+        raise error
     manager=property_manager(doc)
     for i,chunk in enumerate(chunks):
         manager.Add3(f'ShapeProgramData{i:03d}',30,chunk,2)
-    header=json.dumps({'version':2,'chunks':len(chunks),'sha256':hashlib.sha256(raw).hexdigest()})
+    # A shorter record leaves the last properties of the one before it: gone, or a part carries them forever.
+    for i in range(len(chunks),stored_chunks(manager)):
+        manager.Delete2(f'ShapeProgramData{i:03d}')
+    header=json.dumps({'version':record_codec.VERSION,'chunks':len(chunks),'sha256':checksum})
     manager.Add3('ShapeProgramRecord',30,header,2)
     # The round trip is proven on the native properties themselves, never on the cache: the bytes read back are the
     # bytes written (6.46.0rc62: parsing and comparing a 9 MB record of the building of a game model twice cost the edit
     # time).
     if read_record_bytes(doc)!=raw:
         raise ProgramError('RECORD_WRITE_FAILED','Native metadata did not round-trip')
+    return record_codec.usage(len(encoded))
+
+
+def stored_chunks(manager):
+    """How many data properties the record now in the document has, 0 without one."""
+    try:
+        result=manager.Get6('ShapeProgramRecord',False)
+        return int(json.loads(result[1])['chunks']) if result[1] else 0
+    except Exception:
+        return 0
+
+
+def _decoded(manager,text):
+    """The JSON bytes of the record a header describes, of version 2 or 3."""
+    from .. import record_codec
+    header=json.loads(text);n=int(header['chunks'])
+    if header['version'] not in (2,record_codec.VERSION) or not 1<=n<=record_codec.MAX_CHUNKS:
+        raise ValueError('Unsupported native record')
+    encoded=''.join(manager.Get6(f'ShapeProgramData{i:03d}',False)[1] for i in range(n))
+    return record_codec.decode(encoded,header['version'],header['sha256'])
 
 
 def read_record_bytes(doc):
@@ -92,11 +121,7 @@ def read_record_bytes(doc):
     result=manager.Get6('ShapeProgramRecord',False)
     if not result[1]: return None
     try:
-        header=json.loads(result[1]);n=int(header['chunks'])
-        if header['version']!=2 or not 1<=n<=256: raise ValueError('Unsupported native record')
-        encoded=''.join(manager.Get6(f'ShapeProgramData{i:03d}',False)[1] for i in range(n))
-        raw=zlib.decompress(base64.b64decode(encoded))
-        if hashlib.sha256(raw).hexdigest()!=header['sha256']: raise ValueError('Checksum mismatch')
+        raw=_decoded(manager,result[1])
     except Exception as exc:
         raise ProgramError('NATIVE_RECORD_INVALID',str(exc)) from exc
     _remember_record(doc,result[1],raw)
@@ -108,8 +133,6 @@ def read_record(doc, use_cache=True):
     result=manager.Get6('ShapeProgramRecord',False)
     if not result[1]: return None
     try:
-        header=json.loads(result[1]);n=int(header['chunks'])
-        if header['version']!=2 or not 1<=n<=256: raise ValueError('Unsupported native record')
         key=None
         if use_cache:
             try: key=(str(com_get(doc,'GetPathName')).lower(),result[1])
@@ -117,9 +140,7 @@ def read_record(doc, use_cache=True):
             raw=_record_cache.get(key) if key else None
             if raw is not None:
                 return json.loads(raw)
-        encoded=''.join(manager.Get6(f'ShapeProgramData{i:03d}',False)[1] for i in range(n))
-        raw=zlib.decompress(base64.b64decode(encoded))
-        if hashlib.sha256(raw).hexdigest()!=header['sha256']: raise ValueError('Checksum mismatch')
+        raw=_decoded(manager,result[1])
         record=json.loads(raw)
         _remember_record(doc,result[1],raw)
         return record
@@ -146,9 +167,16 @@ def observed_revision(doc, record):
     rebuild that regenerates the same solids leave it unchanged; a feature edited by hand,
     saved or not, changes the bodies and so the revision.
     """
+    # A state that differs from the last one by the noise of a rebuild only keeps
+    # its revision (revision_state).
+    from .revision_state import stable_revision
+    return stable_revision(observed_state(doc,record))
+
+
+def observed_state(doc, record):
+    """What the revision of a program part hashes."""
     from .shape_observation import content_state
-    state={**content_state(doc), 'revision':record['revision'],'parameters':global_values(doc,record)}
-    return hashlib.sha256(json.dumps(state,sort_keys=True).encode()).hexdigest()
+    return {**content_state(doc), 'revision':record['revision'],'parameters':global_values(doc,record)}
 
 
 def write_equation(eq, index, text):
@@ -312,38 +340,6 @@ def validate_feature_health(automation,doc,names):
                            (' ('+first['type']+')' if first.get('type') else ''),features=issues)
 
 
-# Directions the camera may look along while loft connectors are picked.
-PICK_VIEWS = ((-1, -1, -1), (0, 0, -1), (0, -1, 0), (-1, 0, 0), (1, -1, -1), (-1, -1, 1))
-
-
-def pick_view(sections, picks):
-    """Camera direction that shows every pick point apart from all other section vertices.
-
-    SolidWorks resolves a pick in screen space. Seen along the line through two
-    vertices they coincide and the connector starts at either one: the stations
-    of a variable tube, whose vertices lie in front of each other in the Front
-    view, then gave a loft that failed or twisted. Returns the direction and the
-    smallest apparent separation, 0 (coincident) to 1 (seen square on).
-    """
-    vertices = [point for points in sections for point in points]
-    best = None
-    for candidate in PICK_VIEWS:
-        length = math.sqrt(sum(v*v for v in candidate))
-        look = [v/length for v in candidate]
-        clear = 1.
-        for pick in picks:
-            for point in vertices:
-                delta = [a-b for a, b in zip(point, pick)]
-                size = math.sqrt(sum(v*v for v in delta))
-                if size < 1e-9:
-                    continue
-                along = sum(a*b for a, b in zip(delta, look))
-                clear = min(clear, math.sqrt(max(0., size*size-along*along))/size)
-        if best is None or clear > best[1]+1e-9:
-            best = (candidate, clear)
-    return best
-
-
 def recover_path_parameterization(doc, feature, objects, spec):
     """One shape-preserving retry for an equation-path solver warning."""
     if spec.get('role') != 'path' or spec['mode'] != '3d' or len(objects) != 1:
@@ -388,11 +384,14 @@ class ParametricCompiler(NativeCompiler):
         self.sketch_dimensions={}   # Sketch name -> {role: native dimension} of native entities.
         self.component_timings={}   # Component -> milliseconds its native features took to build.
         self.progress_phase=None    # Phase name the build counters are published under.
+        self.base_names=None        # Tree entries before the first component: a failed build keeps them (failed_build).
 
     def build_counted(self,specs,index,total):
         """build() with its time per component and a completed/total counter for wait_operation."""
         import time
+        from .cancellation import check
         spec=specs[index] if isinstance(specs,list) else specs
+        check(f"component {spec['id']}")        # cancel_operation stops a build between two components
         runtime=getattr(self.a,'_runtime',None)
         if runtime is not None and self.progress_phase:
             try: runtime.record_progress(self.progress_phase,completed=index,total=total,unit='components',
@@ -484,7 +483,8 @@ class ParametricCompiler(NativeCompiler):
             start=min(points,key=lambda p:math.dist([com_get(p,k) for k in ('X','Y','Z')],origin))
             self.require(math.dist([com_get(start,k) for k in ('X','Y','Z')],origin)<1e-7,
                          'Cannot resolve native path endpoint')
-            segment=com_get(path,'GetSketchSegments')[0]
+            segments=com_get(path,'GetSketchSegments')
+            segment=segments[0] if len(segments)==1 else self.segment_at(segments,origin)
             self.require(bool(segment.Select4(False,create_select_data(doc,0))),'Cannot select path tangent')
             self.require(bool(start.Select4(True,create_select_data(doc,0))),'Cannot select path endpoint')
             plane=typed(doc,'IModelDoc2').CreatePlanePerCurveAndPassPoint3(True,True)
@@ -504,29 +504,19 @@ class ParametricCompiler(NativeCompiler):
                 self.require(abs(actual[2])<1e-9 and all(abs(actual[i]*1000-check['sketch'][i])<1e-6 for i in range(2)),
                              'The native sketch frame of this plane differs from the planned one','PROFILE_FRAME_MISMATCH')
         objects=[]
-        for curve in spec['curves']:
-            xyz=curve['xyz']
-            logger.info('Shape stage=curve sketch=%s expression_lengths=%s',spec['name'],list(map(len,xyz)))
-            old_add=sm.AddToDB
-            relation_option=resolve_solidworks_constant('swSketchAutomaticRelations')
-            old_relations=self.a.app.GetUserPreferenceToggle(relation_option)
-            try:
-                self.a.app.SetUserPreferenceToggle(relation_option,False)
-                sm.AddToDB=True
-                segment=typed(sm,'ISketchManager').CreateEquationSpline2(
-                    xyz[0],xyz[1],xyz[2] if spec['mode']=='3d' else '',
-                    str(curve['range'][0]),str(curve['range'][1]),False,0,0,0,True,True)
-            finally:
-                sm.AddToDB=old_add
-                self.a.app.SetUserPreferenceToggle(relation_option,old_relations)
-            self.require(segment is not None,'Equation-driven curve was rejected')
-            typed(segment,'ISketchSegment').ConstructionGeometry=False
-            objects.append(segment)
+        # An outline of straight sides that follow no parameter is drawn with plain lines (plain_outlines).
+        from . import formula_curves,plain_lines
+        from .. import plain_outlines
+        outline=plain_outlines.planned(spec)
+        if outline: plain_lines.draw(self,outline)
+        else: objects=formula_curves.draw(self,spec)
+        if spec.get('segments_model'):self.path_segments(spec['segments_model'])
         if spec['axis']:
             sm.AddToDB=True
             try:
-                axis=(sm.CreateCenterLine(-.001,0,0,.1,0,0) if spec.get('axis_line')=='horizontal'
-                      else sm.CreateCenterLine(0,-.001,0,0,.1,0))
+                low,high=plain_outlines.axis_reach(outline)
+                axis=(sm.CreateCenterLine(low,0,0,high,0,0) if spec.get('axis_line')=='horizontal'
+                      else sm.CreateCenterLine(0,low,0,0,high,0))
             finally: sm.AddToDB=False
             self.require(axis is not None,'Cannot create native revolve axis')
         native_dimensions={}
@@ -544,6 +534,9 @@ class ParametricCompiler(NativeCompiler):
         if spec.get('chord'):self.chord(objects)
         if spec.get('circle'):native_dimensions=self.native_circle(spec['circle'])
         elif spec.get('slot'):native_dimensions=self.native_slot(spec['slot'])
+        if outline:
+            plain_lines.fix_points(doc)
+            self.curves+=plain_outlines.recorded(spec)
         feature=self.finish_sketch(spec['name'],spec['mode']=='3d')
         if native_dimensions:
             # Read the names after the sketch is renamed: they become D<n>@<sketch name>.
@@ -554,6 +547,30 @@ class ParametricCompiler(NativeCompiler):
             self.curves.append({'sketch':spec['name'],'index':i,'mode':spec['mode'],
                                 'persistent_id':persist(doc,obj),**spec['curves'][i]})
         return feature
+
+    def path_segments(self,pieces):
+        """Lines and arcs given in model mm, drawn into the open 3D sketch (the path of a pipe)."""
+        from .shape_freeform import _entities_off
+        sm=self.doc.SketchManager
+        restore=_entities_off(self)
+        try:
+            for piece in pieces:
+                points=[[v*.001 for v in p] for p in piece['points']]
+                made=(sm.CreateLine(*points[0],*points[1]) if piece['kind']=='line' else
+                      sm.Create3PointArc(*points[0],*points[2],*points[1]))
+                self.require(made is not None,'SolidWorks refused a '+piece['kind']+' of the path')
+        finally:restore()
+
+    def segment_at(self,segments,point):
+        """The segment of a path sketch that starts (or ends) at point (m)."""
+        def ends(segment):
+            line=int(com_get(segment,'GetType'))==resolve_solidworks_constant('swSketchLINE')
+            entity=typed(segment,'ISketchLine' if line else 'ISketchArc')
+            return [com_get(entity,name) for name in ('GetStartPoint2','GetEndPoint2')]
+        near=lambda p:math.dist([com_get(p,k) for k in ('X','Y','Z')],point)<1e-7
+        found=[segment for segment in segments if any(near(p) for p in ends(segment))]
+        self.require(found,'No segment of the path starts at the section')
+        return found[0]
 
     def constrain(self,entities,relation):
         """Add one sketch relation to explicitly selected entities of the active sketch."""
@@ -669,7 +686,7 @@ class ParametricCompiler(NativeCompiler):
         """Tie named native dimensions to their expressions and remember them for edits."""
         for role,expression in spec.get('dimensions',{}).items():
             self.require(role in targets,'Missing native dimension for '+role)
-            self.add_equation(targets[role],expression)
+            for target in dimension_names(targets[role]):self.add_equation(target,expression)
         if targets:self.components[spec['id']]['native_dimensions']=dict(targets)
 
     def owned_features(self,component):
@@ -680,25 +697,29 @@ class ParametricCompiler(NativeCompiler):
             names|=self.owned_features(seed)
         return names
 
+    def end_faces(self,body,loop):
+        """The flat faces of a body farthest along an axis (planar_loop of an edge selector)."""
+        index='XYZ'.index(loop['axis'])
+        sign=1 if loop['side']=='max' else -1
+        faces=[]
+        for face in com_get(body,'GetFaces') or []:
+            if not bool(com_get(com_get(face,'GetSurface'),'IsPlane')):continue
+            if abs(abs(com_get(face,'Normal')[index])-1)>1e-9:continue
+            faces.append((sign*com_get(face,'GetBox')[index],face))
+        self.require(bool(faces),'No planar face is perpendicular to the requested axis','EDGES_NOT_FOUND')
+        extreme=max(level for level,_ in faces)
+        return [face for level,face in faces if extreme-level<=1e-7]
+
     def select_edges(self,body,selector):
         """Resolve a numbering-independent edge selector on the live body."""
         if selector.get('all'):
             return list(com_get(body,'GetEdges') or [])
         if 'planar_loop' in selector:
-            index='XYZ'.index(selector['planar_loop']['axis'])
-            sign=1 if selector['planar_loop']['side']=='max' else -1
-            faces=[]
-            for face in com_get(body,'GetFaces') or []:
-                if not bool(com_get(com_get(face,'GetSurface'),'IsPlane')):continue
-                if abs(abs(com_get(face,'Normal')[index])-1)>1e-9:continue
-                faces.append((sign*com_get(face,'GetBox')[index],face))
-            self.require(bool(faces),'No planar face is perpendicular to the requested axis','EDGES_NOT_FOUND')
-            extreme=max(level for level,_ in faces)
+            wanted=selector['planar_loop'].get('loops','outer')
             edges={}
-            for level,face in faces:
-                if extreme-level>1e-7:continue
+            for face in self.end_faces(body,selector['planar_loop']):
                 for loop in com_get(face,'GetLoops') or []:
-                    if bool(com_get(loop,'IsOuter')):
+                    if wanted=='all' or bool(com_get(loop,'IsOuter'))==(wanted=='outer'):
                         for edge in com_get(loop,'GetEdges') or []:
                             edges[persist(self.doc,edge)]=edge
             return list(edges.values())
@@ -713,7 +734,9 @@ class ParametricCompiler(NativeCompiler):
             if (a in first and b in second) or (a in second and b in first):edges.append(edge)
         if edges:
             self.edge_selection='feature'
-            return edges
+            from .flush_edges import between_both
+            names=selector['between']
+            return between_both(self,edges,names,lambda face: names[0 if owner(face) in first else 1])
         # After a Boolean the faces may report another feature: decide by the draft surfaces instead.
         self.edge_selection='geometry'
         names=selector['between']
@@ -725,7 +748,7 @@ class ParametricCompiler(NativeCompiler):
         return edges
 
     def draft_world_solid(self,name):
-        """Draft solid of a component in model coordinates (the placements its result passes through applied)."""
+        """Draft solid of a component in model coordinates (the placements and scales its result passes through applied)."""
         import numpy as np
         cache=getattr(self,'_draft_world',None)
         if cache is None:
@@ -750,6 +773,9 @@ class ParametricCompiler(NativeCompiler):
                 if node and node['kind']=='place':
                     g=node['geometry']
                     solid=solid.transform(np.column_stack([_rotation(g['rotation']),np.asarray(g['origin'],float)]))
+                elif node and node['kind']=='scale':
+                    from ..shape_motions import scaling
+                    solid=solid.transform(scaling(node['geometry']['factors'],node['geometry']['about']))
                 owner=(drafted.get(owner) or {}).get('consumed_by')
         cache[name]=solid
         return solid
@@ -876,6 +902,9 @@ class ParametricCompiler(NativeCompiler):
     def edge_feature(self,spec):
         """Native Fillet or Chamfer on explicitly selected edges of one body."""
         doc=self.doc;name=spec['id'];seed=spec['seeds'][0];info=spec['edge_feature']
+        if info.get('pieces',1)>1 or 'size2' in info or info.get('full_round'):
+            from .shape_edges import build_edges
+            return build_edges(self,spec)
         self.stage='native_'+info['kind']
         source=self.components[seed]
         if not source['bodies'] and source.get('consumed_by'):
@@ -886,6 +915,24 @@ class ParametricCompiler(NativeCompiler):
         self.require(body is not None,'Edge feature body is missing: '+body_name)
         others=self.body_names()-{body_name}
         self.edge_selection='feature'
+        feature,edge_count=self.edge_piece(body_name,info)
+        feature.Name=name
+        result=[b for b in self.bodies() if str(com_get(b,'Name')) not in others]
+        self.require(len(result)==1 and int(com_get(result[0],'GetFaceCount'))>0,
+                     'The edge feature did not keep one solid body')
+        result[0].Name=name
+        source.update(bodies=[],face_count=0,consumed_by=name)
+        self.components[name]={'feature':name,'bodies':[name],'dependencies':[seed],
+                               'face_count':int(com_get(result[0],'GetFaceCount')),
+                               'edge_count':edge_count,'edges':info['edges'],
+                               **({'edge_selection':self.edge_selection}
+                                  if getattr(self,'edge_selection','feature')!='feature' else {})}
+        self.bind_dimensions(spec,{'size':'D1@'+name})
+
+    def edge_piece(self,body_name,info):
+        """One native fillet or chamfer of one size on one body: (feature, how many edges it takes)."""
+        doc=self.doc;body=self.a._find_body(doc,body_name)
+        self.require(body is not None,'Edge feature body is missing: '+body_name)
         if 'faces_between' in info['edges']:
             first,second=self.faces_between(body,info['edges']['faces_between'])
             self.require(bool(first) and bool(second),'No faces of '+' and '.join(info['edges']['faces_between'])+
@@ -896,6 +943,15 @@ class ParametricCompiler(NativeCompiler):
             self.require(bool(edges),'No edge matches the selector '+repr(info['edges']),'EDGES_NOT_FOUND',
                          selection=getattr(self,'edge_selection','feature'))
         feature=self.edge_size_attempt(body_name,info,info['size'],keep=True)
+        if feature is None and info['kind']=='chamfer':
+            from ..shape_edges import too_flat
+            from .shape_edges import flattest
+            found=flattest(self.select_edges(self.a._find_body(doc,body_name),info['edges']))
+            flat=too_flat(info['size'],*found) if found else None
+            if flat:
+                raise ProgramError('EDGE_FEATURE_FAILED',f'The native chamfer failed for size {info["size"]} mm: '+flat['action'],
+                    component=self.component,stage=self.stage,size_mm=info['size'],cause=flat['code'],edge_count=len(edges),
+                    edge_turns_deg=flat['edge_turns_deg'],near_mm=flat['near_mm'])
         if feature is None:
             # No partial result: a kernel refusal is an explicit failure and the edit rolls back. Say how
             # far it builds: the largest size found by halving and bisection on the same selection.
@@ -903,7 +959,8 @@ class ParametricCompiler(NativeCompiler):
             length=self.edge_lengths(edges) if edges else None
             hint=(f'it builds up to {round(largest,3)} mm on this selection' if largest is not None else
                   f'no size down to {tried[-1] if tried else info["size"]} mm builds on this selection')
-            options=('Reduce the size, narrow the edges or use a chamfer' if 'faces_between' in info['edges'] else
+            options=('Reduce the size or narrow the edges' if info['kind']=='chamfer' else
+                     'Reduce the size, narrow the edges or use a chamfer' if 'faces_between' in info['edges'] else
                      "Reduce the size, narrow the edges, use a chamfer, or for the valley between two lofts "
                      "edges={'faces_between': [A, B]}")
             raise ProgramError('EDGE_FEATURE_FAILED',
@@ -912,21 +969,14 @@ class ParametricCompiler(NativeCompiler):
                 largest_buildable_mm=round(largest,4) if largest is not None else None,tried_mm=tried,
                 edge_count=len(edges),**({'edge_length_mm':length} if length is not None else {}),
                 selection=getattr(self,'edge_selection','feature'))
-        feature.Name=name
-        result=[b for b in self.bodies() if str(com_get(b,'Name')) not in others]
-        self.require(len(result)==1 and int(com_get(result[0],'GetFaceCount'))>0,
-                     'The edge feature did not keep one solid body')
-        result[0].Name=name
-        source.update(bodies=[],face_count=0,consumed_by=name)
-        self.components[name]={'feature':name,'bodies':[name],'dependencies':[seed],
-                               'face_count':int(com_get(result[0],'GetFaceCount')),
-                               'edge_count':len(edges),'edges':info['edges'],
-                               **({'edge_selection':self.edge_selection}
-                                  if getattr(self,'edge_selection','feature')!='feature' else {})}
-        self.bind_dimensions(spec,{'size':'D1@'+name})
+        return feature,len(edges)
 
     def section_points(self,profiles):
-        """Vertices of every 3D section sketch in model metres; None when a section is a plane sketch."""
+        """Vertices of every section in model metres: known ones (loft_sections, by sketch name), else those of its 3D
+        sketch; None when a section is a plane sketch of unknown points."""
+        known=getattr(self,'loft_sections',None) or {}
+        names=[str(com_get(f,'Name',default='')) for f in profiles]
+        if known and all(n in known for n in names):return [known[n] for n in names]
         sections=[]
         for f in profiles:
             if str(com_get(f,'GetTypeName2',default=''))!='3DProfileFeature':return None
@@ -1027,8 +1077,9 @@ class ParametricCompiler(NativeCompiler):
                          'Cannot select native loft contour')
         return 'contours'
 
-    def loft(self,profiles,path=None):
-        """Native loft through closed section sketches, optionally along a centerline.
+    def loft(self,profiles,path=None,tangency=True):
+        """Native loft through closed section sketches, optionally along a centerline. tangency=False keeps a face for
+        every pair of section segments; True lets SolidWorks merge those that meet smoothly and approximate them.
 
         SW2026 resolves loft connectors in screen space: with the sections only a
         few pixels wide (a fresh part at its default zoom) the same valid input
@@ -1045,7 +1096,7 @@ class ParametricCompiler(NativeCompiler):
                 if path is not None:
                     self.require(bool(path.Select2(True,4)),'Cannot select loft centerline')
                 feature=manager.InsertProtrusionBlend2(
-                    False,True,False,1.,0,0,1.,1.,True,True,False,0.,0.,0,False,False,False,0)
+                    False,tangency,False,1.,0,0,1.,1.,True,True,False,0.,0.,0,False,False,False,0)
                 if feature is not None:return feature
                 if attempt==0:
                     logger.warning('Shape loft returned no feature for %s; fitting the view and retrying',self.component)
@@ -1254,9 +1305,12 @@ class ParametricCompiler(NativeCompiler):
         elif kind=='tube':
             self.stage='parametric_sweep'
             path_sketch=str(self.centerline(name,spec,sketches).Name)
+            from .sweep_checked import MINIMUM_TWIST
+            lines=any('segments_model' in sketch for sketch in spec['sketches'])
             result=self.a.create_sweep_feature(path_sketch=path_sketch,
                 profile_sketch=spec['sketches'][-1]['name'],profile_type='sketch',
-                body_name=name,feature_name=name,merge=False,unit='mm')
+                body_name=name,feature_name=name,merge=False,unit='mm',
+                **({'path_alignment':MINIMUM_TWIST} if lines else {}))
             self.require(result.get('success'),result.get('message','Sweep failed'))
             self.components[name]={'feature':name,'bodies':[name],
                                    'face_count':result['data']['face_count']}
@@ -1329,6 +1383,9 @@ class ParametricCompiler(NativeCompiler):
             self.combine(spec)
         elif kind in {'fillet','chamfer'}:
             self.edge_feature(spec)
+        elif kind=='pattern' and spec['pattern']['mode']=='moves':
+            from .shape_constructors import build_moved_copies
+            build_moved_copies(self,spec)
         elif kind=='pattern':
             self.pattern(spec,sketches[0])
         elif kind=='place':
@@ -1344,7 +1401,7 @@ class ParametricCompiler(NativeCompiler):
             from .shape_sheets import mirror_sheets
             mirror_sheets(self,spec)
         elif kind=='mirror':
-            self.mirror(name,{'seeds':spec['seeds'],'plane':spec['plane']})
+            self.mirror(name,{'seeds':spec['seeds'],'plane':spec['plane'],'frame':spec.get('mirror_frame')})
         else:
             raise ProgramError('UNSUPPORTED_SHAPE',f'No native recipe for {kind}',component=name,kind=kind)
         if kind=='rounded_prism' and self.sketch_dimensions.get(spec['sketches'][0]['name']):
@@ -1368,7 +1425,10 @@ class ParametricCompiler(NativeCompiler):
                 logger.warning('Shape working view component=%s status=%s', name, working_view['status'])
 
     def pattern(self,spec,sketch):
-        """Native body pattern along (row) or about (circle) the line of its sketch; the copies are the component."""
+        """Native body pattern along (row) or about (circle) the line of its sketch; the copies are the component. Part of
+        a circle (an angle between neighbours) is made the other way round when its copies stand on the wrong side."""
+        from .shape_constructors import angle_dimension,drop,turned_right
+        from .body_order import by_seeds,pattern_motions,seed_facts
         self.stage='parametric_pattern'
         doc=self.doc;name=spec['id'];info=spec['pattern']
         groups=[self.components[key]['bodies'] for key in spec['seeds']]
@@ -1378,19 +1438,40 @@ class ParametricCompiler(NativeCompiler):
         segments=list(com_get(typed(com_get(sketch,'GetSpecificFeature2'),'ISketch'),'GetSketchSegments') or [])
         lines=[s for s in segments if int(com_get(s,'GetType'))==resolve_solidworks_constant('swSketchLINE')]
         self.require(len(lines)==1,'Cannot find the pattern direction line')
-        doc.ClearSelection2(True)
-        self.require(bool(typed(lines[0],'ISketchSegment').Select4(False,create_select_data(doc,1))),
-                     'Cannot select the pattern direction')
-        for body_name in seeds:
-            body=self.a._find_body(doc,body_name)
-            self.require(body is not None and bool(typed(body,'IBody2').Select2(True,create_select_data(doc,256))),
-                         'Cannot select a pattern seed body')
         manager=typed(doc.FeatureManager,'IFeatureManager')
+        angle=info.get('angle')
+
+        def select():
+            doc.ClearSelection2(True)
+            self.require(bool(typed(lines[0],'ISketchSegment').Select4(False,create_select_data(doc,1))),
+                         'Cannot select the pattern direction')
+            for body_name in seeds:
+                body=self.a._find_body(doc,body_name)
+                self.require(body is not None and bool(typed(body,'IBody2').Select2(True,create_select_data(doc,256))),
+                             'Cannot select a pattern seed body')
+
+        select()
         if info['mode']=='row':
             feature=manager.FeatureLinearPattern5(
                 info['count'],info['spacing']*.001,1,0.,False,False,"","",
                 False,False,              # GeometryPattern, VaryInstance
                 False,False,False,False,False,False,False,False,0.,0.,False,False)
+        elif angle is not None:
+            for flip in (angle<0,angle>0):
+                feature=manager.FeatureCircularPattern5(
+                    info['count'],math.radians(abs(angle)),flip,"",
+                    False,False,              # GeometryPattern, EqualSpacing: the angle is that between neighbours
+                    False,False,False,False,1,0.,"",False)
+                self.require(feature is not None,'Native body pattern failed')
+                made=[b for b in self.bodies() if str(com_get(b,'Name')) not in before]
+                if turned_right([self.a._find_body(doc,body) for body in seeds],made,angle,info['center'],
+                                info['direction'],info['count']):
+                    break
+                drop(self,feature,before)
+                feature=None
+                select()
+            self.require(feature is not None,'The copies of the pattern do not stand where the angle puts them',
+                         'PATTERN_ANGLE_UNRESOLVED')
         else:
             feature=manager.FeatureCircularPattern5(
                 info['count'],2*math.pi,False,"",
@@ -1401,6 +1482,7 @@ class ParametricCompiler(NativeCompiler):
         feature.Name=name
         new=[b for b in self.bodies() if str(com_get(b,'Name')) not in before]
         self.require(len(new)==expected,f'Expected {expected} pattern bodies, found {len(new)}')
+        if expected>1:new=by_seeds(seed_facts([self.a._find_body(doc,body) for body in seeds]),new,pattern_motions(info))
         names=[]
         for i,body in enumerate(new):
             self.require(int(com_get(body,'GetFaceCount'))>0,'The pattern created an empty body')
@@ -1411,6 +1493,8 @@ class ParametricCompiler(NativeCompiler):
         doc.ClearSelection2(True)
         if info['mode']=='row':
             self.bind_dimensions(spec,{'spacing':'D3@'+name})
+        elif angle is not None:
+            self.bind_dimensions(spec,{'angle':angle_dimension(self,feature,abs(angle))})
 
     def centerline(self,name,spec,sketches):
         paths=[f for s,f in zip(spec['sketches'],sketches) if s.get('role')=='path']
@@ -1418,9 +1502,15 @@ class ParametricCompiler(NativeCompiler):
         self.doc.ClearSelection2(True)
         for i,f in enumerate(paths):
             self.require(bool(f.Select2(i>0,1)),'Cannot select composite path segment')
-        self.require(bool(com_get(self.doc,'InsertCompositeCurve')),'Cannot create composite path')
-        composite=self.last_feature()
-        self.require(com_get(composite,'GetTypeName2')=='CompositeCurve','Cannot create composite path')
+        made=bool(com_get(self.doc,'InsertCompositeCurve'))
+        composite=self.last_feature() if made else None
+        if composite is None or com_get(composite,'GetTypeName2')!='CompositeCurve':
+            from .native_refusals import joint_gaps
+            gap=joint_gaps(paths)
+            where=(f": the widest joint is {gap['gap_mm']:g} mm, between {' and '.join(gap['between'])} at "
+                   f"{tuple(gap['at_mm'])}" if gap else '')
+            raise ProgramError('COMPOSITE_PATH_FAILED',f'SolidWorks joins the {len(paths)} pieces of the path of {name} '
+                               f'to no curve{where}',component=name,stage=self.stage,pieces=len(paths),**gap)
         composite.Name=name+'_Path';self.support.append(str(composite.Name))
         self.doc.ClearSelection2(True)
         return composite
@@ -1442,11 +1532,19 @@ class ParametricCompiler(NativeCompiler):
         self.require(len(names)==len(set(names)),'Boolean input bodies overlap in scope')
         before=self.body_names();untouched=before-set(names)
         operation=spec['operation'];doc.ClearSelection2(True)
-        if operation=='difference':self.require(len(groups[0])==1,'Difference requires one target body')
+        # Booleans one Combine feature does not make are built in steps.
+        from .boolean_steps import diagnose, in_steps, needs_steps, one_by_one, refusal_text
+        targets=int(spec.get('targets') or 1)
+        if needs_steps(operation,groups,spec['expected_bodies'],targets):
+            made,how=in_steps(self,spec,groups,targets)
+            return self.boolean_result(spec,made,{'operation':operation,'input_order':list(names),
+                'input_components':list(seeds),'component_body_counts':dict(zip(seeds,map(len,groups))),
+                'native_feature_result':'created',**how})
         def select(order):
             doc.ClearSelection2(True)
+            live={str(com_get(b,'Name')):b for b in self.bodies()}
             for i,body_name in enumerate(order):
-                body=self.a._find_body(doc,body_name)
+                body=live.get(body_name) or self.a._find_body(doc,body_name)
                 self.require(body is not None,'Boolean input body is missing: '+body_name)
                 mark=1 if operation=='difference' and i==0 else 2
                 self.require(bool(typed(body,'IBody2').Select2(i>0,create_select_data(doc,mark))),
@@ -1511,20 +1609,38 @@ class ParametricCompiler(NativeCompiler):
                 select(plan['resolved_order'])
                 diagnostics['retry_count']=1
                 feature=attempt()
-        self.require(feature is not None,'Native Boolean failed; inspect input order and connectivity evidence',
-                     'NATIVE_BOOLEAN_DISCONNECTED' if diagnostics.get('connectivity')=='DISCONNECTED'
-                     else 'NATIVE_BOOLEAN_FAILED',**diagnostics)
+        if feature is None:
+            doc.ClearSelection2(True)
+            finding=diagnose(self,operation,names)
+            if finding.pop('one_by_one',False) and len(names)>2:
+                # Every cutter passes after the others on copies: one Combine per cutter does what one for all did not.
+                made,how=one_by_one(self,spec,names)
+                return self.boolean_result(spec,made,{**diagnostics,**how,'native_feature_result':'created'})
+            diagnostics.update(finding)
+            raise ProgramError('NATIVE_BOOLEAN_DISCONNECTED' if diagnostics.get('connectivity')=='DISCONNECTED'
+                               else 'NATIVE_BOOLEAN_FAILED',refusal_text(finding),component=name,stage=self.stage,
+                               **diagnostics)
         diagnostics['native_feature_result']='created'
-        feature.Name=name
         bodies=self.bodies()
         self.require(untouched.issubset({str(com_get(b,'Name')) for b in bodies}),
                      'Boolean modified a body outside the explicit scope')
-        result=[b for b in bodies if str(com_get(b,'Name')) not in untouched]
+        left=[b for b in bodies if str(com_get(b,'Name')) not in untouched]
+        feature.Name=name
+        self.boolean_result(spec,[str(com_get(b,'Name')) for b in left],diagnostics,left)
+
+    def boolean_result(self,spec,made,diagnostics,bodies=None):
+        """The bodies a Boolean left become its component: named after it, its inputs consumed."""
+        name=spec['id'];operation=spec['operation'];seeds=spec['seeds']
+        result=bodies if bodies is not None else [self.a._find_body(self.doc,body) for body in made]
+        self.require(all(body is not None for body in result),'Cannot find the bodies the Boolean left')
+        from .boolean_crumbs import delete,without
+        result,crumbs=without(result,spec['expected_bodies'],diagnostics)
         self.require(len(result)==spec['expected_bodies'],
                      f"Boolean result body count differs from expected_bodies: expected {spec['expected_bodies']}, got {len(result)}",
                      expected_bodies=spec['expected_bodies'], actual_bodies=len(result), operation=operation)
         outputs=[]
-        for i,body in enumerate(result):
+        from .body_order import by_place
+        for i,body in enumerate(by_place(result)):
             self.require(int(com_get(body,'GetFaceCount'))>0,'Boolean created an empty body')
             body.Name=name if len(result)==1 else f'{name}_{i+1}'
             outputs.append(str(com_get(body,'Name')))
@@ -1535,7 +1651,8 @@ class ParametricCompiler(NativeCompiler):
         self.components[name]={'feature':name,'bodies':outputs,
                                'face_count':sum(int(com_get(b,'GetFaceCount')) for b in result),
                                'dependencies':seeds,'operation':operation,'boolean_diagnostics':diagnostics}
-        doc.ClearSelection2(True)
+        if crumbs:delete(self,name,crumbs)
+        self.doc.ClearSelection2(True)
 
     def compile(self,program,timer=None):
         logger.info('Shape stage=parameters')
@@ -1545,6 +1662,7 @@ class ParametricCompiler(NativeCompiler):
         self.program=program        # The draft resolves face ownership after Booleans (between).
         if self.progress_phase is None and timer is not None:
             self.progress_phase=getattr(timer,'_name',None)
+        self.base_names=set(feature_inventory(self.a,self.doc))
         for index in range(len(specs)): self.build_counted(specs,index,len(specs))
         return self.finish(program,specs,timer=timer)
 
@@ -1565,7 +1683,10 @@ class ParametricCompiler(NativeCompiler):
         phase(timer,'validation')
         from .shape_placement import settle_placements
         settle_placements(self.doc,self.placement_features)
-        validate_feature_health(self.a,self.doc,list(self.components)+self.support)
+        # Errors, types and what is shown come from one walk of the tree.
+        from .tree_state import TreeState
+        state=TreeState(self.a,self.doc)
+        state.health(list(self.components)+list(self.feature_refs)+self.support)
         from .shape_anchor import validate_anchors
         validate_anchors(self.a,self.doc,self.components)
         if any(item.get('sheets') for item in self.components.values()):
@@ -1573,24 +1694,25 @@ class ParametricCompiler(NativeCompiler):
             from .shape_sheets import hide_sheets
             hidden=hide_sheets(self.doc)
             if hidden:logger.info('Shape surfaces hidden: %s',', '.join(hidden))
-        for name in self.support:
-            f=self.a._find_feature(self.doc,name)
-            if f is not None:
-                self.doc.ClearSelection2(True)
-                if f.Select2(False,0):
-                    kind=com_get(f,'GetTypeName2')
-                    com_get(self.doc,'BlankRefGeom' if kind in {'RefPlane','RefAxis','RefPoint','CompositeCurve','RefCurve',
-                                                               'CoordSys'} else 'BlankSketch')
-        self.doc.ClearSelection2(True)
+        state.hide(self.support)
+        return self.native_record(specs,state.types)
+
+    def native_record(self,specs,inventory):
+        """The native map of the built components for the part record."""
         return {'components':self.components,'support_features':self.support,
                 'parameter_bindings':self.bindings,'curves':self.curves,
                 'dimension_equations':self.dimension_equations,'feature_refs':self.feature_refs,
                 'scale_features':self.scale_features,
                 'placement_features':self.placement_features,
-                'ownership':self.ownership,'feature_inventory':feature_inventory(self.a,self.doc),
+                'ownership':self.ownership,'feature_inventory':inventory,
                 'recipe_topology':topology(specs),'compiler_version':3,
                 'native_parameter_bindings':True,'in_place_edit':True,
                 'status':'NATIVE_GEOMETRY_CREATED'}
+
+
+def dimension_names(target):
+    """The native dimensions of one role: one name, or a list where a component has a feature per body."""
+    return target if isinstance(target,(list,tuple)) else [target]
 
 
 def comparable_topology(entry):
@@ -1654,6 +1776,14 @@ def update_native(automation,doc,record,program,*,validate=True,timer=None,rebui
     touched=[old for old in native['curves'] if scope is None or old['sketch'] in scope or
              old['xyz']!=retained_native_curve(curves[(old['sketch'],old['index'])],old)['xyz'] or
              old['range']!=retained_native_curve(curves[(old['sketch'],old['index'])],old)['range']]
+    from . import plain_lines
+    from .. import plain_outlines
+    lines=plain_outlines.whole(native['curves'],touched)
+    touched=[old for old in touched if not plain_outlines.is_line(old)]
+    for sketch,members in plain_outlines.by_sketch(lines).items():
+        if plain_lines.changed(automation,doc,sketch,members):
+            raise ProgramError('NATIVE_MAPPING_STALE','A native outline was modified outside the embedded program: '+sketch)
+    outlines=plain_outlines.planned_moves(lines,curves)
     objects=[restore(doc,c['persistent_id']) for c in touched]
     for old,obj in zip(touched,objects):
         actual=typed(obj,'ISketchSpline').GetEquationParameters2()
@@ -1687,6 +1817,10 @@ def update_native(automation,doc,record,program,*,validate=True,timer=None,rebui
             xyz[0],xyz[1],xyz[2] if old['mode']=='3d' else '',*new['range'],False,0,0,0,True,True)
         if not ok: raise ProgramError('NATIVE_EDIT_FAILED','Cannot update curve in '+old['sketch'])
         old.update(new);updates+=1;rewritten.append(old)
+    for sketch,(sketch_mode,moved_corners,members,new) in outlines.items():
+        plain_lines.move_corners(automation,doc,sketch,sketch_mode,moved_corners)
+        for old,planned in zip(members,new):old.update(planned)
+        updates+=len(members);rewritten+=members
     for spec in specs:
         if spec['kind']=='place':written+=update_placement_equations(eq,native,spec)
         if spec['kind']=='anchored_extrude' and 'circle' in spec['anchor']:
@@ -1703,7 +1837,7 @@ def update_native(automation,doc,record,program,*,validate=True,timer=None,rebui
         # Named native dimensions of the newer recipes: slot, circle, cylinder length, fillet size.
         targets=native['components'][spec['id']].get('native_dimensions',{})
         for role,expression in spec.get('dimensions',{}).items():
-            written+=set_dimension_equation(eq,native,targets[role],expression)
+            for target in dimension_names(targets[role]):written+=set_dimension_equation(eq,native,target,expression)
         if spec['kind']=='ellipsoid' and not spec.get('guided_ellipsoid'):
             old=native['scale_features'][spec['id']]
             if old['scale_z']!=spec['scale_z']:
@@ -1781,7 +1915,7 @@ def update_native(automation,doc,record,program,*,validate=True,timer=None,rebui
             # H-06: a reconcile passes the preserved components only; whether the part has Booleans (whose results
             # own the faces of their inputs) is a fact of the whole program (has_booleans from the caller).
             booleans=has_booleans if has_booleans is not None else any(
-                c['kind'] in {'combine','surface_patch','place'} or c.get('native_profile')
+                c['kind'] in {'combine','surface_patch','place','scale'} or c.get('native_profile')
                 or c.get('internal_boolean') or (c['kind']=='extrude' and c.get('operation')!='new')
                 for c in native['components'].values())
             if not booleans and com_get(feature,'GetTypeName2') not in {'MoveCopyBody','Scale'} and feature_face_count(feature)==0:
@@ -1789,7 +1923,10 @@ def update_native(automation,doc,record,program,*,validate=True,timer=None,rebui
         expected=sum(len(v['bodies']) for v in native['components'].values())
         found=automation._get_solid_bodies(doc)
         if validate and len(found)!=expected:
-            raise ProgramError('NATIVE_REBUILD_FAILED','Body count changed during definition edit')
+            from .boolean_crumbs import unexpected
+            text,facts=unexpected(found,{n for c in native['components'].values() for n in c['bodies']})
+            raise ProgramError('NATIVE_REBUILD_FAILED','Body count changed during definition edit'+text,
+                               expected_bodies=expected,actual_bodies=len(found),**facts)
         if validate and {str(com_get(b,'Name')) for b in found}!={n for c in native['components'].values() for n in c['bodies']}:
             raise ProgramError('NATIVE_REBUILD_FAILED','Body ownership changed during definition edit')
         return found

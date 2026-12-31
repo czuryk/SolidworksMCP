@@ -311,6 +311,20 @@ def placement_steps(name, geometry, values, globals_map):
 
 
 def plan_recipes(program, dimensions):
+    """The native recipe of every component. What is refused here is resolved by changing the program, as in run_program:
+    fix is 'code', and a component the refusal names brings its line."""
+    try:
+        return _plan_recipes(program, dimensions)
+    except ProgramError as exc:
+        exc.fix = 'code'
+        for key, table in (('line', 'component_lines'), ('call_line', 'component_call_lines')):
+            line = (program.get(table) or {}).get(exc.details.get('component'))
+            if line:
+                exc.details.setdefault(key, line)
+        raise
+
+
+def _plan_recipes(program, dimensions):
     """Topology keys distinguish supported definition edits from reconstruction."""
     if program.get('evaluated_parameters'):
         raise ProgramError('NATIVE_PARAMETER_ESCAPE',
@@ -357,6 +371,7 @@ def plan_recipes(program, dimensions):
         driven = {}       # Named native driving dimensions: role -> expression.
         edge_feature = None
         pattern = None
+        mirror_frame = None
         spans = None
         panel = None
         loft_auto = False      # spans='auto': split the smooth loft where the native one fails.
@@ -522,6 +537,22 @@ def plan_recipes(program, dimensions):
                 circle=[g['radius']*cos(T),g['radius']*sin(T),scalar(0)]
                 sketch('_Section',[(circle,0.,math.pi),(circle,math.pi,2*math.pi)],mode='normal')
                 sketches[-1].update(path=name+'_Path1',origin=helix_point(h,0.))
+        elif kind=='tube' and g.get('recipe')=='pipe_lines_v2':
+            # Real lines and arcs in one 3D sketch and a true circle swept along them:
+            # cylinders and tori instead of splines (a part with two spline channels grew from 1.2 to 23.6 MB). The path
+            # holds the numbers of these values, so another path is another topology.
+            import hashlib
+            from .shape_pipe import arc_point, pipe_segments
+            numeric=[resolve(p,values) for p in g['points']]
+            pieces=[{'kind':'line','points':[list(s[1]),list(s[2])]} if s[0]=='line' else
+                    {'kind':'arc','points':[arc_point(s,share*s[5]) for share in (0.,.5,1.)]}
+                    for s in pipe_segments(numeric,float(resolve([g['bend_radius']],values)[0]))]
+            stamp=hashlib.sha1(repr([[round(v,6) for v in p] for s in pieces for p in s['points']]).encode()).hexdigest()
+            variant.append('pipe_lines_v2_'+stamp[:12])
+            sketch('_Path1',[])
+            sketches[-1].update(role='path',segments_model=pieces)
+            sketch('_Section',[([g['radius']*T,scalar(0),scalar(0)],0.,1.)],mode='normal')
+            sketches[-1].update(path=name+'_Path1',origin=numeric[0],circle_through_tip=True)
         elif kind=='tube' and g.get('bend_radius') is not None and len(g['points'])>2:
             # A pipe: lines and circular arcs (numeric at these values),
             # one composite path and one circle swept along it.
@@ -824,24 +855,50 @@ def plan_recipes(program, dimensions):
         elif kind=='place':
             transform=placement_steps(name,g,values,globals_map)
         elif kind in {'fillet','chamfer'}:
-            edge_feature={'kind':kind,'size':resolve(g['size'],values),'edges':g['edges']}
-            driven['size']=emit_dimension(g['size'],globals_map)
-            variant.append(kind+':'+repr(sorted(g['edges'].items())))
+            from .shape_edges import variant_of
+            pieces=next((n['geometry'].get('pieces') for n in program.get('nodes') or [] if n['id']==name),None)
+            sizes=[resolve(g[key],values) for key in ('size','size2') if key in g]
+            edge_feature={'kind':kind,**dict(zip(('size','size2'),sizes)),'edges':g['edges'],
+                          **{key:value for key,value in (('along',g.get('along')),('full_round',g.get('full_round')),
+                                                         ('pieces',pieces)) if value}}
+            if len(sizes)==1 or kind=='chamfer':
+                driven.update({key:emit_dimension(g[key],globals_map) for key in ('size','size2') if key in g})
+            variant.extend(variant_of(kind,{**g,'pieces':pieces},sizes))
         elif kind=='pattern':
             # The direction (or axis) is a native line tied to the ends of an equation curve:
             # it follows the parameters by relation. A row adds one spacing dimension.
-            if 'step' in g:
+            if g.get('moves') is not None:
+                # Copies along a curve or beside the original: a Move/Copy each, built from the numbers.
+                pattern={'mode':'moves','count':g['count'],'moves':resolve(g['moves'],values)}
+                variant.append('moves:'+digest_of(pattern['moves']))
+            elif 'step' in g:
                 sketch('_Step',[line([scalar(0)]*3,g['step'])])
                 driven['spacing']=emit_length(g['step'],values,globals_map)
-                pattern={'mode':'row','count':g['count'],
-                         'spacing':math.sqrt(sum(v*v for v in resolve(g['step'],values)))}
+                step=resolve(g['step'],values)
+                pattern={'mode':'row','count':g['count'],'spacing':math.sqrt(sum(v*v for v in step)),'step':step}
                 variant.append(f"row:{g['count']}")
             else:
-                tip=[scalar(10) if k==g['axis'] else scalar(0) for k in AXES]
+                if g.get('direction') is not None:
+                    way=resolve(g['direction'],values)
+                    longer=10./math.sqrt(sum(v*v for v in way))
+                    tip=[v*longer for v in g['direction']]
+                else:
+                    tip=[scalar(10) if k==g['axis'] else scalar(0) for k in AXES]
                 sketch('_Axis',[line(g['center'],add(g['center'],tip))])
-                pattern={'mode':'circle','count':g['count']}
-                variant.append(f"circle:{g['axis']}:{g['count']}")
-            sketches[-1]['chord']=True
+                pattern={'mode':'circle','count':g['count'],'center':resolve(g['center'],values),
+                         'direction':resolve(tip,values)}
+                variant.append(f"circle:{g.get('axis') or 'free'}:{g['count']}")
+                if g.get('angle') is not None:
+                    # Part of a circle: the angle between neighbours, either way round.
+                    pattern['angle']=resolve(g['angle'],values)
+                    sign=1 if pattern['angle']>0 else -1
+                    driven['angle']=emit_dimension(g['angle']*sign,globals_map)+' * 1deg'
+                    variant.append('part:'+('+' if sign>0 else '-'))
+            if sketches:sketches[-1]['chord']=True
+        elif kind=='mirror' and g.get('frame') is not None:
+            # A plane of the program: the image has a plane of its own at the same place.
+            mirror_frame=resolve(g['frame'],values)
+            variant.append('plane:'+digest_of(mirror_frame))
         elif kind not in {'mirror','combine'}:
             raise ProgramError('UNSUPPORTED_SHAPE',kind)
         specs.append({'id':name,'kind':kind,'sketches':sketches,'placement':placement,
@@ -856,6 +913,7 @@ def plan_recipes(program, dimensions):
                       **({'transform':transform,'consumes':g['seeds']} if transform is not None else {}),
                       **({'edge_feature':edge_feature,'consumes':g['seeds']} if edge_feature is not None else {}),
                       **({'pattern':pattern} if pattern is not None else {}),
+                      **({'mirror_frame':mirror_frame} if mirror_frame is not None else {}),
                       **({'panel':panel} if panel is not None else {}),
                       **({'variant':'|'.join(variant)} if variant else {}),
                       **({'dimensions':driven} if driven else {}),
@@ -863,7 +921,8 @@ def plan_recipes(program, dimensions):
                       **({'spans_auto':True} if loft_auto else {}),
                       **({'loft_stations':loft_stations} if loft_stations is not None else {}),
                       **({'loft_vertex0':loft_vertex0} if loft_vertex0 else {}),
-                      **({'operation':g['operation'],'expected_bodies':g['expected_bodies']} if kind=='combine' else {})})
+                      **({'operation':g['operation'],'expected_bodies':g['expected_bodies'],
+                          **({'targets':g['targets']} if g.get('targets') else {})} if kind=='combine' else {})})
     native_names=list(dict.fromkeys(value.split('@')[-1] for value in dimensions.values()))
     for node in specs:
         native_names.append(node['id'])
@@ -880,6 +939,10 @@ def plan_recipes(program, dimensions):
             native_names.append(node['id']+'_Points')
         if node['kind']=='port':
             native_names.extend(node['id']+suffix for suffix in PORT_SUFFIXES)
+        native_names.extend(constructed_names(node))
+        if node['kind'] in {'boundary_surface','loft_surface'}:
+            rails=(node.get('freeform') or {}).get('rails') or []
+            native_names.extend(f"{node['id']}_{part}{i+1}" for part in ('Rail','Side') for i in range(len(rails)))
         if node['placement'] or (node['kind']=='ellipsoid' and not node.get('guided_ellipsoid')):
             native_names.append(node['id']+'_Volume')
         if node.get('guided_ellipsoid'):
@@ -897,8 +960,51 @@ def plan_recipes(program, dimensions):
                     raise ProgramError('NATIVE_EXPRESSION_LIMIT',
                         'Native curve expressions must be at most 2000 characters after simplification',component=node['id'])
     if len({name.casefold() for name in native_names})!=len(native_names):
-        raise ProgramError('NATIVE_NAME_COLLISION','Component names collide with generated native support names')
+        first,twice={},[]
+        for name in native_names:
+            other=first.setdefault(name.casefold(),name)
+            if other is not name:twice.append(f'{other} and {name}' if other!=name else name)
+        raise ProgramError('NATIVE_NAME_COLLISION','Two features of the part would have one name in SolidWorks, which does '
+                           'not tell capitals from small letters: '+', '.join(twice[:4])+'. Component names, ports '
+                           '(<port>, <port>_Axis, <port>_Plane) and the sketches of a component share one list',
+                           names=twice[:8])
     return specs
+
+
+def digest_of(value):
+    """A short digest of numbers a native feature is built from, for the variant of a spec."""
+    import hashlib
+    import json
+    from .shape_freeform import rounded
+    return hashlib.sha256(json.dumps(rounded(value, 8)).encode()).hexdigest()[:20]
+
+
+def constructed_names(spec):
+    """The native features beside the one called <component> of the constructors of automation.shape_constructors:
+    they share the name list of the part."""
+    name,kind,plan=spec['id'],spec['kind'],spec.get('freeform') or {}
+    if kind=='pattern' and spec['pattern']['mode']=='moves':
+        from .shape_motions import copy_features
+        return [row['feature'] for row in copy_features(name,spec['pattern']['moves']) if row['feature']!=name]
+    if spec.get('mirror_frame') is not None:
+        return [name+'_Plane',name+'_Plane_Points']
+    if spec.get('edge_feature'):
+        from .shape_edges import piece_names
+        return piece_names(name,spec['edge_feature'].get('pieces'))
+    if kind=='revolve_outline':
+        return [name+'_Axis',name+'_AxisLine']
+    if kind=='scale':
+        return [name+'_Scaled']
+    if kind=='sweep' and plan.get('host'):
+        return [name+'_Path']
+    if kind=='extrude' and plan.get('slant'):
+        return [name+'_Direction']
+    if kind=='cut_with_surface' and plan.get('removes_sheet'):
+        return [name+'_SheetRemoved']
+    if kind=='planar_surface' and plan.get('levels'):
+        count=len(plan['levels'])
+        return [f'{name}_Level{n}' for n in range(1,count+1)]+[f'{name}_Area{n}' for n in range(1,count)]
+    return []
 
 
 def upstream_digest(resolved, hosts):
@@ -930,5 +1036,6 @@ def topology(specs):
                  for k in s['transform']]} if s['kind']=='place' else {}),
         **({'surface_direction':(s['surface']['reverse'],s['surface']['inward'],s['surface']['offset']>0)} if s['kind']=='surface_patch' else {}),
         **({'freeform':freeform_key(s['kind'],s['freeform'])} if s.get('freeform') is not None else {}),
-        **({'operation':s['operation'],'expected_bodies':s['expected_bodies']} if s['kind']=='combine' else {})}
+        **({'operation':s['operation'],'expected_bodies':s['expected_bodies'],
+            **({'targets':s['targets']} if s.get('targets') else {})} if s['kind']=='combine' else {})}
         for s in specs]

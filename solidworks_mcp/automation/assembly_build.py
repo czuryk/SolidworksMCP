@@ -125,7 +125,8 @@ def dirty_reason(automation, doc, path):
     if facts:
         return 'manual_changes', facts
     if unsaved:
-        return 'unsaved_parts', {'unsaved_components': unsaved}
+        files = sorted({str(current[native][0]) for native in unsaved if current[native][0]})
+        return 'unsaved_parts', {'unsaved_components': unsaved, **({'unsaved_documents': files} if files else {})}
     return 'referenced_parts_rebuilt', {}
 
 
@@ -164,17 +165,24 @@ def _mate_spec(mate, names):
         return {'kind': 'width', 'a': [side(mate['a']), side(mate['a2'])], 'b': [side(mate['b']), side(mate['b2'])],
                 'name': mate['name']}
     return {'kind': mate['kind'], 'a': side(mate['a']), 'b': side(mate['b']), 'value': mate.get('value'),
-            'align': mate.get('align'), 'name': mate['name'], 'min': mate.get('min'), 'max': mate.get('max')}
+            'align': mate.get('align'), 'name': mate['name'], 'min': mate.get('min'), 'max': mate.get('max'),
+            **({'reverse': mate['reverse']} if 'reverse' in mate else {})}
 
 
 def _make_mates(automation, doc, program, names, wanted, made, history=None):
-    """Make the mates of the program named in wanted (program order), each guarded by every mate made before it;
-    MATE_FAILED (the failing mate deleted again) names the mate, its cause and the error SolidWorks gave."""
+    """Make the mates of the program named in wanted (program order), all in one go with one rebuild or, when they do
+    not all hold then, one by one, each guarded by every mate made before it; MATE_FAILED (the failing mate deleted
+    again) names the mate, its cause and the error SolidWorks gave."""
     from .assembly_mates import create_mate
+    from .mates_together import create_mates
     cache = {}
-    for mate in program.get('mates') or []:
-        if mate['name'] not in wanted:
-            continue
+    asked = [mate for mate in program.get('mates') or [] if mate['name'] in wanted]
+    together = create_mates(automation, doc, [_mate_spec(mate, names) for mate in asked], guard=list(made.values()),
+                            cache=cache)
+    if together is not None:
+        made.update({mate['name']: entry for mate, entry in zip(asked, together)})
+        return made
+    for mate in asked:
         answer = create_mate(automation, doc, _mate_spec(mate, names), guard=list(made.values()), cache=cache)
         if not answer.get('ok'):
             answer.pop('made', None)
@@ -376,9 +384,10 @@ def keep_part_meshes(automation, doc, limit=64):
 
 
 def _finish(automation, doc, path, code, program, names, status, started, extra=None, previous=None, made=None,
-            clock=None, baseline=None, budget_sec=None):
+            clock=None, baseline=None, budget_sec=None, last=None):
     """Save, measure the checks and the mates, write the record. baseline: the check results of the last run (an
-    edit), compared with this run's (answer baseline)."""
+    edit), compared with this run's (answer baseline); last: the record of that run, whose results stand for the
+    components that have not changed (check_reuse)."""
     from .assembly_reading import assembly_revision
     from .assembly_program import check_label, pocket_answers, unmeasured_of
     from .build_assembly import split_unmeasured, unmeasured_components
@@ -395,17 +404,23 @@ def _finish(automation, doc, path, code, program, names, status, started, extra=
     masters = {names[program['master']]} if program.get('master') in names else set()
     from .assembly_program import program_meshes
     unmeasured = unmeasured_components(automation, doc, expected_empty=masters, meshes=program_meshes(program, names))
+    kept = {}
     if held:
-        checks = native_checks(automation, doc, program, names, unmeasured, budget_sec)
+        checks = native_checks(automation, doc, program, names, unmeasured, budget_sec, previous=last, state=kept)
     else:
         checks = [{**check, 'passed': False, 'skipped': True, 'reason': 'mates_not_held'}
                   for check in program['checks']]
     clock.lap('checks')
     revision = assembly_revision(automation, doc)
     keep_part_meshes(automation, doc)
+    from .subassembly_draft import keep_subassemblies
+    keep_subassemblies(automation, doc)
     record = _record(code, program, names, revision, previous, made, _placed(doc, program, names), checks)
+    record.update(_observed(automation, doc, path))
     # H-02: dirty_reason compares the feature count of the saved assembly with this one.
     record['feature_count'] = int(com_get(doc, 'GetFeatureCount', default=0) or 0)
+    if kept:
+        record['check_state'] = kept
     write_assembly_record(path, record)
     if not held:
         failing = [item for item in mates['items'] if not item['holds']]
@@ -423,12 +438,14 @@ def _finish(automation, doc, path, code, program, names, status, started, extra=
     clock.lap('record')
     compared = compare_checks(baseline, checks) if baseline is not None else None
     inverse = {value: key for key, value in names.items()}
-    # H-07: what the budget of the checks left out.
-    cut = [check_label(item) for item in checks if item.get('reason') == 'BUDGET']
+    # H-07: what the budget of the checks (or cancel_operation) left out.
+    cut = [check_label(item) for item in checks if item.get('reason') in ('BUDGET', 'CANCELLED')]
     # H-04 p. 4: free components that stand away from their start pose (placed there by mates, or drifted).
     drift = _drift(doc, program, names)
     return {'status': status, 'kind': 'assembly', 'document': str(path), 'revision': revision,
-            **({'checks_partial': True, 'not_checked': cut} if cut else {}),
+            **({'checks_partial': True, 'not_checked': cut,
+                'checks_stopped_by': next(item['reason'] for item in checks if item.get('reason') in
+                                          ('BUDGET', 'CANCELLED'))} if cut else {}),
             **({'placement_drift': drift} if drift else {}),
             'name': program['name'], 'components': components, 'checks': checks,
             **({'mates': mates} if mates else {}), 'checks_passed': passed,
@@ -441,6 +458,19 @@ def _finish(automation, doc, path, code, program, names, status, started, extra=
                if program.get('parameters') else {}),
             'record': str(sidecar(path)), 'elapsed_ms': round((time.monotonic() - started) * 1000),
             'timing_ms': clock.laps}
+
+
+def _observed(automation, doc, path):
+    """What the record keeps to recognise this state later: the revision with the state behind it and
+    the bytes of the saved file."""
+    from .assembly_identity import observed_entry
+    from .assembly_reading import assembly_state, file_fingerprint
+    try:
+        fingerprint = file_fingerprint(str(path))
+        return {'observed': observed_entry(str(path), assembly_state(automation, doc)),
+                **({'native_file_sha256': fingerprint} if isinstance(fingerprint, str) else {})}
+    except Exception:
+        return {}
 
 
 def _discard(automation, doc, path):
@@ -460,8 +490,10 @@ def _build_parts(automation, program):
     """AS6: build the part programs whose files do not exist yet, before the assembly (PART_EXISTS before any change
     for a file that holds another program); a failure removes the parts built so far. Answers (reports, built)."""
     from .assembly_parts import build_part, discard_parts, no_restart, refuse_conflicts
+    from .part_plans import refuse_unbuildable
     actions = part_actions(program, None, 'create')
     refuse_conflicts(actions)
+    refuse_unbuildable(program, actions)
     by_component = {part['component']: part for part in program.get('parts') or []}
     reports, built = [], []
     try:
@@ -480,12 +512,27 @@ def _build_parts(automation, program):
     return reports, built
 
 
-def _create(automation, code, program, output_path, started, budget_sec=None):
+def begins(automation, phase):
+    """The native work of a mutation starts here: a failure from now on says so in its answer (native_mutation_started),
+    and its identical repeat is not run again by itself (request_execution.may_run_again)."""
+    execution = getattr(automation, '_assembly_execution', None)
+    if isinstance(execution, dict):
+        execution.update(native_mutation_started=True, phase=phase)
+
+
+def _create(automation, code, program, output_path, started, budget_sec=None, replace=False):
     if not isinstance(output_path, str) or not Path(output_path).is_absolute() or \
             Path(output_path).suffix.lower() != '.sldasm':
         raise ProgramError('INVALID_PATH', 'output_path is an absolute new .SLDASM path')
     if Path(output_path).exists():
-        raise ProgramError('OUTPUT_EXISTS', 'create makes a new assembly: the file exists', path=output_path)
+        if not replace:
+            raise ProgramError('OUTPUT_EXISTS', 'create makes a new assembly: the file exists (replace=true rebuilds '
+                               'an assembly a program made, keeping it for revert)', path=output_path)
+        from .assembly_replace import replace_assembly
+        return replace_assembly(automation, code, program, output_path, started, _Clock(), budget_sec)
+    from .same_name import program_files, refuse_taken
+    refuse_taken(automation, program_files(program), 'the new assembly')
+    begins(automation, 'create')
     Path(output_path).parent.mkdir(parents=True, exist_ok=True)
     clock = _Clock()
     parts, built = _build_parts(automation, program) if program.get('parts') else ([], [])
@@ -501,6 +548,15 @@ def _create(automation, code, program, output_path, started, budget_sec=None):
             if isinstance(exc, ProgramError):
                 exc.details['discarded_parts'] = removed
         raise
+
+
+def _require_added(added, words, **details):
+    """The error of components that did not go in; a file of the same name from another folder has a code of its own."""
+    if added.get('ok'):
+        return
+    named = added.get('reason') in ('DOCUMENT_NAME_TAKEN', 'COMPONENT_OTHER_FILE')
+    raise ProgramError(added['reason'] if named else 'ASSEMBLY_FAILED', added['message'] if named else words,
+                       **{key: added[key] for key in ('documents', 'close') if added.get(key)}, answer=added, **details)
 
 
 def _create_assembly(automation, code, program, output_path, started, clock, parts, budget_sec=None):
@@ -519,11 +575,12 @@ def _create_assembly(automation, code, program, output_path, started, clock, par
         # of the time (probe p25) and every read of the checks a millisecond instead of tenths of a second.
         with read_scope(automation), build_scope(doc):
             added = add_components(_items(program, {item['name'] for item in program['components']}), doc=doc)
-            if not added.get('ok'):
-                raise ProgramError('ASSEMBLY_FAILED', 'The components were not placed', answer=added)
+            _require_added(added, 'The components were not placed')
             clock.lap('components')
             names = {item['name']: answer['component']
                      for item, answer in zip(program['components'], added['components'])}
+            from .cancellation import check as stop_here
+            stop_here('the ports and mates')            # The new file is discarded
             _make_ports(automation, doc, program, {port['name'] for port in program.get('ports') or []})
             clock.lap('ports')
             made = _make_mates(automation, doc, program, names,
@@ -565,11 +622,10 @@ def _active_assembly(automation, document_path):
 
 def _edit(automation, code, program, record, document_path, expected_revision, started, budget_sec=None):
     from .assembly_reading import assembly_revision
-    from .build_assembly import add_components, fix, set_transform
     clock = _Clock()
     doc = _active_assembly(automation, document_path)
-    if bool(com_get(doc, 'GetSaveFlag')):
-        raise ProgramError('DOCUMENT_DIRTY', 'Save the assembly before an edit of its program')
+    from .document_refresh import refuse_unsaved
+    refuse_unsaved(automation, doc, document_path, 'Save the assembly before an edit of its program')
     current = assembly_revision(automation, doc)
     if expected_revision not in (None, 'current') and expected_revision != current:
         raise ProgramError('STALE_REVISION', 'The assembly changed; read get_model_context again',
@@ -580,20 +636,18 @@ def _edit(automation, code, program, record, document_path, expected_revision, s
     if missing:
         raise ProgramError('ASSEMBLY_DRIFT', 'Components of the record are gone from the assembly (changed by '
                            'hand?): ' + ', '.join(missing[:8]), missing=missing[:32])
+    from .same_name import loaded_files, program_files, refuse_mixed, refuse_taken
+    refuse_mixed(doc, document_path)
     actions = part_actions(program, record['program'], 'edit') if program.get('parts') else []
     if actions:
         from .assembly_parts import refuse_conflicts
+        from .part_plans import refuse_unbuildable
         refuse_conflicts(actions)
+        refuse_unbuildable(program, actions)
+    refuse_taken(automation, program_files(program), 'the assembly', held=loaded_files(doc),
+                 reopened=any(item['action'] == 'rebuild' for item in actions))
     plan = plan_edit(record['program'], program, actions if program.get('parts') else None)
-    clock.lap('open')
-    entry = keep_history(document_path)
-    clock.lap('history')
-    reports = []
-    if plan.get('parts_build') or plan.get('parts_rebuild'):
-        # AS6: the parts first (the assembly closed while a part is rebuilt); the history entry keeps their files.
-        from .assembly_parts import update_parts
-        doc, reports = update_parts(automation, program, actions, document_path, doc, entry)
-        clock.lap('parts')
+    # What can fail without SolidWorks comes before the history entry and the parts.
     # A-1: a bought part (a mesh) this edit moves while no check measures it.
     unchecked = moved_mesh_warnings(record['program'], program, plan)
     warnings = unchecked + [{'code': 'PART_CHANGED_OUTSIDE', 'component': item['component'], 'file': item['file'],
@@ -602,14 +656,42 @@ def _edit(automation, code, program, record, document_path, expected_revision, s
                              if item['action'] == 'rebuild' else 'it is kept as it is')}
                 for item in actions if item.get('changed_outside')]
     rebuilt_files = {os.path.normcase(item['path']) for item in actions if item['action'] == 'rebuild'}
+    clock.lap('open')
+    begins(automation, 'native_edit')
+    entry = keep_history(document_path)
+    clock.lap('history')
+    reports = []
+    if plan.get('parts_build') or plan.get('parts_rebuild'):
+        # AS6: the parts first (the assembly closed while a part is rebuilt); the history entry keeps their files.
+        from .assembly_parts import update_parts
+        doc, reports = update_parts(automation, program, actions, document_path, doc, entry)
+        clock.lap('parts')
+    try:
+        return _change_assembly(automation, code, program, record, document_path, started, budget_sec, doc, names,
+                                plan, actions, reports, warnings, rebuilt_files, entry, current, clock)
+    except Exception as exc:
+        # The entry of the history stays: mode=revert puts the assembly and the parts of this edit back.
+        try:
+            exc.details = {**(getattr(exc, 'details', None) or {}), 'history': str(entry),
+                           **({'parts_changed': [{'component': item.get('component'), 'file': item.get('file'),
+                                                  'action': item.get('action')} for item in reports]}
+                              if reports else {})}
+        except Exception:
+            pass
+        raise
+
+
+def _change_assembly(automation, code, program, record, document_path, started, budget_sec, doc, names, plan, actions,
+                     reports, warnings, rebuilt_files, entry, current, clock):
+    """The changes of an edit in the assembly itself, after the history entry and the parts."""
+    from .build_assembly import add_components, fix, set_transform
     # The tree and the graphics off inside one command scope, as for create.
     with read_scope(automation), build_scope(doc):
         model = typed(doc, 'IModelDoc2') or doc
         made = dict(record.get('mates') or {})
         # Parts changed on disk or in place (an edit of their own program): solved again.
         model.EditRebuild3()
-        if made:
-            _recheck_mates(automation, doc, program, plan, made, rebuilt_files)
+        _recheck_mates(automation, doc, program, plan, made, rebuilt_files)
         if plan.get('ports_remove'):
             from .ports import _delete, port_names
             for name in plan['ports_remove']:
@@ -635,8 +717,7 @@ def _edit(automation, code, program, record, document_path, expected_revision, s
             del names[name]
         if plan['add']:
             added = add_components(_items(program, set(plan['add'])), doc=doc)
-            if not added.get('ok'):
-                raise ProgramError('ASSEMBLY_FAILED', 'Components were not placed', answer=added, history=str(entry))
+            _require_added(added, 'Components were not placed', history=str(entry))
             order = [item['name'] for item in program['components'] if item['name'] in set(plan['add'])]
             names.update({name: answer['component'] for name, answer in zip(order, added['components'])})
         by_name = {item['name']: item for item in program['components']}
@@ -671,7 +752,7 @@ def _edit(automation, code, program, record, document_path, expected_revision, s
             extra['warnings'] = warnings
         return _finish(automation, doc, document_path, code, program, names, 'NATIVE_GEOMETRY_UPDATED', started,
                        extra, previous=current, made=made, clock=clock, baseline=record.get('checks') or [],
-                       budget_sec=budget_sec)
+                       budget_sec=budget_sec, last=record)
 
 
 BROKEN_MATE = 48            # swFeatureErrorMateBroken: an entity of the mate is gone (probe p41: a port rebuilt)
@@ -680,7 +761,14 @@ BROKEN_MATE = 48            # swFeatureErrorMateBroken: an entity of the mate is
 def _recheck_mates(automation, doc, program, plan, made, rebuilt_files):
     """AS6: a mate on a rebuilt part that no longer holds (its entity rebuilt, its intent off) is made again, and so
     is any mate of the program that SolidWorks calls broken or that is gone (probe p41: a port of a skeleton edited by
-    its own program left both mates on it broken, error 48)."""
+    its own program left both mates on it broken, error 48), or that the record does not have although the program does
+    (it did not hold when a part was exchanged: held_replacement.mend_holders)."""
+    for mate in program.get('mates') or []:
+        if mate['name'] not in made and mate['name'] not in plan.get('mates_add', []):
+            plan.setdefault('mates_add', []).append(mate['name'])
+            plan.setdefault('mates_made_again', []).append(mate['name'])
+    if not made:
+        return
     from .assembly_mates import _errors, check_made
     touched = {item['name'] for item in program['components'] if os.path.normcase(item['path']) in rebuilt_files}
     errors, cache = _errors(automation, doc), {}
@@ -699,33 +787,51 @@ def _recheck_mates(automation, doc, program, plan, made, rebuilt_files):
             plan.setdefault('mates_made_again', []).append(mate['name'])
 
 
-def _revert(automation, document_path, started):
+def _revert(automation, document_path, started, to=None):
     from .assembly_reading import assembly_revision
     entries = sorted(history_folder(document_path).glob('*.SLDASM'))
-    if not entries:
+    if to is not None:
+        # A named state (a pin or an id) stays kept, and what is there now goes into the history.
+        from .state_history import find_state
+        last = find_state(document_path, to)
+    elif not entries:
         raise ProgramError('NO_HISTORY', 'No earlier state of this assembly is kept')
-    last = entries[-1]
+    else:
+        last = entries[-1]
     doc = _active_assembly(automation, document_path)
+    from .same_name import going_with, needed, refuse_taken
+    refuse_taken(automation, needed(document_path, state=last), 'the assembly', reopened=True, leaving=going_with(doc))
     # AS6: the part files the edit rebuilt come back too; an open part with unsaved changes stops it first.
     from .assembly_parts import drop_entry_parts, refuse_dirty_parts, restore_parts
     manifest = refuse_dirty_parts(automation, last)
+    if to is not None:
+        from .document_refresh import refuse_unsaved
+        refuse_unsaved(automation, doc, document_path, 'Save the assembly before a revert to a kept state, its state '
+                                                       'now goes into the history')
+    begins(automation, 'revert')
+    if to is not None:
+        from .assembly_parts import keep_entry_parts
+        keep_entry_parts(keep_history(document_path), [item for item in (manifest or {}).get('rebuilt') or []
+                                                       if Path(item['path']).is_file()])
     automation.app.CloseDoc(close_name(doc))
     shutil.copyfile(last, document_path)
     if last.with_suffix('.shape.json').is_file():
         shutil.copyfile(last.with_suffix('.shape.json'), sidecar(document_path))
     parts = restore_parts(automation, manifest)
-    for stale in (last, last.with_suffix('.shape.json')):
-        try:
-            stale.unlink()
-        except OSError:
-            pass
-    drop_entry_parts(last)
+    if to is None:
+        for stale in (last, last.with_suffix('.shape.json')):
+            try:
+                stale.unlink()
+            except OSError:
+                pass
+        drop_entry_parts(last)
     opened = automation.open_document(str(document_path))
     if not opened.get('success'):
         raise ProgramError('REOPEN_FAILED', 'The earlier state was put back but did not open', answer=opened)
     doc = _active_assembly(automation, document_path)
     return {'status': 'NATIVE_GEOMETRY_REVERTED', 'kind': 'assembly', 'document': str(document_path),
-            'revision': assembly_revision(automation, doc), 'history_left': len(entries) - 1, **parts,
+            'revision': assembly_revision(automation, doc), **({'restored_state': to} if to is not None else {}),
+            'history_left': len(list(history_folder(document_path).glob('*.SLDASM'))), **parts,
             'elapsed_ms': round((time.monotonic() - started) * 1000)}
 
 
@@ -748,8 +854,22 @@ def _overrides(record, code, patch, parameters, reused, folder=None):
     return parameters
 
 
+def _progress_of(automation):
+    """report(stage, done, total, **details) of a draft: the progress wait_operation shows."""
+    runtime = getattr(automation, '_runtime', None)
+
+    def report(stage, done, total, **details):
+        if runtime is not None:
+            try:
+                runtime.record_progress(stage, completed=done, total=total, **details)
+            except Exception:
+                pass            # Telemetry never stops a draft.
+    return report
+
+
 def execute_assembly_program(automation, code=None, mode='analyze', output_path=None, document_path=None,
-                             expected_revision=None, patch=None, parameters=None, checks_budget_sec=None):
+                             expected_revision=None, patch=None, parameters=None, checks_budget_sec=None,
+                             replace=False, to=None, part_programs=None, poses=None, code_path=None):
     started = time.monotonic()
     if mode not in ('analyze', 'create', 'edit', 'revert'):
         raise ProgramError('INVALID_ARGUMENT', 'An assembly program takes mode analyze, create, edit or revert')
@@ -767,8 +887,8 @@ def execute_assembly_program(automation, code=None, mode='analyze', output_path=
             raise ProgramError('SOLIDWORKS_UNAVAILABLE', str(connected.get('message') or 'SolidWorks is not connected'))
     if mode == 'revert':
         if parameters:
-            raise ProgramError('INVALID_ARGUMENT', 'revert takes document_path only')
-        return _revert(automation, document_path, started)
+            raise ProgramError('INVALID_ARGUMENT', 'revert takes document_path and to only')
+        return _revert(automation, document_path, started, to)
     record = None
     if mode == 'edit' or (document_path and (patch is not None or code is None)):
         if not document_path:
@@ -782,17 +902,40 @@ def execute_assembly_program(automation, code=None, mode='analyze', output_path=
         code = _patched(record['source'], patch)
     elif code is None and record is not None:
         code, reused = record['source'], True
+    if part_programs is not None or poses is not None:
+        # Changed parts tried in the assembly before they are built.
+        if mode != 'analyze' or record is None or not reused or parameters or part_programs is None:
+            raise ProgramError('INVALID_ARGUMENT', 'part_programs (with poses) is for mode=analyze with document_path of a '
+                               'built assembly, without code, patch and parameters', argument='part_programs')
+        from .part_fit import fit
+        return {'status': 'PROGRAM_VALIDATED', 'kind': 'assembly', 'name': record['program'].get('name'),
+                'fit': fit(record, document_path, part_programs, poses, report=_progress_of(automation)),
+                'elapsed_ms': round((time.monotonic() - started) * 1000)}
     target = output_path if mode == 'create' else (document_path or output_path)
     folder = str(Path(target).parent) if target else None
-    program = run_assembly_program(code, _overrides(record, code, patch, parameters, reused, folder), folder)
-    resolve(program, folder)
+
+    def compiled(folder):
+        return resolve(run_assembly_program(code, _overrides(record, code, patch, parameters, reused, folder), folder),
+                       folder)
+    if mode == 'analyze' and folder is None:
+        # Without output_path the relative files are looked for beside the program file.
+        from .subassembly_draft import compiled_in
+        program, assumed = compiled_in(compiled, code_path)
+    else:
+        program, assumed = compiled(folder), None
     if mode == 'analyze':
+        from .same_name import program_files, refuse_twins
+        refuse_twins(program_files(program))
         answer = {'status': 'PROGRAM_VALIDATED', 'kind': 'assembly', 'name': program['name'],
-                  'program_hash': program_hash(program), **draft(program),
+                  **({'files_relative_to': assumed} if assumed else {}),
+                  **({'stdout': program['stdout']} if program.get('stdout') else {}),
+                  'program_hash': program_hash(program), **draft(program, _progress_of(automation)),
                   'elapsed_ms': round((time.monotonic() - started) * 1000)}
         actions = part_actions(program, record['program'] if record else None,
                                'edit' if record is not None else 'create') if program.get('parts') else None
         if actions is not None:
+            from .part_plans import refuse_unbuildable
+            refuse_unbuildable(program, actions)
             answer['parts'] = parts_answer(actions)
         if record is not None:
             answer['edit_plan'] = plan_edit(record['program'], program, actions)
@@ -800,5 +943,5 @@ def execute_assembly_program(automation, code=None, mode='analyze', output_path=
                 record['program'], program, answer['edit_plan'])
         return answer
     if mode == 'create':
-        return _create(automation, code, program, output_path, started, checks_budget_sec)
+        return _create(automation, code, program, output_path, started, checks_budget_sec, replace)
     return _edit(automation, code, program, record, document_path, expected_revision, started, checks_budget_sec)

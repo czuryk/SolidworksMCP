@@ -1,6 +1,7 @@
 """Opt-in public MCP latency/actual ImageContent regression on a saved native part."""
 import argparse
 import asyncio
+import os
 import base64
 import hashlib
 import json
@@ -12,8 +13,9 @@ import tempfile
 import time
 from pathlib import Path
 
-from mcp import ClientSession, StdioServerParameters
+from mcp import StdioServerParameters
 from mcp.client.stdio import stdio_client
+from stdio_session import ClientSession
 
 
 def summary(samples):
@@ -36,14 +38,15 @@ async def main():
               'samples': [], 'method': 'One cold observation, then interleaved context + three-view observation. Public MCP wall time includes ImageContent delivery; no image reuse.'}
     def save():
         (args.output/'latency.json').write_text(json.dumps(report, indent=2))
+    # The MCP client hands only PATH and the like on: SOLIDWORKS_MCP_AUTO_RESTART_ABOVE_GB=off never reached the server.
     params = StdioServerParameters(command=sys.executable,
-        args=['-X', 'utf8', str(root/'solidworks_mcp_server.py')], cwd=str(root))
+        args=['-X', 'utf8', str(root/'solidworks_mcp_server.py')], cwd=str(root), env=dict(os.environ))
     async with stdio_client(params) as (r, w):
         async with ClientSession(r, w) as client:
             report['version'] = (await client.initialize()).serverInfo.version
             for index in range(args.samples+1):
                 started = time.perf_counter()
-                raw = await client.call_tool('get_model_context', {})
+                raw = await client.call_tool('get_model_context', {'verbose': True})
                 elapsed_context = time.perf_counter()-started
                 ctx = raw.structuredContent
                 assert ctx['success'], ctx
@@ -52,7 +55,7 @@ async def main():
                 with tempfile.TemporaryDirectory(prefix='frames-', dir=args.output) as scratch:
                     started = time.perf_counter()
                     raw = await client.call_tool('observe_model', {'document_path': str(args.document),
-                        'expected_revision': data['revision'], 'directory': scratch})
+                        'expected_revision': data['revision'], 'directory': scratch, 'verbose': True, 'return_images': 'inline'})
                     elapsed_observe = time.perf_counter()-started
                     result = raw.structuredContent
                     assert result['success'], result

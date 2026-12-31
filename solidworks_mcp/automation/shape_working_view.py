@@ -46,7 +46,8 @@ def focus_bodies(automation, doc, names=None):
     No selection, rebuild, save, body visibility or feature changes occur here.
     """
     try:
-        bodies = automation._get_solid_bodies(doc)
+        from .com_lists import every_solid_body
+        bodies = every_solid_body(automation, doc)
         wanted = None if names is None else set(names)
         boxes = []
         framed = []

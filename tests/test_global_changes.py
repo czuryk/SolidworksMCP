@@ -131,6 +131,17 @@ class GuidanceTests(unittest.TestCase):
         self.assertTrue(plan(API['surface_example']))
         self.assertTrue(plan(API['example']))
 
+    def test_a_constructor_comes_with_its_example(self):
+        def shown(topic):
+            result = server.sw_automation.model_api_lookup(topic)
+            self.assertTrue(result['success'])
+            return list(result['data'].get('examples') or {})
+        self.assertEqual(shown('revolve'), ['revolve', 'revolve_outline'])
+        self.assertEqual(shown('model.extrude'), ['extrude', 'extrude_to_face'])
+        self.assertEqual(shown('torus'), ['revolve_outline'])                   # none of its own: the shortest with it
+        self.assertEqual(shown('footprint'), [])
+        self.assertEqual(shown('limits'), [])
+
     def test_unknown_topic_suggests_the_closest(self):
         for typo, expected in (('pitfals', 'pitfalls'), ('rounded_prizm', 'rounded_prism'), ('workflw', 'workflow')):
             result = server.sw_automation.model_api_lookup(typo)

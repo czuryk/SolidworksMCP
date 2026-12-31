@@ -21,7 +21,7 @@ import sys
 import time
 from pathlib import Path
 
-from live_common import call, run, server  # noqa: E402
+from live_common import call, once, run, server  # noqa: E402
 from solidworks_mcp.automation import abandoned  # noqa: E402
 from solidworks_mcp.automation.export_options import journal_directory  # noqa: E402
 
@@ -69,7 +69,7 @@ async def main(output, report, save):
                                                          'observe': False}, True)
     assert created.get('success'), text[:2000]
     report['option_before'] = await asyncio.to_thread(option_outside)
-    rendered = await server._dispatch_tool('expert_tools', {'action': 'call', 'name': 'execute_python', 'arguments': {
+    rendered = await once('expert_tools', {'action': 'call', 'name': 'execute_python', 'arguments': {
         'code': A, 'args': {'wake_file': str(wake_file)}, 'execution_timeout_sec': 3, 'command_in_progress': False}})
     held = getattr(rendered, 'structuredContent', None) or {}
     operation = (held.get('data') or {}).get('operation_id')

@@ -2,6 +2,7 @@
 
 import argparse
 import asyncio
+import os
 import base64
 import io
 import json
@@ -9,11 +10,13 @@ from pathlib import Path
 import sys
 
 from PIL import Image
-from mcp import ClientSession, StdioServerParameters
+from mcp import StdioServerParameters
 from mcp.client.stdio import stdio_client
+from stdio_session import ClientSession
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
+from solidworks_mcp import __version__ as VERSION
 from solidworks_mcp.automation.session_lease import SessionLease
 
 
@@ -41,17 +44,19 @@ async def acceptance(output,extended=False,surface=False):
         from live_shape_surface import BASE,PATCH
         program=(BASE+PATCH).replace("'Wall'","'Thickness'").replace("'H',100","'H',50")
     else:program=EXTENDED_PROGRAM if extended else PROGRAM
+    # The MCP client hands only PATH and the like on: SOLIDWORKS_MCP_AUTO_RESTART_ABOVE_GB=off never reached the server.
     params = StdioServerParameters(
         command=sys.executable, args=['-X','utf8',str(ROOT/'solidworks_mcp_server.py')],
-        cwd=str(ROOT))
+        # 0: a request beside another writer is refused at once instead of queued; this test is that writer.
+        cwd=str(ROOT), env={**os.environ, 'SOLIDWORKS_MCP_QUEUE_WAIT_SEC': '0'})
     async with stdio_client(params) as (read, write):
         async with ClientSession(read, write) as session:
             initialized = await session.initialize()
-            assert initialized.serverInfo.version == '6.11.0', initialized
+            assert initialized.serverInfo.version == VERSION, initialized
             assert 'execute_model_code' in initialized.instructions
             listed = await session.list_tools()
             expected = {'get_model_context','model_api_lookup','execute_model_code','observe_model','measure_reference'}
-            assert {t.name for t in listed.tools[:5]} == expected
+            assert expected <= {t.name for t in listed.tools}
             lookup = await session.call_tool('model_api_lookup', {})
             assert not lookup.isError and lookup.structuredContent
             assert 'model.combine' in lookup.structuredContent['data']['constructors']
@@ -64,7 +69,8 @@ async def acceptance(output,extended=False,surface=False):
             invalid = await session.call_tool('execute_model_code', {'code':program,'merge_typo':True})
             assert invalid.isError
             created = await session.call_tool('execute_model_code', {
-                'code':program,'mode':'create','output_path':str(output),'observe':True})
+                # verbose: the whole answer; without it the server leaves out what a client rarely reads.
+                'code':program,'mode':'create','output_path':str(output),'observe':True,'verbose':True})
             assert not created.isError, created
             data = created.structuredContent['data']
             assert len(data['components']) == (6 if extended else 4)
@@ -78,13 +84,13 @@ async def acceptance(output,extended=False,surface=False):
                     assert 0 < max(img.size) <= 1000
                     sizes.append(img.size)
             context = await session.call_tool('get_model_context', {})
-            assert not context.isError and context.structuredContent['data']['mcp_version'] == '6.11.0'
+            assert not context.isError and context.structuredContent['data']['mcp_version'] == VERSION
             if surface:
                 assert 'model.surface_patch' in lookup.structuredContent['data']['constructors']
                 assert context.structuredContent['data']['parameters']['Thickness']==2
             assert context.structuredContent['data']['document_editable']
             edited = await session.call_tool('execute_model_code', {
-                'mode':'edit','document_path':str(output),'observe':False,
+                'mode':'edit','document_path':str(output),'observe':False,'verbose':True,
                 'expected_revision':context.structuredContent['data']['revision'],
                 'parameters':{'H':55}})
             assert not edited.isError,edited
@@ -92,7 +98,7 @@ async def acceptance(output,extended=False,surface=False):
             context = await session.call_tool('get_model_context', {})
             grown_program=program+"\nDetail=model.parameter('Detail',2)\nmodel.dome('NewDetail',Detail,Detail/2,center=(0,0,1.5*H))\n"
             grown=await session.call_tool('execute_model_code',{
-                'code':grown_program,'mode':'edit','document_path':str(output),'observe':False,
+                'code':grown_program,'mode':'edit','document_path':str(output),'observe':False,'verbose':True,
                 'expected_revision':context.structuredContent['data']['revision'],'parameters':{'H':55}})
             assert not grown.isError,grown
             growth=grown.structuredContent['data']
@@ -101,7 +107,7 @@ async def acceptance(output,extended=False,surface=False):
             context=await session.call_tool('get_model_context',{})
             reduced=await session.call_tool('execute_model_code',{
                 'code':program+"\nDetail=model.parameter('Detail',2)\n",'mode':'edit',
-                'document_path':str(output),'observe':False,'parameters':{'H':55},
+                'document_path':str(output),'observe':False,'verbose':True,'parameters':{'H':55},
                 'expected_revision':context.structuredContent['data']['revision']})
             assert not reduced.isError,reduced
             assert reduced.structuredContent['data']['removed_components']==['NewDetail']

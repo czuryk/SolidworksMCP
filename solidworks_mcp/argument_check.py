@@ -1,10 +1,10 @@
 """One check of tool arguments for every tool: unknown keys are refused, a few aliases renamed.
 
-The shape tools have strict schemas, but the older and expert tools declare loose ones and their handlers read
-only the keys they know: save_document(path=...) dropped the path and saved the active file in place instead of
-saving it as a copy. Every call is now checked against the declared properties of its full schema, nested
-expert_tools arguments included. Aliases are renamed only when the declared name is in the schema and the alias is
-not; the answer lists them under data.normalized.
+The shape tools have strict schemas, but the older and expert tools declare loose ones and their handlers read only the
+keys they know: save_document(path=...) dropped the path and saved the active file in place instead of saving it as a
+copy. Every call is now checked against the declared properties of its full schema, nested expert_tools arguments
+included. Aliases are renamed only when the declared name is in the schema and the alias is not; the answer lists them
+under data.normalized.
 """
 
 from __future__ import annotations
@@ -19,17 +19,24 @@ GENERIC_SYNONYMS = {
     'file': ('filepath',),
     'filename': ('filepath',),
     'part_path': ('document_path',),
+    'filepath': ('document_path',),             # open_document and save_document take filepath
     'revision': ('expected_revision',),
 }
 # Names other tools use for what this tool takes under another name (suggested, never renamed: the shapes differ):
 # probe_reference and compare_mesh take a zone box and an axis direction, probe_model a frame and a box in it.
-CROSS_TOOL_NAMES = {'probe_model': {'zone': ('box', 'frame'), 'direction': ('frame',), 'sections': ('plane',)}}
+CROSS_TOOL_NAMES = {'probe_model': {'zone': ('box', 'frame'), 'direction': ('frame',), 'sections': ('plane',)},
+                    # asm.check.<name> of an assembly program
+                    'inspect_model': {name: ('checks',) for name in ('access', 'clearance', 'free_map', 'passage', 'path',
+                                                                     'poses', 'seating')}}
 # Per-tool aliases: the wrapper of the expert catalog.
 TOOL_SYNONYMS = {
     'expert_tools': {'tool': 'name', 'tool_name': 'name', 'args': 'arguments', 'params': 'arguments'},
     # Path of execute_python is its script, not the part (it became document_path).
     # 'script' stays unknown: it may hold code as well as a path.
     'execute_python': {'path': 'script_path', 'file': 'script_path'},
+    # source_path of get_model_context writes the program, code_path reads it.
+    **{tool: {'source_path': 'code_path', 'program_path': 'code_path'}
+       for tool in ('execute_model_code', 'compare_reference', 'probe_model')},
 }
 
 # Renamed aliases of the current call, shown in its answer (data.normalized).
@@ -74,11 +81,12 @@ def unknown_arguments(schema, arguments):
 def describe_unknown(tool, schema, unknown, where=None):
     """Message and details of an unknown-argument refusal."""
     allowed = sorted(declared(schema))
-    suggestions = {key: difflib.get_close_matches(key, allowed, n=3, cutoff=.6) for key in unknown}
+    suggestions = {}
     for key in unknown:
-        # A name another tool uses for the same idea comes first.
+        # A name another tool uses for the same idea comes first; after it only names that read almost the same.
         known = [name for name in CROSS_TOOL_NAMES.get(tool, {}).get(key, ()) if name in allowed]
-        suggestions[key] = list(dict.fromkeys(known + suggestions[key]))
+        close = difflib.get_close_matches(key, allowed, n=3, cutoff=.7 if known else .6)
+        suggestions[key] = list(dict.fromkeys(known + close))
     suggestions = {key: found for key, found in suggestions.items() if found}
     label = f'{where} of {tool}' if where else tool
     message = f"Unknown argument{'s' if len(unknown) > 1 else ''} for {label}: {', '.join(unknown)}"

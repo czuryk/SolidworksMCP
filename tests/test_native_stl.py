@@ -407,7 +407,8 @@ class NativeStlTests(unittest.TestCase):
         settings = {'deviation_mm': .02, 'angle_tolerance_deg': 10.}
         trials = native_stl.retry_settings(settings)
         self.assertEqual([(t['selection'], round(t['deviation_mm'], 4), t['angle_tolerance_deg']) for t in trials],
-                         [('faces', .02, 10.), ('faces', .012, 7.), ('faces', .032, 12.)])
+                         [('faces', .02, 10.), ('faces', .012, 7.), ('faces', .02, 20.), ('faces', .032, 12.),
+                          ('faces', .02, 30.)])
         self.assertTrue(native_stl.same_attempt(trials[0], {'selection': 'faces', 'deviation_mm': .02,
                                                             'angle_tolerance_deg': 10}))
         self.assertFalse(native_stl.same_attempt(trials[0], {'selection': 'batch', 'deviation_mm': .02,

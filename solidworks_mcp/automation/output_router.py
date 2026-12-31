@@ -6,17 +6,21 @@ putting them back after it. A thread a forced restart had left behind woke durin
 and the client restarted the server. Now routers stand in for sys.stdout and sys.stderr once: a write goes to the
 capture of the writing thread, is dropped on a thread a forced restart left behind, and otherwise goes where it went
 before; install(protocol=True) (the MCP server) sends stdout writes outside a capture to stderr, so nothing but the
-transport, which writes to the binary buffer of the real stdout, reaches the protocol stream.
+transport, which writes to the binary buffer of the real stdout, reaches the protocol stream. protocol_input() does the
+same for the other direction: the transport alone holds the pipe of the client.
 """
 from __future__ import annotations
 
 import io
+import logging
+import os
 import sys
 import threading
 from contextlib import contextmanager
 
 from . import abandoned
 
+logger = logging.getLogger(__name__)
 _lock = threading.Lock()
 _captures = {}          # thread ident -> {'stdout': stream, 'stderr': stream}
 _routers = None
@@ -123,3 +127,39 @@ def capture(stdout, stderr):
 def capturing(ident=None):
     """Whether the thread (default: the calling one) has a capture."""
     return (threading.get_ident() if ident is None else ident) in _captures
+
+
+def protocol_input():
+    """The stream the MCP transport reads, apart from the standard input of the process. None: the transport takes
+    sys.stdin itself, as before.
+
+    The transport waits in a read of the client's pipe all the time, and Windows answers no other question about that
+    pipe before the read returns, that is before the next message. A library that looks at the standard input while it
+    loads (the Fortran runtime in scipy.interpolate, scipy.signal and scipy.stats does) stood still for as long: the
+    first export of a fresh server waited 90 s on a part of three bodies without using the processor, until its client
+    gave up (29.12.2026). Each message let it go one step further. Now the transport reads a copy of the pipe and the
+    process has an empty standard input; child processes and scripts get that one too (input() ends at once instead of
+    taking a message of the client).
+    """
+    if os.name != 'nt':
+        return None
+    import ctypes
+    import msvcrt
+    copy = None
+    try:
+        descriptor = sys.stdin.fileno()
+        copy = os.dup(descriptor)
+        empty = os.open(os.devnull, os.O_RDONLY)
+        try:
+            os.dup2(empty, descriptor)
+        finally:
+            os.close(empty)
+    except (AttributeError, OSError, ValueError) as exc:        # no standard input at all, or a stand-in without a file
+        logger.warning('The transport shares the standard input with the process: %s', exc)
+        if copy is not None:
+            os.close(copy)
+        return None
+    # From here on the copy alone leads to the client. A library may ask Windows for the handle, not the descriptor.
+    ctypes.WinDLL('kernel32').SetStdHandle(-10, ctypes.c_void_p(msvcrt.get_osfhandle(descriptor)))
+    msvcrt.setmode(copy, os.O_BINARY)
+    return io.TextIOWrapper(os.fdopen(copy, 'rb'), encoding='utf-8', errors='replace')

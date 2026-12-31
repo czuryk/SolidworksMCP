@@ -33,8 +33,10 @@ def _short(path):
 
 
 class ServerMemoryOperations:
-    def server_memory(self, start_tracing=False, stop_tracing=False, top=12, object_types=True):
+    def server_memory(self, start_tracing=False, stop_tracing=False, top=12, object_types=True, clear_caches=False):
         import tracemalloc
+        from ..cache_budget import clear_drafts, limit_bytes, report
+        from .memory_blame import SERVER_HIGH_GB
         from .session_identity import process_private_bytes
         started = time.perf_counter()
         if not isinstance(top, int) or not 1 <= top <= 50:
@@ -44,13 +46,19 @@ class ServerMemoryOperations:
         data = {'private_mb': round((process_private_bytes(os.getpid()) or 0) / 2**20, 1),
                 'tracing': tracemalloc.is_tracing(), 'gc_counts': list(gc.get_count()),
                 'modules': len(sys.modules)}
-        caches = {}
-        for name in ('_shape_observation_cache', '_observation_cache', '_reference_cache'):
-            value = getattr(self, name, None)
-            if isinstance(value, dict):
-                caches[name] = len(value)
-        if caches:
-            data['caches'] = caches
+        # The draft caches held 3.5 GB of the 6.2 and stood in no report.
+        data['caches'] = report(self)
+        data['draft_cache_limit_mb'] = round(limit_bytes() / 2**20)
+        if clear_caches:
+            data['freed_mb'] = round(clear_drafts() / 2**20, 1)
+            gc.collect()
+            data['private_mb'] = round((process_private_bytes(os.getpid()) or 0) / 2**20, 1)
+        if data['private_mb'] > SERVER_HIGH_GB * 1024:
+            held = sum(row['mb'] for row in data['caches'])
+            data['advice'] = (f"the server holds {data['private_mb'] / 1024:.1f} GB, its caches {held:.0f} MB of it"
+                              + (': clear_caches=true empties those of the drafts. ' if held > 256 and not clear_caches
+                                 else '. ') + 'What stays is freed by a restart of the server: a new client session '
+                              'starts one')
         if object_types:
             objects = gc.get_objects()
             data['objects'] = len(objects)

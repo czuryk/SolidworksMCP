@@ -134,6 +134,39 @@ class ImportTests(unittest.TestCase):
             ni.import_neutral(automation, str(source), save_as=str(existing))
         self.assertEqual(caught.exception.code, 'OUTPUT_EXISTS')
 
+    def test_a_solid_made_of_a_mesh_is_checked_by_the_kernel(self):
+        # 29.12.2026: a closed mesh that crosses itself came in as "1 solid body" and nothing more.
+        from solidworks_mcp.automation import mesh_import, model_inspection
+        sound, crossing = Body('Imported1', 1e-6, 12), Body('Imported2', 1e-6, 28, codes=(24,) * 6)
+        for body in (sound, crossing):
+            body.GetType = lambda: 0
+
+        def describe(bodies, kind='solid'):
+            doc = SimpleNamespace(GetTitle='a.SLDPRT', GetPathName='', GetBodies2=lambda kind, visible: bodies)
+            automation = SimpleNamespace(_get_solid_bodies=lambda doc: bodies)
+            with patch.object(mesh_import, 'typed', side_effect=lambda obj, name: obj), \
+                    patch.object(model_inspection, 'typed', side_effect=lambda obj, name: obj):
+                return mesh_import._describe(automation, doc, 'a.stl', 'stl', kind, 'mm', {'watertight': True,
+                                             'facets_out': 40}, 0., 0., 0, {}, SimpleNamespace(seen=[], closed=[]),
+                                             None, None)
+
+        answer = describe([sound, crossing])
+        self.assertEqual(answer['kernel_faults'], [{'body': 'Imported2', 'count': 6, 'codes': ['swFaceFaceInconsistency']}])
+        self.assertIn('repair the mesh', answer['repair'])
+        self.assertNotIn('kernel_faults', describe([sound]))
+        broken = SimpleNamespace(Name='Imported3', GetType=lambda: 0)            # no Check3 at all
+        self.assertEqual(describe([broken])['kernel_unchecked'], ['Imported3'])
+
+        def message(bodies):
+            data = describe(bodies)
+            with patch.object(mesh_import, 'import_mesh', return_value=data):
+                automation = SimpleNamespace(is_connected=True, _result=lambda ok, text, data=None: text)
+                return ni.NeutralImportOperations.import_file(automation, 'a.stl', body='solid')
+
+        self.assertTrue(message([sound, crossing]).endswith('40 facets, kernel faults in 1 body'))
+        self.assertTrue(message([sound]).endswith('40 facets, no kernel faults'))
+        self.assertTrue(message([broken]).endswith('the kernel check could not be read'))
+
     def test_the_command_is_registered(self):
         import inspect
         from solidworks_mcp import server

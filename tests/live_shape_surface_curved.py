@@ -39,7 +39,8 @@ def acceptance(path):
     assert sw.save_document(str(path))['success']
     sw.app.CloseDoc(sw._get_doc_title(doc));assert sw.open_document(str(path))['success']
     assert sw.app.ActiveDoc.ForceRebuild3(False)
-    observed=sw.observe_model(str(path.parent/'surface_curved_views'),views=['front','right','isometric'],width=850)
+    observed=sw.observe_model(str(path.parent/'surface_curved_views'),document_path=str(path),expected_revision='current',
+                              views=['front','right','isometric'],width=850)
     assert observed['success'],observed
     return {'status':'NATIVE_CURVED_PATCH_PASS','states':states,'compound_mask':True,'reopen':True}
 

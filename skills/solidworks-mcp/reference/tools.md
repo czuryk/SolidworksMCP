@@ -41,9 +41,20 @@ schema for local/model coordinates, angles and scope.
 | What's Wrong dialog in the way | Closed by the next call (`closed_dialogs`) or `recover_environment` (without a policy since 6.37; `dialog_policy={"rebuild_error": "close"}` also while `SOLIDWORKS_MCP_REBUILD_DIALOGS=1` keeps it); any other dialog is answered by a person |
 | Session recovery after a lost MCP process | `restart_solidworks`, then `reconcile_session` |
 | A call that hangs (`stuck_suspected` in its RUNNING answer) | `restart_solidworks(force=true)`: ends SolidWorks by PID outside the queue once the signs hold (`min_stuck_sec` without progress, and a window that does not answer, a dialog that holds it or no CPU time; `NOT_STUCK` otherwise), opens the documents that were open again; unsaved changes are lost |
-| Memory of the MCP server process | `server_memory` (`start_tracing=true` for the allocating lines) |
+| Memory of the MCP server process | `server_memory` (`clear_caches=true` empties the draft caches, `start_tracing=true` for the allocating lines) |
+| A long operation that is no longer wanted | `cancel_operation`: stops between two native calls and puts the document back; withdraws a `QUEUED` call |
+| Earlier states of a program part or assembly | `history(document_path, pin=, state=, unpin=)`, then `execute_model_code(mode="revert", to=...)` |
+| Documents that use a changed part (mirrored parts, assemblies, drawings) | `rebuild_references(document_path, directory)`; `dry_run=true` lists them |
+| A bought part that holds only graphics | `bind_mesh(document_path, stl=...)`: the assembly checks measure it from then on |
+| How a mechanism moves | `drive_mate(document_path, mate, values, views=)`; does it touch: `inspect_model(checks="asm.check.motion(mate=..., values=...)")` |
+| A hose or a cable between two ports | `route_hose(start, end, diameter, min_bend_radius=, obstacles=)` |
+| Photograph, sketch on a photograph, scanned drawing | `solve_camera`, then `overlay_model` and `photo_to_model`; `blueprint` |
+| Dimensions out of a triangle mesh | `mesh_geometry(mode)`: `cad_faces`, `sketch`, `stations`, `features`, `mate_search`, `overlap` |
+| Walls, slots and rows for the printer | `print_check(mode)` on a part, a draft or an STL |
+| Print files that follow the parts | `export_print_set(directory, assembly= or items=)`, `identify_print(file)` |
+| The project for somebody else | `pack_and_go(document_path, directory)` |
 | Release SolidWorks memory (`SOLIDWORKS_MEMORY_HIGH`) | `restart_solidworks(save_unsaved=true)`: saves the documents that have a file, restarts and opens them again (since 6.43 every saved document reopens; `save_unsaved` since 6.44) |
-| Colour / transparency of an existing body | `set_body_color`, `set_body_transparency` |
+| Colour / transparency of an existing body, of whole parts | `set_body_color`, `set_body_transparency`; `set_part_color(rgb, parts= or assembly=)` |
 | Review of a modeling run | `get_session_report` (calls, failures, answer sizes, slowest operations) |
 | UI state when a call is blocked | `get_environment_status` (never gated by the modal check) |
 | Custom constrained sketch | `create_parametric_sketch`, `add_dimensions_batch` |

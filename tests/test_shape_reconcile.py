@@ -107,11 +107,12 @@ class ReconcileTests(unittest.TestCase):
         self.assertEqual(p['parameter_block'],'ShapeParameters_H')
         self.assertIn('@ShapeParameters_H',str(after))
 
-    def test_removed_parameter_is_rejected(self):
+    def test_removed_parameter_goes_with_the_edit(self):
+        # Refused with PARAMETER_SCHEMA_CHANGE until 6.46.0rc67.
         record={'program':run_program('H=model.parameter("H",100)\nmodel.dome("A",4,2)'),
                 'native':{'parameter_bindings':{'H':{'dimension':'D1@ShapeParameters','unit':'mm'}}}}
-        with self.assertRaises(ProgramError) as error:prepare_reconcile(record,run_program('model.dome("A",4,2)'))
-        self.assertEqual(error.exception.code,'PARAMETER_SCHEMA_CHANGE')
+        plan,_,_=prepare_reconcile(record,run_program('model.dome("A",4,2)'))
+        self.assertEqual((plan['removed_parameters'],plan['remove'],plan['build']),(['H'],[],[]))
 
     def test_added_parameter_block_cannot_shadow_a_component(self):
         record={'program':run_program('model.dome("A",4,2)'),

@@ -84,8 +84,9 @@ class Session:
                          expected_revision=revision, observe=False, **change)
 
     def inspect(self, path, revision, **extra):
+        # verbose: the compact answer carries no facts of the bodies.
         return self.tool('inspect_model', document_path=str(path), expected_revision=revision,
-                         precision='delivery', **extra)
+                         precision='delivery', verbose=True, **extra)
 
 
 def size(body):
@@ -262,10 +263,10 @@ def case_tools(s):
     first, made = s.create('Tools_First', A1)
     second, other = s.create('Tools_Second', A4)       # The second part is now the active document.
     facts = s.tool('inspect_model', document_path=str(first), expected_revision=made['revision'],
-                   precision='delivery')
+                   precision='delivery', verbose=True)
     context = s.tool('get_model_context')
     assert context['document']['path'].lower() == str(first).lower(), context['document']
-    assert context['bbox_method'] == 'IBody2.GetExtremePoint', context
+    assert context['bbox_method'] == 'GetExtremePoint+tessellation', context
     assert near(context['bodies'][0]['bbox']['min'], facts['bodies'][0]['bbox']['min'], 1e-4)
     assert len(json.dumps(context)) <= 3000
     views = s.tool('observe_model', document_path=str(first), expected_revision=made['revision'],
@@ -304,7 +305,7 @@ def case_print(s):
     from solidworks_mcp.shape_program import run_program
     path, made = s.create('Printable', PRINT)
     facts = s.tool('inspect_model', document_path=str(path), expected_revision=made['revision'],
-                   printability={'min_wall_mm': 1.2})
+                   printability={'min_wall_mm': 1.2}, verbose=True)       # the short answer lists failing walls only
     report = facts['printability']
     support = report['support']
     assert support['stable'] and support['plate_mm'] == 0, support
@@ -449,7 +450,8 @@ def case_diag(s):
     assert warning['code'] == 'TUBE_BEND_TOO_TIGHT' and warning['component'] == 'Leg', analysed['warnings']
     # The tube and the fillet share one part: a failure must name its own cause, not the other warning.
     rim, built = s.create('Diag_Rim', TIGHT + RIM)
-    assert warning_codes(built) == ['TUBE_BEND_TOO_TIGHT'], built['warnings']
+    # A tight bend also gives a native extent the tessellation corrects (information, 6.46).
+    assert set(warning_codes(built)) - {'NATIVE_EXTENT_DISAGREES'} == {'TUBE_BEND_TOO_TIGHT'}, built['warnings']
 
     def failing_edit(**parameters):
         arguments = {'mode': 'edit', 'document_path': str(rim), 'expected_revision': built['revision'],
@@ -467,8 +469,10 @@ def case_diag(s):
     assert error['details']['component'] == 'Rim' and 'Rim (Fillet)' in error['message'], error
     assert error['document_restored'] is True, error
     assert error['recommended_actions'][0]['arguments'] == {'components': ['Rim']}, error['recommended_actions']
-    assert error['likely_causes'] == [] and error['stage'] == 'native_edit', error
-    assert [w['component'] for w in error['details']['program_warnings']] == ['Leg'], error['details']
+    # The draft names the fillet as the cause (FILLET_EXCEEDS_GEOMETRY), never the tube that built.
+    assert all(cause.startswith('Rim: ') for cause in error['likely_causes']), error['likely_causes']
+    assert error['stage'] == 'native_edit', error
+    assert 'Leg' in [w['component'] for w in error['details']['program_warnings']], error['details']
     context = s.tool('get_model_context')
     assert context['revision'] == built['revision'], 'the failed edit must leave the saved state'
     # Scaling the model down makes the tight sweep fail in SolidWorks 2026: then the tube is the cause.

@@ -18,7 +18,8 @@ import time
 
 import numpy as np
 
-from .shape_freeform import SHEET_KINDS
+from .shape_freeform import SHEET_KINDS, SWEPT_KINDS
+from .shape_motions import mirror_plane, pattern_motions
 from .shape_program import AXES, CROSS_AXES
 
 try:
@@ -46,7 +47,6 @@ PRISM_FRAMES = {
     'Y': np.array([[1., 0, 0], [0, 0, 1], [0, 1, 0]]),
     'X': np.array([[0., 0, 1], [0, 1, 0], [1, 0, 0]]),
 }
-MIRROR_NORMALS = {'Right': (1., 0, 0), 'Top': (0, 1., 0), 'Front': (0, 0, 1.)}
 PANEL_SEGMENTS = 180     # Segments of a full turn for surface_panel sectors: 2 degrees each.
 # Panel angle of the local x axis of AXIS_FRAMES: the local revolve angle is the panel angle minus it.
 PANEL_ANGLE_OFFSET = {'Y': 90., 'X': 0., 'Z': 0.}
@@ -61,11 +61,15 @@ def _affine(matrix, offset=(0., 0., 0.)):
     return np.column_stack([np.asarray(matrix, float), np.asarray(offset, float)])
 
 
+def _area(points):
+    """Twice the signed area of a polygon, positive counter-clockwise."""
+    return np.sum(points[:, 0] * np.roll(points[:, 1], -1) - np.roll(points[:, 0], -1) * points[:, 1])
+
+
 def _ccw(polygon):
     """The polygon in counter-clockwise order, as manifold3d expects a filled outline."""
     points = np.asarray(polygon, float)
-    area = np.sum(points[:, 0] * np.roll(points[:, 1], -1) - np.roll(points[:, 0], -1) * points[:, 1])
-    return points if area >= 0 else points[::-1]
+    return points if _area(points) >= 0 else points[::-1]
 
 
 def _profile_solid(polygon, frame, offset, extrude=None):
@@ -92,6 +96,45 @@ def _hull_chain(rings, directions=None, overlap_mm=.01):
     if not parts:
         return None
     return Manifold.batch_boolean(parts, OpType.Add) if len(parts) > 1 else parts[0]
+
+
+def _joined_rings(rings, section):
+    """One closed mesh through equal sections, corner joined to corner. Between turned sections the four corners of a side
+    do not lie in one plane: its diagonals alternate, since all of one kind gave a right and a left thread volumes 1.9 %
+    apart (29.12.2026); so both are 0.18 % under the exact one, as the chords of 6 degrees are."""
+    from manifold3d import Mesh64, triangulate
+    points, (count, size) = np.vstack(rings).astype(float), (len(rings), len(section))
+    ring, corner = np.meshgrid(np.arange(count - 1), np.arange(size), indexing='ij')
+    a, b = ring * size + corner, ring * size + (corner + 1) % size
+    odd = ((ring + corner) % 2).astype(bool)[..., None]
+    sides = [np.where(odd, np.stack(one, axis=-1), np.stack(other, axis=-1)).reshape(-1, 3) for one, other in (
+        ((a, b, b + size), (a, b, a + size)), ((a, b + size, a + size), (b, b + size, a + size)))]
+    outline = np.asarray(section, float)
+    order = np.arange(size) if _area(outline) >= 0 else np.arange(size)[::-1]
+    cap = order[np.asarray(triangulate([outline[order]]), dtype=np.int64).reshape(-1, 3)]
+    if _area(outline) >= 0:
+        cap = cap[:, ::-1]
+    faces = np.vstack([*sides, cap, cap[:, ::-1] + (count - 1) * size])
+    corners = points[faces]
+    if np.einsum('ij,ij->i', corners[:, 0], np.cross(corners[:, 1], corners[:, 2])).sum() < 0:
+        faces = faces[:, ::-1]
+    return Manifold(Mesh64(vert_properties=points, tri_verts=faces.astype(np.uint64)))
+
+
+def _coil(geometry, path, directions):
+    """A section swept along a helix, a circle or the polygon of a thread. Turns that stay apart make one mesh: the union
+    of a hull per 6 degrees took 7 s for 19 turns and left seven times the triangles for every later cut and check."""
+    from .shape_pipe import helix_section_rings, turns_apart
+    helix, section = geometry['helix'], geometry.get('section')
+    if not section:
+        turn, r = 2. * math.pi / SEGMENTS, float(geometry['radius'])
+        section = [(r * math.cos(k * turn), r * math.sin(k * turn)) for k in range(SEGMENTS)]
+    rings = helix_section_rings(helix, section, path, directions)
+    if turns_apart(helix, section):
+        solid = _joined_rings(rings, section)
+        if not solid.is_empty():
+            return solid
+    return _hull_chain(rings, directions)
 
 
 def _axis_offset(geometry, axis):
@@ -172,8 +215,7 @@ def primitive_solid(node):
         if kind == 'tube' and g.get('helix'):
             # H-20: a coil along its helix.
             from .shape_pipe import helix_sample
-            path, directions = helix_sample(g['helix'])
-            path, directions = np.asarray(path, float), np.asarray(directions, float)
+            return _coil(g, *helix_sample(g['helix']))
         elif kind == 'tube' and g.get('bend_radius') is not None and len(g['points']) > 2:
             # R-08: a pipe: the sampled path of its runs and bends.
             from .shape_pipe import pipe_segments, sample
@@ -186,12 +228,8 @@ def primitive_solid(node):
         else:
             stations = np.linspace(0, len(radii) - 1, len(path))
             radius = np.interp(stations, range(len(radii)), radii)
-        if kind == 'tube' and g.get('helix') and g.get('section'):
-            # H-20: the polygon of a 60-degree thread, (radial, binormal) mm in the plane normal to the helix.
-            from .shape_pipe import helix_section_rings
-            return _hull_chain(helix_section_rings(g['helix'], g['section'], path, directions), directions)
         rings = [_ring(p, d, r, SEGMENTS) for p, d, r in zip(path, directions, radius)]
-        dense = kind == 'tube' and (g.get('helix') or g.get('bend_radius') is not None)
+        dense = kind == 'tube' and g.get('bend_radius') is not None
         return _hull_chain(rings, directions if dense else None)
     if kind == 'loft':
         from .shape_draft import loft_rings
@@ -244,8 +282,34 @@ def ruled_loft(rings, outlines):
         faces = faces[:, ::-1]
     solid = Manifold(Mesh(vert_properties=points.astype(np.float32), tri_verts=faces.astype(np.uint32)))
     if solid.is_empty() or abs(solid.volume()) < 1e-12:
-        return None
+        return _wound_loft(points, outlines, count, size)
     return solid
+
+
+def _wound_loft(points, outlines, count, size):
+    """The same loft with its faces wound by the order of the corners alone: which
+    way a side of a concave section faces cannot be told from its centre, and the caps of sections given clockwise
+    came out empty."""
+    from manifold3d import Mesh, triangulate
+    triangles = []
+    for s in range(count - 1):
+        for j in range(size):
+            v0, v1 = s * size + j, s * size + (j + 1) % size
+            triangles += [(v0, v1, v1 + size), (v0, v1 + size, v0 + size)]
+    for ring, along in ((0, False), (count - 1, True)):
+        flat = np.asarray(outlines[ring], float)
+        area = np.sum(flat[:, 0] * np.roll(flat[:, 1], -1) - np.roll(flat[:, 0], -1) * flat[:, 1])
+        order = np.arange(size) if area > 0 else np.arange(size)[::-1]
+        cap = order[np.asarray(triangulate([flat[order]]), np.int64).reshape(-1, 3)]
+        # A cap runs along the corners when its outline was counter-clockwise; the first ring needs it the other way.
+        turn = (area > 0) != along
+        triangles += [tuple(ring * size + int(v) for v in (tri[::-1] if turn else tri)) for tri in cap]
+    faces = np.asarray(triangles, np.int64)
+    corners = points[faces]
+    if float(np.einsum('ij,ij->i', corners[:, 0], np.cross(corners[:, 1], corners[:, 2])).sum()) < 0:
+        faces = faces[:, ::-1]
+    solid = Manifold(Mesh(vert_properties=points.astype(np.float32), tri_verts=faces.astype(np.uint32)))
+    return None if solid.is_empty() or abs(solid.volume()) < 1e-12 else solid
 
 
 def _panel_sector(g, sector):
@@ -257,6 +321,13 @@ def _panel_sector(g, sector):
     # manifold3d turns the section from local +x toward +y about local z.
     solid = cross.revolve(PANEL_SEGMENTS, a1 - a0).rotate((0., 0., a0 - PANEL_ANGLE_OFFSET[axis]))
     return solid.transform(_affine(AXIS_FRAMES[axis], g.get('origin') or (0., 0., 0.)))
+
+
+def mirrored_solid(solid, origin, normal):
+    """The image of a solid in the plane through origin with normal (manifold mirrors about the model origin)."""
+    if not any(origin):
+        return solid.mirror(tuple(normal))
+    return solid.translate(tuple(-v for v in origin)).mirror(tuple(normal)).translate(tuple(origin))
 
 
 def _rotation(angles):
@@ -276,31 +347,19 @@ def derived_solid(node, solids):
         return Manifold.batch_boolean([item.transform(transform) for item in inputs], OpType.Add) \
             if len(inputs) > 1 else inputs[0].transform(transform)
     if kind == 'mirror':
-        normal = MIRROR_NORMALS[g['plane']]
-        mirrored = [item.mirror(normal) for item in inputs]
+        mirrored = [mirrored_solid(item, *mirror_plane(g)) for item in inputs]
         return Manifold.batch_boolean(mirrored, OpType.Add) if len(mirrored) > 1 else mirrored[0]
     if kind == 'pattern':
-        copies = []
-        for index in range(1, g['count']):
-            if 'step' in g:
-                shift = tuple(index * np.asarray(g['step'], float))
-                copies += [item.translate(shift) for item in inputs]
-            else:
-                e = np.eye(3)[AXES.index(g['axis'])]
-                angle = 2 * math.pi * index / g['count']
-                cross = np.array([[0, -e[2], e[1]], [e[2], 0, -e[0]], [-e[1], e[0], 0]])
-                turn = math.cos(angle) * np.eye(3) + math.sin(angle) * cross + (1 - math.cos(angle)) * np.outer(e, e)
-                center = np.asarray(g['center'], float)
-                transform = _affine(turn, center - turn @ center)
-                copies += [item.transform(transform) for item in inputs]
+        copies = [item.transform(motion) for motion in pattern_motions(g) for item in inputs]
         return Manifold.batch_boolean(copies, OpType.Add) if len(copies) > 1 else copies[0]
     if kind == 'combine':
         if g['operation'] == 'union':
             return Manifold.batch_boolean(inputs, OpType.Add)
         if g['operation'] == 'intersection':
             return Manifold.batch_boolean(inputs, OpType.Intersect)
-        tools = Manifold.batch_boolean(inputs[1:], OpType.Add) if len(inputs) > 2 else inputs[1]
-        return inputs[0] - tools
+        count = int(g.get('targets') or 1)
+        tools = Manifold.batch_boolean(inputs[count:], OpType.Add) if len(inputs) > count + 1 else inputs[count]
+        return (Manifold.batch_boolean(inputs[:count], OpType.Add) if count > 1 else inputs[0]) - tools
     if kind in {'fillet', 'chamfer'}:
         # Rounded or bevelled edges stay inside the sharp body; its extents are kept.
         return inputs[0]
@@ -316,13 +375,14 @@ def _trimesh(solid):
 def extrude_tool(plan, outline, start, length):
     """The solid an extrude adds or takes away: its outline swept length mm along the direction from start mm,
     drafted (holes shrink as the region grows), or None when the draft turns an edge over."""
-    from .shape_freeform import contour_ring, draft_rate, extrude_contours, to_plane
+    from .shape_freeform import contour_ring, contour_steps, draft_rate, extrude_contours, to_plane
     frame, sign = outline['frame'], plan['sign']
     contours = extrude_contours(outline)
     if not draft_rate(plan):
-        # A right-handed local frame with z along the direction: (x, sign y, sign n); v becomes sign v.
+        # A right-handed local frame with z along the direction: (x, sign y, sign n); v becomes sign v. An extrude that
+        # runs aslant has its own z: the shear of the same body, as long along that way.
         matrix = np.column_stack([frame['x_axis'], np.asarray(frame['y_axis']) * sign,
-                                  np.asarray(frame['normal']) * sign])
+                                  np.asarray(plan['slant'] if plan.get('slant') else np.asarray(frame['normal']) * sign)])
         polygons = []
         for contour in contours:
             points = np.array([(u, sign * v) for u, v in contour['points']], float)
@@ -337,23 +397,29 @@ def extrude_tool(plan, outline, start, length):
             start, length = start - CUT_MARGIN, length + CUT_MARGIN
         solid = section.extrude(length).translate((0., 0., start))
         return solid.transform(_affine(matrix, frame['origin']))
-    parts = {False: [], True: []}
+    parts = {}
     for contour in contours:
-        # Holes reach a little past both caps, so that no face of the difference is coplanar.
+        # Holes reach a little past both caps, so that no face of the difference is coplanar. A tapered cut starts a
+        # little before its plane: with the plane in the face it cuts (24.972 has no exact binary form) a film of no
+        # thickness closed the slot, and the body fell into two.
         margin = .01 if contour['hole'] else 0.
-        stations = (start - margin, start + length + margin)
+        early = max(margin, CUT_MARGIN) if plan['operation'] == 'cut' else margin
+        stations = (start - early, start + length + margin)
         rings = [contour_ring(outline, plan, contour, w) for w in stations]
-        if any(ring is None for ring in rings):
+        steps = [rings] if all(ring is not None for ring in rings) else contour_steps(outline, plan, contour, *stations)
+        if not steps:
             return None
-        flat = [[to_plane(frame, p)[:2] for p in ring] for ring in rings]
-        part = ruled_loft([np.asarray(ring, float) for ring in rings], flat)
-        if part is None:
-            return None
-        parts[contour['hole']].append(part)
-    solid = Manifold.batch_boolean(parts[False], OpType.Add) if len(parts[False]) > 1 else parts[False][0]
-    if parts[True]:
-        holes = Manifold.batch_boolean(parts[True], OpType.Add) if len(parts[True]) > 1 else parts[True][0]
-        solid = solid - holes
+        for step in steps:
+            flat = [[to_plane(frame, p)[:2] for p in ring] for ring in step]
+            part = ruled_loft([np.asarray(ring, float) for ring in step], flat)
+            if part is None:
+                return None
+            parts.setdefault(contour['depth'], []).append(part)
+    # Outer loops less their holes, with the islands in those less their own: level by level.
+    solid = None
+    for depth in sorted(parts):
+        level = Manifold.batch_boolean(parts[depth], OpType.Add) if len(parts[depth]) > 1 else parts[depth][0]
+        solid = level if solid is None else solid - level if depth % 2 else solid + level
     return solid
 
 
@@ -476,18 +542,19 @@ def _first_exit(solid, start, direction, limit):
     return None
 
 
-def thin_skins(node, solids, result, owners, primitives, limit=GAP_LIMIT_MM):
+def thin_skins(node, solids, result, owners, primitives, limit=GAP_LIMIT_MM, material=None):
     """Skins thinner than limit that a difference leaves between a cut face and a parallel face.
 
     A ray from every cut face goes into the material that remains. Where it leaves again
     through a face of the target within limit, and that face is parallel to the cut (within
     5 degrees), the cutter stops just short of the surface: the native body keeps a skin a
-    few hundredths of a millimetre thick, or fails to build. Returns warning records.
+    few hundredths of a millimetre thick, or fails to build. material(point) tells whether the part has
+    anything at a place of the draft (shape_corners: a fillet may have taken it). Returns warning records.
     """
-    seeds = node['geometry']['seeds']
-    target = solids[seeds[0]]
+    seeds, count = node['geometry']['seeds'], int(node['geometry'].get('targets') or 1)
+    target = solids[seeds[0]] if count == 1 else Manifold.batch_boolean([solids[s] for s in seeds[:count]], OpType.Add)
     tool_ids = set()
-    for seed in seeds[1:]:
+    for seed in seeds[count:]:
         tool_ids |= set(int(i) for i in solids[seed].to_mesh().run_original_id)
     if result is None or result.is_empty():
         return []
@@ -518,6 +585,8 @@ def thin_skins(node, solids, result, owners, primitives, limit=GAP_LIMIT_MM):
         # The far face belongs to the target when the uncut target ends at the same place.
         before = _first_exit(target, begin, direction, reach)
         if before is None or abs(before[0] - exit_[0]) > 1e-4:
+            continue
+        if material is not None and not material(begin):
             continue
         cutter = owners.get(int(origin[source]))
         gap = exit_[0] + 1e-5
@@ -567,12 +636,23 @@ class DraftSolids:
         self.sheets = {}          # surface component -> (vertices, faces) of its open draft mesh
         self.meshes = {}          # knit -> its welded mesh when it does not close into a solid
         self.errors = {}          # component -> {code, details} of a domain error raised by its draft
+        self.nodes = {}           # component -> its node, for what the draft leaves out (shape_corners)
+        self._rounded = None
 
     def _register(self, name, solid):
         solid = solid.as_original()
         self.owners[int(solid.original_id())] = name
         self.primitives[name] = solid
         return solid
+
+    def _material(self, targets):
+        """material(point) of thin_skins for the bodies a cut goes through; None when no fillet or chamfer is in them."""
+        from .shape_corners import Rounded
+        if self._rounded is None:
+            self._rounded = Rounded(self.nodes, self.solids, self.owners, self.primitives)
+        if not any(self._rounded.under(name) for name in targets):
+            return None
+        return lambda point: any(self._rounded.has(name, point) for name in targets)
 
     def add(self, node):
         name = node['id']
@@ -595,8 +675,15 @@ class DraftSolids:
                     base = Manifold.batch_boolean(scope, OpType.Add) if len(scope) > 1 else scope[0]
                     pseudo = {'id': name, 'geometry': {'seeds': [plan['scope'][0], name]}}
                     for skin in thin_skins(pseudo, {plan['scope'][0]: base, name: tools[0]}, solid, self.owners,
-                                           self.primitives):
+                                           self.primitives, material=self._material(plan['scope'])):
                         self.skins.append({**skin, 'cut': name})
+            elif node['kind'] in SWEPT_KINDS:
+                from .shape_sweeps import solid as swept_solid
+                solid, estimated = swept_solid(node['kind'], name, self.plans, self.solids)
+                if estimated:
+                    self.estimated.add(name)
+                if solid is not None and node['kind'] != 'scale':
+                    solid = self._register(name, solid)
             elif node['kind'] == 'groove':
                 # The tube of a groove is far below the draft resolution: the host solid stands for it (estimated).
                 solid = self.solids.get(self.plans[name]['host'])
@@ -624,7 +711,7 @@ class DraftSolids:
         name, kind, g = node['id'], node['kind'], node['geometry']
         seeds = g.get('seeds') or []
         if kind == 'mirror':
-            parts = [mirror_sheet(self.sheets[key], g['plane']) for key in seeds if key in self.sheets]
+            parts = [mirror_sheet(self.sheets[key], g) for key in seeds if key in self.sheets]
             offsets = np.cumsum([0] + [len(part[0]) for part in parts[:-1]])
             self.sheets[name] = (np.vstack([part[0] for part in parts]),
                                  np.vstack([part[1] + offset for part, offset in zip(parts, offsets)]))
@@ -640,6 +727,8 @@ class DraftSolids:
             self.sheets[name] = draft['sheet']
         if draft.get('mesh') is not None and draft.get('solid') is None:
             self.meshes[name] = draft['mesh']
+        for number in draft.get('face_ids') or []:
+            self.owners[int(number)] = name     # the faces a sheet leaves on a body belong to the cut, as natively
         solid = draft.get('solid')
         if solid is not None and kind in ('knit', 'thicken'):
             solid = self._register(name, solid)
@@ -653,7 +742,9 @@ class DraftSolids:
             return self._register(name, solid)
         solid = derived_solid(node, self.solids)
         if solid is not None and node['kind'] == 'combine' and node['geometry']['operation'] == 'difference':
-            for skin in thin_skins(node, self.solids, solid, self.owners, self.primitives):
+            targets = node['geometry']['seeds'][:int(node['geometry'].get('targets') or 1)]
+            for skin in thin_skins(node, self.solids, solid, self.owners, self.primitives,
+                                   material=self._material(targets)):
                 self.skins.append({**skin, 'cut': name})
         elif solid is not None and node['kind'] == 'combine':
             self._contacts(node)

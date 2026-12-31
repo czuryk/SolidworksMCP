@@ -12,7 +12,8 @@ Every call was measured on SW2026 SP2.1 (6.39, outputs/mcp638/probe_s5*.py):
 - thicken: the sheet body (mark 1), FeatureBossThicken(t, side, 0, False, False, False, True): side 0 grows along
   the face normal, 1 against it, 2 both; the sheet is absorbed;
 - surface cut: the cutting sheet (mark 0), IFeatureManager.InsertCutSurface(flip, 0, True, False, [target], 0);
-  flip=False keeps the side the normal of the sheet points to; the cutting sheet stays;
+  flip=False keeps the side the normal of the sheet points to; the cutting sheet stays: the last cut that uses it
+  removes it (the sheet body, mark 0, InsertDeleteBody2(False): a feature DeleteBody, 0.2 s, the solids untouched);
 - mirror of sheets: the sheet bodies (mark 256) and the plane (mark 2), InsertMirrorFeature2(True, False, False,
   False, 0).
 The side of every one-sided operation is chosen from the normal of the sheet at the point nearest to the given
@@ -29,6 +30,7 @@ preserved curves and a new one (tests/live_shape_surfaces.py).
 
 from __future__ import annotations
 
+import logging
 import math
 
 import pythoncom
@@ -36,10 +38,14 @@ from win32com.client import VARIANT
 
 from ..shape_freeform import dot, norm, sub, unit
 from ..shape_program import ProgramError
-from .com_utils import com_get, create_select_data, typed
-from .shape_freeform import live_body, mass, ray_hits
+from .com_utils import array_r8, com_get, create_select_data, typed
+from .shape_freeform import _spline_sketch, live_body, mass, ray_hits
+from .shape_parametric import persist
+
+logger = logging.getLogger(__name__)
 
 SIDE_TOLERANCE_MM = 0.02
+EDGE_CHORD_MM = 0.005         # the edges of a surface are read at most this far off their curves
 KNIT_GAP_MM = 0.1
 
 
@@ -200,19 +206,16 @@ def inside(c, body, point):
 # Builds
 # ---------------------------------------------------------------------------------------------
 
-def build_through_curves(c, spec):
-    doc, name, plan, kind = c.doc, spec['id'], spec['freeform'], spec['kind']
-    loft = kind == 'loft_surface'
-    c.stage = 'native_' + kind
-    rows, crosses = (plan['profiles'], plan['guides']) if loft else (plan['dir1'], plan['dir2'])
-    before = sheet_names(doc)
+def through_curves(c, kind, rows, crosses=()):
+    """The sheet bodies of one native boundary or loft surface through curve sketches; its feature is the last one."""
+    doc, before = c.doc, sheet_names(c.doc)
     doc.ClearSelection2(True)
     for index, key in enumerate(rows):
         select_feature(c, key, index > 0, 1)
     for key in crosses:
         select_feature(c, key, True, 2)
     n0 = feature_count(doc)
-    if loft:
+    if kind == 'loft_surface':
         typed(doc, 'IModelDoc2').InsertLoftRefSurface2(False, False, False, 1.0, 0, 0)
     else:
         typed(doc.FeatureManager, 'IFeatureManager').InsertNetBlend2(
@@ -223,9 +226,133 @@ def build_through_curves(c, spec):
     c.require(feature_count(doc) > n0 and bool(made), f'SolidWorks made no {kind} through ' + ', '.join(rows) +
               (' and ' + ', '.join(crosses) if crosses else '') + ': the curves may cross each other, twist or not '
               'meet where they should', 'SURFACE_NATIVE_FAILED', curves=list(rows) + list(crosses))
+    return made
+
+
+def build_through_curves(c, spec):
+    name, plan, kind = spec['id'], spec['freeform'], spec['kind']
+    c.stage = 'native_' + kind
+    if plan.get('rails'):
+        return build_strips(c, spec)
+    rows, crosses = (plan['profiles'], plan['guides']) if kind == 'loft_surface' else (plan['dir1'], plan['dir2'])
+    made = through_curves(c, kind, rows, crosses)
+    facts = {}
+    if plan.get('corners'):
+        from ..shape_sheets import corner_rails
+        shifts = section_shifts(made, plan['corners'])
+        facts = {'sections': {'match': 'guides' if crosses else 'solidworks', 'corners_checked': True}}
+        rails = None if crosses or plan.get('match') else corner_rails(plan['corners'])
+        if shifts and rails:
+            # Guides along the corners hold the match where the sides are curved (0.01 mm off the corners).
+            first = shifts
+            drop(c, c.last_feature(), kind)
+            guides = [str(com_get(_spline_sketch(c, f'{name}_Rail{number}', rail, False), 'Name'))
+                      for number, rail in enumerate(rails, start=1)]
+            made = through_curves(c, 'loft_surface', rows, guides)
+            shifts = section_shifts(made, plan['corners'])
+            facts['sections'].update(match='corner_guides', shifted_without_guides=first[:4])
+        if shifts:
+            one = shifts[0]
+            raise ProgramError(
+                'SECTION_MATCH_SHIFTED', f"{kind} '{name}': SolidWorks joined corner {one['corners'][0]} of section "
+                f"{one['sections'][0]} with corner {one['corners'][1]} of section {one['sections'][1]}: the surface "
+                'twists there, away from the draft. ' +
+                ("Leave match='auto' out: sections of straight sides are then joined by strips along the corners"
+                 if plan.get('match') == 'auto' else 'Draw the sections with straight sides and the same number of '
+                 'corners (they are joined by strips along the corners), or split the surface at that section'),
+                component=name, stage=c.stage, shifts=shifts[:8], shifted_edges=len({item['edge'] for item in shifts}))
+    facts.update(skin_deviation(c, spec, made))
     c.last_feature().Name = name
     names = name_bodies(c, name, made)
-    record(c, name, spec, sheets=names, area_mm2=area(made))
+    record(c, name, spec, sheets=names, area_mm2=area(made), **facts)
+
+
+def skin_deviation(c, spec, made, count=32):
+    """{'draft_deviation': {'max_mm', 'at_mm', 'samples'}} of a skin just built, {} when it cannot be measured.
+
+    A boundary surface passed up to 0.6 mm off its draft and the answer said nothing,
+    so sections, clearances and silhouettes taken from the draft were wrong by that much."""
+    import numpy as np
+    from ..shape_sheets import skin_mesh
+    plan = spec['freeform']
+    keys = [key for role in ('profiles', 'guides', 'dir1', 'dir2') for key in plan.get(role) or []]
+    try:
+        plans = {key: c.spec_index[key]['freeform'] for key in keys}
+        vertices = np.asarray(skin_mesh(plan, plans, spec['kind'])[0], float)
+        chosen = np.unique((np.arange(count) * .6180339887 % 1. * len(vertices)).astype(int))
+        worst, at = 0., None
+        for point in vertices[chosen]:
+            _, distance = nearest_on(c, made, [float(v) for v in point])
+            if distance > worst:
+                worst, at = distance, point
+    except Exception:
+        logger.warning('Cannot compare %s with its draft', spec['id'], exc_info=True)
+        return {}
+    return {'draft_deviation': {'max_mm': round(worst, 4), 'samples': len(chosen),
+                                **({} if at is None else {'at_mm': [round(float(v), 3) for v in at]})}}
+
+
+def edge_points(edge, chord_mm=EDGE_CHORD_MM, closed=True):
+    """One edge as a polyline in mm, at most chord_mm off the curve; [] for a closed edge with closed=False."""
+    edge = typed(edge, 'IEdge')
+    ends = [float(v) for v in list(edge.GetCurveParams2() or [])[:8]]
+    if len(ends) < 8:
+        return []
+    values = []
+    curve = typed(com_get(edge, 'GetCurve'), 'ICurve')
+    if math.dist(ends[:3], ends[3:6]) >= 1e-9:
+        values = list(curve.GetTessPts(chord_mm / 1000., 0., array_r8(ends[:3]), array_r8(ends[3:6])) or [])
+    elif not closed:
+        return []
+    if len(values) < 6:
+        values = [v for k in range(101) for v in list(curve.Evaluate(ends[6] + (ends[7] - ends[6]) * k / 100.))[:3]]
+    return [tuple(1000. * float(v) for v in values[i:i + 3]) for i in range(0, len(values) - 2, 3)]
+
+
+def edge_polylines(bodies, chord_mm=EDGE_CHORD_MM):
+    """The open edges of bodies as polylines in mm, at most chord_mm off the curve."""
+    lines = [edge_points(edge, chord_mm, closed=False) for body in bodies for edge in body.GetEdges() or []]
+    return [line for line in lines if line]
+
+
+def section_shifts(bodies, sections):
+    from ..shape_sheets import match_shifts
+    return match_shifts(edge_polylines(bodies), sections)
+
+
+def build_strips(c, spec):
+    """Closed sections joined corner k to corner k: a curve along every corner, a surface between neighbouring
+    curves and one knit. SolidWorks has nothing left to match, and it was twice as fast as six guide curves."""
+    from ..shape_sheets import STRIP_TOLERANCE_MM
+    doc, name, rails = c.doc, spec['id'], spec['freeform']['rails']
+    curves = [str(com_get(_spline_sketch(c, f'{name}_Rail{number}', rail, False), 'Name'))
+              for number, rail in enumerate(rails, start=1)]
+    sides = []
+    for number, curve in enumerate(curves, start=1):
+        made = through_curves(c, 'boundary_surface', [curve, curves[number % len(curves)]])
+        c.require(len(made) == 1, f'Side {number} of {name} came out as {len(made)} surfaces', 'SURFACE_NATIVE_FAILED',
+                  side=number)
+        feature = c.last_feature()
+        feature.Name = f'{name}_Side{number}'
+        c.feature_refs[str(com_get(feature, 'Name'))] = persist(doc, feature)
+        sides += name_bodies(c, f'{name}_Side{number}', made)
+    before = sheet_names(doc) - set(sides)
+    doc.ClearSelection2(True)
+    for index, side in enumerate(sides):
+        select_body(c, find_sheet(c, side), index > 0, 1, 'a side to knit')
+    n0 = feature_count(doc)
+    tolerance = STRIP_TOLERANCE_MM / 1000.
+    typed(doc.FeatureManager, 'IFeatureManager').InsertSewRefSurface(False, False, True, tolerance,
+                                                                     max(KNIT_GAP_MM / 1000., 2 * tolerance))
+    doc.ClearSelection2(True)
+    made = [b for b in sheet_bodies(doc) if str(com_get(b, 'Name')) not in before]
+    c.require(feature_count(doc) > n0 and len(made) == 1, f'The {len(sides)} sides of {name} do not knit into one '
+              'surface', 'SURFACE_NATIVE_FAILED', surfaces=len(made))
+    c.last_feature().Name = name
+    names = name_bodies(c, name, made)
+    record(c, name, spec, sheets=names, area_mm2=area(made),
+           sections={'match': 'corners', 'strips': len(sides), 'open_loops': len(open_loops(made))},
+           **skin_deviation(c, spec, made))
 
 
 def open_loops(bodies):
@@ -263,9 +390,40 @@ def loop_distance(edges, point):
     return best
 
 
+def build_levels(c, spec):
+    """The planar surface of an outline with islands: a sketch (<name>_Level1 ...) and a feature (<name>_Area1 ..., the last
+    one <name>) per level, which SolidWorks does not make of the one sketch of the outline."""
+    from .shape_freeform import outline_sketch
+    doc, name, plan = c.doc, spec['id'], spec['freeform']
+    made, count = [], len(plan['levels'])
+    for number, loops in enumerate(plan['levels'], start=1):
+        label = f'{name}_Level{number}'
+        outline_sketch(c, plan['plane'], loops, label)
+        before = sheet_names(doc)
+        select_feature(c, label, False, 0)
+        n0 = feature_count(doc)
+        typed(doc, 'IModelDoc2').InsertPlanarRefSurface()
+        doc.ClearSelection2(True)
+        c.require(feature_count(doc) > n0, f'SolidWorks made no planar surface of level {number} of the outline '
+                  f"{plan['outline']}", 'SURFACE_NATIVE_FAILED', level=number)
+        feature = c.last_feature()
+        if number < count:
+            feature.Name = f'{name}_Area{number}'
+            c.feature_refs[f'{name}_Area{number}'] = persist(doc, feature)
+        else:
+            feature.Name = name
+        made += [str(com_get(b, 'Name')) for b in sheet_bodies(doc) if str(com_get(b, 'Name')) not in before]
+    bodies = [find_sheet(c, body) for body in made]
+    names = name_bodies(c, name, bodies)
+    record(c, name, spec, sheets=names, area_mm2=area([find_sheet(c, body) for body in names]), levels=count)
+    consume(c, [plan['outline']], name)
+
+
 def build_planar(c, spec):
     doc, name, plan = c.doc, spec['id'], spec['freeform']
     c.stage = 'native_planar_surface'
+    if plan.get('levels'):
+        return build_levels(c, spec)
     before = sheet_names(doc)
     doc.ClearSelection2(True)
     facts = {}
@@ -283,8 +441,21 @@ def build_planar(c, spec):
     typed(doc, 'IModelDoc2').InsertPlanarRefSurface()
     doc.ClearSelection2(True)
     made = [b for b in sheet_bodies(doc) if str(com_get(b, 'Name')) not in before]
-    c.require(feature_count(doc) > n0 and bool(made), 'SolidWorks made no planar surface: the boundary is not closed '
-              'or not planar', 'SURFACE_NATIVE_FAILED', **facts)
+    if feature_count(doc) <= n0 or not made:
+        from .native_refusals import FLAT_MM, loop_plane
+        off = {}
+        if 'outline' not in plan:
+            # The refused command leaves the edges it was given disconnected (RPC_E_DISCONNECTED): find them again.
+            try:
+                off = loop_plane(min(open_loops(live_sheets(c, plan['sheet'], 'The sheet')),
+                                     key=lambda edges: loop_distance(edges, plan['at'])))
+            except Exception:
+                logger.warning('Cannot measure the loop of %s after the refusal', name, exc_info=True)
+        c.require(off.get('deviation_mm', 0.) <= FLAT_MM, f"SolidWorks made no planar surface: the open edge loop of "
+                  f"{plan.get('sheet')} nearest to at lies up to {off.get('deviation_mm')} mm off one plane",
+                  'PLANAR_SURFACE_NOT_PLANAR', **facts, **off)
+        c.require(False, 'SolidWorks made no planar surface: the boundary is not closed or not planar',
+                  'SURFACE_NATIVE_FAILED', **facts, **off)
     c.last_feature().Name = name
     names = name_bodies(c, name, made)
     record(c, name, spec, sheets=names, area_mm2=area(made), **facts)
@@ -481,6 +652,28 @@ def build_cut(c, spec):
     volume, _ = mass(result)
     record(c, name, spec, solids=names, volume_mm3=round(volume, 4), cut={'flip': flip, 'attempts': attempts})
     consume(c, [plan['target']], name)
+    if plan.get('removes_sheet'):
+        c.feature_refs[name] = persist(doc, c.a._find_feature(doc, name))        # the cut is listed before the removal
+        remove_sheet(c, plan['sheet'], name + '_SheetRemoved')
+        consume(c, [plan['sheet']], name)
+
+
+def remove_sheet(c, component, feature_name):
+    """Take the sheet of a component out of the part (Delete Body): no later component needs it."""
+    doc = c.doc
+    solids, bodies = c.body_names(), live_sheets(c, component, 'The cutting sheet')
+    names = {str(com_get(b, 'Name')) for b in bodies}
+    doc.ClearSelection2(True)
+    for index, body in enumerate(bodies):
+        select_body(c, body, index > 0, 0, 'the cutting sheet')
+    n0 = feature_count(doc)
+    typed(doc.FeatureManager, 'IFeatureManager').InsertDeleteBody2(False)
+    doc.ClearSelection2(True)
+    c.require(feature_count(doc) > n0 and not names & sheet_names(doc) and c.body_names() == solids,
+              f'SolidWorks did not remove the cutting sheet {component} alone', 'SURFACE_NATIVE_FAILED', sheet=component)
+    feature = c.last_feature()
+    feature.Name = feature_name
+    c.feature_refs[feature_name] = persist(doc, feature)
 
 
 def mirror_sheets(c, spec):
@@ -488,10 +681,11 @@ def mirror_sheets(c, spec):
     c.stage = 'native_mirror_sheets'
     seeds = [body for key in spec['seeds'] for body in live_sheets(c, key, 'The mirrored sheet')]
     before = sheet_names(doc)
+    plane = c.mirror_plane(name, {'plane': spec['plane'], 'frame': spec.get('mirror_frame')})
     doc.ClearSelection2(True)
     for index, body in enumerate(seeds):
         select_body(c, body, index > 0, 256, 'a sheet to mirror')
-    c.require(bool(c.standard_plane(spec['plane']).Select2(True, 2)), 'Cannot select the mirror plane')
+    c.require(bool(plane.Select2(True, 2)), 'Cannot select the mirror plane')
     n0 = feature_count(doc)
     typed(doc.FeatureManager, 'IFeatureManager').InsertMirrorFeature2(True, False, False, False, 0)
     doc.ClearSelection2(True)

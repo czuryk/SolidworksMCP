@@ -11,13 +11,15 @@ grouped into connected clusters with centre, box, area and depth.
 from __future__ import annotations
 
 import math
+import os
 import uuid
 from collections import Counter
 from pathlib import Path
 
 import numpy as np
 
-from . import mesh_features as features
+from . import curved_mesh, facet_error, mesh_features as features
+from .facet_winding import outward
 from .shape_program import AXES, ProgramError
 
 DEFAULT_SPACING_MM = .35
@@ -26,7 +28,15 @@ MAX_SAMPLES = 300000          # Per surface; the spacing grows when a surface ne
 PROXY_SPACING_MM = .75        # Spacing of the points that pick candidate triangles.
 CANDIDATES = 16               # Nearest proxy points whose triangles are measured exactly (more than a vertex fan).
 LARGE_CANDIDATES = 8          # Plus the nearest proxies of large triangles (see Surface).
-CHUNK = 40000
+EXACT_ABOVE_MM = .001         # Answers above this are looked at again among all triangles nearer than them.
+SAME_PLACE_MM = .02          # Of two triangles about as near as each other the one facing the point decides the side, at
+                             # most this much farther: 1 % of 75 mm took the far face of a thin wall, and its inside.
+CHUNK, LOOK_THREADS = 15000, 4
+# Threads of the tree of support points for each of several pieces, one piece takes them all: a point far from a dense
+# surface needs 0.1 ms there.
+QUERY_THREADS, MANY_POINTS = max(1, (os.cpu_count() or 4) // LOOK_THREADS), 2000
+BENT_SHARE, BENT_MM = .04, (.001, .02)      # The model is measured on its curved faces, not on the facets that show them,
+                                            # to this share of the tolerance (curved_mesh).
 MAX_CLUSTERS = 20
 SPLIT_EXTENT_MM = 15.         # A wider region is split into its deeper cores (times the detail scale).
 MESH_SUFFIXES = {'.stl', '.obj', '.ply', '.off', '.glb', '.gltf', '.3mf'}
@@ -107,13 +117,7 @@ def _load_reference(source, matrix):
     mesh = trimesh.load(str(source), force='mesh', process=True)
     if mesh is None or len(mesh.faces) == 0:
         raise ProgramError('REFERENCE_EMPTY', 'The reference mesh has no triangles')
-    try:
-        if mesh.is_watertight:
-            trimesh.repair.fix_normals(mesh)
-        else:
-            trimesh.repair.fix_winding(mesh)
-    except Exception:
-        pass        # An open mesh keeps its own winding; signs follow its triangle normals.
+    mesh.faces = outward(mesh.vertices, mesh.faces)     # signs follow the triangle normals
     vertices = np.asarray(mesh.vertices, float) @ matrix[:3, :3].T + matrix[:3, 3]
     triangles = vertices[np.asarray(mesh.faces)]
     if np.linalg.det(matrix[:3, :3]) < 0:
@@ -135,7 +139,7 @@ def fit_translation(model_triangles, reference, iterations=12, samples=20000, tr
     rms = None
     for _ in range(iterations):
         moved = points + shift
-        signed, nearest = surface.signed_distance(moved)
+        signed, nearest = surface.signed_distance(moved, exact=False)      # most points decide, not one
         normals = surface.normals[nearest]
         keep = np.abs(signed) <= np.quantile(np.abs(signed), trim)
         # Point-to-plane step: move along the surface normals by the signed distance.
@@ -238,9 +242,10 @@ def _closest_on_triangles(p, a, b, c):
 class Surface:
     """A triangle surface prepared for nearest-point queries."""
 
-    def __init__(self, triangles, spacing, candidates=None):
+    def __init__(self, triangles, spacing, candidates=None, parents=None):
+        """parents: the number to answer for every triangle in place of its own (a refined mesh)."""
         from scipy.spatial import cKDTree
-        self.candidates = int(candidates or CANDIDATES)
+        self.candidates, self.parents = int(candidates or CANDIDATES), parents
         self.triangles = np.asarray(triangles, float)
         self.normals, self.areas = _normals(self.triangles)
         points, owner = _proxies(self.triangles, spacing)
@@ -263,37 +268,96 @@ class Surface:
         self.large_tree, self.large_owner = None, None
         if large.any() and not large.all():
             self.large_tree, self.large_owner = cKDTree(points[large]), owner[large]
+        self.boxes = None
 
-    def signed_distance(self, points):
-        """(signed distance, nearest triangle) of points; positive is outside, along the normal."""
+    def _measure(self, points, owner, triangle):
+        """(distance, side along the normal) of points[owner] to the triangles, pair by pair."""
+        tri, place = self.triangles[triangle], points[owner]
+        offset = place - _closest_on_triangles(place, tri[:, 0], tri[:, 1], tri[:, 2])
+        return np.linalg.norm(offset, axis=1), np.einsum('ij,ij->i', offset, self.normals[triangle])
+
+    def _look_again(self, points, signed, nearest):
+        """The first answer comes from the triangles of the nearest support points and may be too large: beside
+        small details their facets took every place, and the long face under the point was not measured (1.49 mm on a
+        part compared with itself). Every triangle whose box is nearer than the first answer is measured here; the
+        answers are changed in place."""
+        length = np.abs(signed)
+        chosen = np.flatnonzero(length > EXACT_ABOVE_MM)
+        if not len(chosen):
+            return
+        owner, triangle = self.boxes.within(points[chosen], length[chosen] - EXACT_ABOVE_MM)
+        if not len(owner):
+            return
+        least = length[chosen]
+        np.minimum.at(least, owner, self._measure(points[chosen], owner, triangle)[0])
+        better = np.flatnonzero(least < length[chosen] - EXACT_ABOVE_MM)
+        if not len(better):
+            return
+        # The side and the triangle as in the first look: of those about as near as the nearest one, the triangle that
+        # faces the point most squarely.
+        rows, least = chosen[better], least[better]
+        owner, triangle = self.boxes.within(points[rows], least * (1. + 1e-2) + 2e-6)
+        distance, side = self._measure(points[rows], owner, triangle)
+        facing = np.where(distance <= least[owner] + np.minimum(1e-2 * least[owner], SAME_PLACE_MM) + 1e-6,
+                          np.abs(side) / np.maximum(distance, 1e-12), -1.)
+        order = np.lexsort((facing, owner))
+        best = order[np.append(np.flatnonzero(np.diff(owner[order])), len(order) - 1)]
+        signed[rows] = np.where(side[best] >= 0, least, -least)
+        nearest[rows] = triangle[best]
+
+    def signed_distance(self, points, exact=True):
+        """(signed distance, nearest triangle) of points; positive is outside, along the normal. exact=False leaves out
+        the second look (_look_again): the answers are upper bounds then."""
+        points = np.asarray(points, float)
         signed = np.empty(len(points))
         nearest = np.empty(len(points), dtype=np.int64)
+        if exact and self.boxes is None and len(points):
+            from .triangle_boxes import TriangleBoxes
+            self.boxes = TriangleBoxes(self.triangles)
+
+        starts = range(0, len(points), CHUNK)
+        workers = 1 if len(points) < MANY_POINTS else QUERY_THREADS * (LOOK_THREADS if len(starts) == 1 else 1)
+
+        def look(start):
+            piece = slice(start, start + CHUNK)
+            signed[piece], nearest[piece] = self._first_look(points[piece], workers)
+            if exact:
+                self._look_again(points[piece], signed[piece], nearest[piece])
+
+        if len(starts) <= 1:
+            for start in starts:
+                look(start)
+        else:
+            # numpy and the tree let go of the interpreter in these array operations: four threads take a third of the
+            # time.
+            from concurrent.futures import ThreadPoolExecutor
+            with ThreadPoolExecutor(LOOK_THREADS) as pool:
+                list(pool.map(look, starts))
+        return signed, nearest if self.parents is None else self.parents[nearest]
+
+    def _first_look(self, points, workers=1):
+        """signed_distance measured to the triangles of the nearest support points only."""
         count = min(self.candidates, len(self.owner))
         extra = min(LARGE_CANDIDATES, len(self.large_owner)) if self.large_tree is not None else 0
-        for start in range(0, len(points), CHUNK):
-            chunk = points[start:start + CHUNK]
-            _, index = self.tree.query(chunk, k=count, workers=-1)
-            candidates = self.owner[index.reshape(len(chunk), count)]   # (P, k) triangle ids
-            if extra:
-                _, more = self.large_tree.query(chunk, k=extra, workers=-1)
-                candidates = np.concatenate([candidates, self.large_owner[more.reshape(len(chunk), extra)]], axis=1)
-            tri = self.triangles[candidates]                         # (P, k, 3, 3)
-            p = np.repeat(chunk[:, None, :], candidates.shape[1], axis=1)
-            closest = _closest_on_triangles(p, tri[..., 0, :], tri[..., 1, :], tri[..., 2, :])
-            offset = p - closest
-            distance = np.linalg.norm(offset, axis=-1)
-            length = distance.min(axis=1)
-            # The side: of the triangles about as near as the nearest, the one that faces the
-            # point most squarely. Beside an edge two faces are almost equally near and the
-            # offset runs along one of them; its normal would give either sign.
-            side = np.einsum('pki,pki->pk', offset, self.normals[candidates])
-            facing = np.abs(side) / np.maximum(distance, 1e-12)
-            tie = distance <= length[:, None] * (1. + 1e-2) + 1e-6
-            best = np.argmax(np.where(tie, facing, -1.), axis=1)
-            rows = np.arange(len(chunk))
-            signed[start:start + CHUNK] = np.where(side[rows, best] >= 0, length, -length)
-            nearest[start:start + CHUNK] = candidates[rows, best]
-        return signed, nearest
+        _, index = self.tree.query(points, k=count, workers=workers)
+        candidates = self.owner[index.reshape(len(points), count)]       # (P, k) triangle ids
+        if extra:
+            _, more = self.large_tree.query(points, k=extra, workers=workers)
+            candidates = np.concatenate([candidates, self.large_owner[more.reshape(len(points), extra)]], axis=1)
+        tri = self.triangles[candidates]                                 # (P, k, 3, 3)
+        p = np.repeat(points[:, None, :], candidates.shape[1], axis=1)
+        offset = p - _closest_on_triangles(p, tri[..., 0, :], tri[..., 1, :], tri[..., 2, :])
+        distance = np.linalg.norm(offset, axis=-1)
+        length = distance.min(axis=1)
+        # The side: of the triangles about as near as the nearest, the one that faces the point most squarely. Beside
+        # an edge two faces are almost equally near and the offset runs along one of them; its normal would give
+        # either sign.
+        side = np.einsum('pki,pki->pk', offset, self.normals[candidates])
+        facing = np.abs(side) / np.maximum(distance, 1e-12)
+        tie = distance <= (length + np.minimum(1e-2 * length, SAME_PLACE_MM))[:, None] + 1e-6
+        best = np.argmax(np.where(tie, facing, -1.), axis=1)
+        rows = np.arange(len(points))
+        return np.where(side[rows, best] >= 0, length, -length), candidates[rows, best]
 
 
 def _statistics(values):
@@ -448,6 +512,20 @@ def interface_samples(points, sample_bodies, triangles, triangle_bodies, toleran
     return result
 
 
+TOUCH_MM = .02
+
+
+def _joint_samples(points, part_of, reference, parts, keep, to_model, tolerance, spacing):
+    """Samples of several reference meshes on their faces against each other, inside the model: deep in it with a gap
+    of up to the tolerance between the meshes (a peg in its socket), at any depth where the meshes touch."""
+    result = np.zeros(len(points), bool)
+    for depth, gap in ((tolerance, tolerance), (TOUCH_MM, TOUCH_MM)):
+        chosen = np.flatnonzero(keep & ~result & (to_model < -depth))
+        if len(chosen):
+            result[chosen] = interface_samples(points[chosen], part_of[chosen], reference, parts, gap, spacing)
+    return result
+
+
 def max_location(points, deviation, keep, owners=None):
     """Where the largest deviation is: point, value and the owning triangle, whatever the cluster areas."""
     index = np.flatnonzero(keep)
@@ -544,8 +622,11 @@ def validate_accept(items):
 def compare_meshes(model, reference, tolerance_mm=.2, exclude=None, spacing_mm=None,
                    max_clusters=MAX_CLUSTERS, include=None, visible_only=False, ignore_interfaces=False, *,
                    metrics=None, normal_threshold_deg=8., crease_angle_deg=25., crease_step_mm=None,
-                   accept=None, sections=None, reference_oriented=True, max_findings=12):
-    """model: {'triangles' (N,3,3), 'body' (N,) names index, 'bodies' [names], ...}; reference (M,3,3).
+                   accept=None, sections=None, reference_oriented=True, max_findings=12, reference_parts=None,
+                   ignore_inside=False, every_cluster=False):
+    """model: {'triangles' (N,3,3), 'body' (N,) names index, 'bodies' [names], 'normals' (N,3,3) of the faces at the
+    corners, ...}; reference (M,3,3). With the normals the model is measured on its curved faces, not on the facets that
+    show them (curved_mesh).
 
     Returns the deviation statistics both ways and the clusters beyond tolerance_mm; cluster
     records carry '_members' (sample indices) and '_side' for the caller to name components.
@@ -562,6 +643,12 @@ def compare_meshes(model, reference, tolerance_mm=.2, exclude=None, spacing_mm=N
     (CREASE_SHIFT, CREASE_MISSING, CREASE_EXTRA). accept zones leave the statistics, maximum and
     clusters like exclude, but are measured on their own against max_mm. sections compares
     profiles station by station (creases and slopes).
+
+    reference_parts (an index per reference triangle) names the mesh each triangle came from (reference_set): their
+    faces against each other are no surface of the whole, so samples there deep inside the model are left out and
+    'references' tells how much of every mesh the model covers; ignore_inside leaves out every reference sample deep
+    inside the model. every_cluster lists clusters of any area. What the facets of a curved reference explain, by the
+    bend of the model's face under them, is taken off the sub-tolerance offsets (reference_facets).
 
     Nothing is tuned to one model size or mesh density: spacing_mm=None picks 0.35 mm (finer on
     small parts), every other length follows detail_scale_mm (the size of the compared region),
@@ -585,7 +672,13 @@ def compare_meshes(model, reference, tolerance_mm=.2, exclude=None, spacing_mm=N
     reference = np.asarray(reference, float)
     if spacing_mm is None:
         spacing_mm = auto_spacing(model_triangles, reference)
-    model_points, model_owner, model_area, model_spacing = sample_surface(model_triangles, spacing_mm)
+    curved, parents, corner_normals = model_triangles, None, model.get('normals')
+    if corner_normals is not None:
+        curved, parents = curved_mesh.refine(model_triangles, corner_normals, float(np.clip(BENT_SHARE * tolerance_mm,
+                                                                                            *BENT_MM)), model.get('body'))
+    model_points, model_owner, model_area, model_spacing = sample_surface(curved, spacing_mm)
+    if parents is not None:
+        model_owner = parents[model_owner]
     reference_points, reference_owner, reference_area, reference_spacing = sample_surface(reference, spacing_mm, seed=11)
     names = np.asarray(model.get('bodies') or [])
     triangle_bodies = names[np.asarray(model['body'])] if len(names) and 'body' in model else None
@@ -628,10 +721,18 @@ def compare_meshes(model, reference, tolerance_mm=.2, exclude=None, spacing_mm=N
     extent = float((bounds[1] - bounds[0]).max()) if bounds is not None else 0.
     scale = features.detail_scale(extent)
     proxy = PROXY_SPACING_MM * min(scale, 1.)
-    model_surface = Surface(model_triangles, max(model_spacing, proxy))
+    model_surface = Surface(curved, max(model_spacing, proxy), parents=parents)
     reference_surface = Surface(reference, max(reference_spacing, proxy))
     to_reference, nearest_reference = reference_surface.signed_distance(model_points)
     to_model, nearest_model = model_surface.signed_distance(reference_points)
+    part_of = None if reference_parts is None else np.asarray(reference_parts)[reference_owner]
+    if ignore_inside or part_of is not None:
+        inner = to_model < -tolerance_mm
+        if not ignore_inside:
+            inner = _joint_samples(reference_points, part_of, reference, np.asarray(reference_parts), keep_reference,
+                                   to_model, tolerance_mm, reference_spacing)
+        filters['inside_model'] = {'reference': int((keep_reference & inner).sum())}
+        keep_reference &= ~inner
     # Accepted zones: intentional differences measured on their own, out of max and clusters.
     accepted = []
     for zone in accepted_zones:
@@ -650,7 +751,7 @@ def compare_meshes(model, reference, tolerance_mm=.2, exclude=None, spacing_mm=N
         keep_reference &= ~on_reference
     outside = keep_model & (to_reference > tolerance_mm)
     missing = keep_reference & (to_model > tolerance_mm)
-    minimum = max(4 * max(model_spacing, reference_spacing) ** 2, .05)
+    minimum = 0. if every_cluster else max(4 * max(model_spacing, reference_spacing) ** 2, .05)
     extra, dropped_extra = clusters(model_points[outside], to_reference[outside], model_area, model_spacing,
                                     'MODEL_OUTSIDE_REFERENCE', minimum, tolerance_mm, SPLIT_EXTENT_MM * scale)
     absent, dropped_absent = clusters(reference_points[missing], to_model[missing], reference_area,
@@ -685,8 +786,11 @@ def compare_meshes(model, reference, tolerance_mm=.2, exclude=None, spacing_mm=N
     }
     if accepted:
         result['accepted'] = accepted
+    if part_of is not None:
+        from .reference_set import coverage
+        result['references'] = coverage(part_of, keep_reference, to_model, reference_area, tolerance_mm)
     reference_normals, _ = _normals(reference)
-    model_normals = model_surface.normals
+    model_normals, _ = _normals(model_triangles)
     spacing = max(model_spacing, reference_spacing)
     findings = []
     angles = None
@@ -746,7 +850,16 @@ def compare_meshes(model, reference, tolerance_mm=.2, exclude=None, spacing_mm=N
                                          normal_threshold_deg, min_area_mm2=max(6. * scale ** 2, 50 * spacing ** 2),
                                          spacing=reference_spacing))
     if 'subtolerance' in wanted:
-        findings.extend(face_offsets(reference_points, reference_area, keep_reference, sample_face, to_model,
+        # The facets of a curved reference stand off the surface they were made from: a model on the true surface is
+        # not offset by that much.
+        off = _reference_facets(model_triangles, corner_normals, nearest_model, reference, reference_points,
+                                reference_owner, keep_reference & (np.abs(to_model) <= 2. * tolerance_mm),
+                                crease_angle_deg, reference_oriented)
+        errors = facet_error.summary(np.abs(off), np.ones(len(off)))
+        if errors:
+            result['reference_facets'] = errors
+        beyond = to_model + off
+        findings.extend(face_offsets(reference_points, reference_area, keep_reference, sample_face, beyond,
                                      nearest_model, tolerance_mm,
                                      min_area_mm2=max(20. * scale ** 2, 150 * spacing ** 2),
                                      spacing=reference_spacing))
@@ -755,7 +868,8 @@ def compare_meshes(model, reference, tolerance_mm=.2, exclude=None, spacing_mm=N
                                         reference_points[keep_reference], crease_angle_deg, crease_step_mm,
                                         tolerance_mm, model_normals=model_normals,
                                         reference_normals=reference_normals, scale=scale,
-                                        model_bodies=model.get('body'))
+                                        model_bodies=model.get('body'), reference_bodies=reference_parts,
+                                        surfaces=(model_surface, reference_surface))
         if crease_result is not None:
             summary, crease_findings, crease_points = crease_result
             result['creases'] = summary
@@ -770,7 +884,7 @@ def compare_meshes(model, reference, tolerance_mm=.2, exclude=None, spacing_mm=N
             result['_creases'] = crease_points
     if sections:
         result['sections'] = compare_sections(model_triangles, reference, sections, crease_angle_deg, scale,
-                                              model_bodies=model.get('body'))
+                                              model_bodies=model.get('body'), reference_bodies=reference_parts)
     result['finding_counts'] = dict(Counter(item['kind'] for item in findings))
     result['findings'] = interleave_findings(findings, max_findings)
     field_points = reference_points[keep_reference]
@@ -781,6 +895,28 @@ def compare_meshes(model, reference, tolerance_mm=.2, exclude=None, spacing_mm=N
     result['_reference_samples'] = (reference_points, to_model, keep_reference,
                                     None if angles is None else angles)
     return result
+
+
+def _reference_facets(model_triangles, normals, nearest, reference, points, owner, chosen, crease_deg, oriented):
+    """(P,) how far (mm, along the outside of the model) the surface a reference was made from stands off its facets at the
+    samples, 0 where not chosen. The bend of the model's face there tells it (normals at its corners): a flat face between
+    two rounds has none, though its neighbours turn from it as those of a curve do; the neighbours only bound it
+    (facet_errors)."""
+    off = np.zeros(len(points))
+    if normals is None:
+        return off
+    rises, sinks = facet_error.facet_errors(reference, crease_deg)
+    chosen = np.flatnonzero(chosen & (np.maximum(rises, sinks)[owner] > 1e-4))
+    if not len(chosen):
+        return off
+    faces, place = np.unique(nearest[chosen], return_inverse=True)
+    bends = curved_mesh.bending(model_triangles[faces], np.asarray(normals, float)[faces])
+    height = curved_mesh.stand_off(reference[owner[chosen]], points[chosen], bends[place.reshape(-1)], crease_deg)
+    above, below = rises[owner[chosen]], sinks[owner[chosen]]
+    if not oriented:
+        above = below = np.maximum(above, below)
+    off[chosen] = np.clip(height, -below, above)
+    return off
 
 
 FINDING_ORDER = ('ORIENTATION', 'CREASE_SHIFT', 'SUBTOL_SYSTEMATIC', 'CREASE_MISSING', 'DETAIL_MISMATCH',
@@ -910,11 +1046,13 @@ def _crease_bounds(*point_sets):
 
 def compare_creases(model_triangles, reference, model_points, reference_points, crease_angle_deg, step_mm,
                     tolerance_mm, *, model_normals=None, reference_normals=None, window_mm=None, scale=None,
-                    model_bodies=None):
+                    model_bodies=None, reference_bodies=None, surfaces=None):
     """Crease lines of the reference against those of the model inside the compared region.
 
     scale (detail_scale of the region) sets the default step, the crease window (2 scale), the
     search radius and the shortest line worth reporting; step_mm only makes the sections denser.
+    surfaces: (Surface of the model, Surface of the reference); a crease without a near partner
+    is looked at on them before it counts as moved, missing or extra (mesh_features.on_both).
     """
     bounds = _crease_bounds(model_points, reference_points)
     if bounds is None:
@@ -925,7 +1063,7 @@ def compare_creases(model_triangles, reference, model_points, reference_points, 
     step = step_mm or scale
     window_mm = window_mm or 2. * scale
     shared = dict(step_mm=step, min_turn_deg=crease_angle_deg, window_mm=window_mm)
-    ref = features.crease_points(reference, low, high, normals=reference_normals, **shared)
+    ref = features.crease_points(reference, low, high, normals=reference_normals, bodies=reference_bodies, **shared)
     # The model's bodies are read as one outer skin where they touch, as the reference shows them.
     mod = features.crease_points(model_triangles, low, high, normals=model_normals, bodies=model_bodies, **shared)
     # Creases of excluded regions (outside the kept samples) are not compared.
@@ -938,8 +1076,19 @@ def compare_creases(model_triangles, reference, model_points, reference_points, 
                 item[key] = item[key][keep]
     threshold = max(.3 * scale, .5 * tolerance_mm)
     shift, matched = features.match_creases(ref, mod, search_mm=max(3. * scale, 2 * tolerance_mm + scale))
+    known = None
+    if surfaces is not None and len(shift):
+        far = np.flatnonzero(~(shift <= threshold))
+        if len(far):
+            same = far[features.on_both(ref, far, surfaces[0], threshold / 2, crease_angle_deg)]
+            shift[same], matched[same] = 0., -1
+    if surfaces is not None and len(mod['turn_deg']):
+        known = np.zeros(len(mod['turn_deg']), bool)
+        loose = np.setdiff1d(np.arange(len(known)), matched)
+        if len(loose):
+            known[loose] = features.on_both(mod, loose, surfaces[1], threshold / 2, crease_angle_deg)
     lines, extra, line_count, extra_count = features.crease_lines(ref, mod, shift, matched, step_mm=step,
-                                                                  threshold_mm=threshold)
+                                                                  threshold_mm=threshold, known=known)
     found = np.isfinite(shift)
     summary = {'step_mm': round(step, 3), 'crease_angle_deg': crease_angle_deg, 'window_mm': window_mm,
                'reference_points': int(len(shift)), 'model_points': int(len(mod['turn_deg'])),
@@ -975,7 +1124,8 @@ def compare_creases(model_triangles, reference, model_points, reference_points, 
 SECTION_KEYS = frozenset({'axis', 'from', 'to', 'step', 'offsets', 'zone', 'window_mm', 'min_turn_deg'})
 
 
-def compare_sections(model_triangles, reference, spec, crease_angle_deg, scale=1., model_bodies=None):
+def compare_sections(model_triangles, reference, spec, crease_angle_deg, scale=1., model_bodies=None,
+                     reference_bodies=None):
     """Profiles of both meshes on planes of one axis: creases and straight runs station by station.
 
     Step and crease window default to 2 scale (detail_scale of the zone, else of the compared region).
@@ -1010,7 +1160,8 @@ def compare_sections(model_triangles, reference, spec, crease_angle_deg, scale=1
     rows = []
     for offset in offsets:
         row = {'at': round(offset, 4)}
-        for name, triangles, bodies in (('reference', reference, None), ('model', model_triangles, model_bodies)):
+        for name, triangles, bodies in (('reference', reference, reference_bodies),
+                                        ('model', model_triangles, model_bodies)):
             row[name] = section_features(triangles, axis, offset, low, high, window, min_turn, bodies=bodies)
         row['creases'] = _pair_creases(row['reference']['creases'], row['model']['creases'], 1.5 * window)
         rows.append(row)

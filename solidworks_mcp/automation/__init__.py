@@ -31,6 +31,10 @@ from .assembly_split import AssemblySplitOperations
 from .server_memory import ServerMemoryOperations
 from .session_owner import SessionOwnerOperations
 from .neutral_import import NeutralImportOperations
+from .state_history import StateHistoryOperations
+from .reference_rebuild import ReferenceRebuildOperations
+from .graphics_mesh import MeshBindOperations
+from .workshop import WorkshopOperations
 
 
 # MoreFeatureOperations precedes FeatureOperations so its improved
@@ -47,7 +51,8 @@ class SolidWorksAutomation(_BaseAutomation, DocumentOperations,
                            FeatureGraphOperations, FeatureTreeOperations, PythonScriptOperations,
                            ColourRuleOperations,
                            ExternalReferenceOperations, ServerMemoryOperations, SessionOwnerOperations,
-                           AssemblySplitOperations, NeutralImportOperations):
+                           AssemblySplitOperations, NeutralImportOperations, StateHistoryOperations,
+                           ReferenceRebuildOperations, MeshBindOperations, WorkshopOperations):
     """
     Complete SolidWorks automation class
 

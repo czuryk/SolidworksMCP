@@ -15,6 +15,7 @@ import math
 import numpy as np
 
 OVERHANG_DEG = 45.
+LEAN_TOLERANCE_DEG = .1                     # a face at 45 degrees prints without support, whatever its facets round to
 CONTACT_EPS_MM = .05
 RES_MM = .5
 GAP_MM = 15.
@@ -74,14 +75,18 @@ def candidates(triangles):
     return found
 
 
-def score(triangles, rotation):
-    """{contact_mm2, overhang_mm2, height_mm} of the mesh turned by rotation (down = -Z)."""
-    turned = triangles @ rotation.T
-    normal, area = _faces(turned)
-    z = turned[:, :, 2]
+def score(triangles, rotation, faces=None):
+    """{contact_mm2, overhang_mm2, height_mm} of the mesh turned by rotation (down = -Z).
+
+    Of a turn only the heights matter here: they are read from the points and normals (faces: what _faces answered for the
+    mesh) as they are, a hose of half a million facets was turned 22 times in 11 s before."""
+    normal, area = faces if faces is not None else _faces(triangles)
+    up = np.asarray(rotation, float)[2]
+    facing, z = normal @ up, (triangles.reshape(-1, 3) @ up).reshape(-1, 3)
     bottom = float(z.min())
-    on_bed = (z.max(axis=1) <= bottom + CONTACT_EPS_MM) & (normal[:, 2] < -.98)
-    overhang = (normal[:, 2] < -math.cos(math.radians(OVERHANG_DEG))) & ~on_bed
+    on_bed = facing < -.98
+    on_bed[on_bed] = z[on_bed].max(axis=1) <= bottom + CONTACT_EPS_MM
+    overhang = (facing < -math.sin(math.radians(OVERHANG_DEG + LEAN_TOLERANCE_DEG))) & ~on_bed
     return {'contact_mm2': float(area[on_bed].sum()), 'overhang_mm2': float(area[overhang].sum()),
             'height_mm': float(z.max() - bottom)}
 
@@ -114,15 +119,16 @@ def rotation_z(angle):
 def orientation(triangles, down=None):
     """(3 x 3 rotation model -> print, report): down from the program, else the best candidate face."""
     triangles = np.asarray(triangles, float).reshape(-1, 3, 3)
-    total = float(_faces(triangles)[1].sum())
+    faces = _faces(triangles)
+    total = float(faces[1].sum())
     if down is not None:
         rotation = align_down(down)
-        chosen, measured, reason = _unit(down), score(triangles, rotation), 'program'
+        chosen, measured, reason = _unit(down), score(triangles, rotation, faces), 'program'
     else:
         best = None
         for direction in candidates(triangles):
             rotation = align_down(direction)
-            measured = score(triangles, rotation)
+            measured = score(triangles, rotation, faces)
             # Overhangs cost support and surface; contact holds the part; a tall part prints longer and wobbles.
             rank = (measured['overhang_mm2'] - 1.5 * measured['contact_mm2']
                     + .25 * measured['height_mm'] * math.sqrt(max(total, 1e-9)))
@@ -139,7 +145,15 @@ def orientation(triangles, down=None):
 
 def hull2d(points):
     """Convex hull (counter-clockwise, no repeat) of 2D points: Andrew's monotone chain."""
-    pts = np.unique(np.round(np.asarray(points, float), 6), axis=0)
+    points = np.asarray(points, float)
+    if len(points) > 1000:
+        # The chain below is a Python loop: a mesh of 300 000 points took seconds.
+        try:
+            from scipy.spatial import ConvexHull
+            points = points[ConvexHull(points).vertices]
+        except Exception:
+            pass                                # points on one line
+    pts = np.unique(np.round(points, 6), axis=0)
     if len(pts) < 3:
         return pts
     pts = pts[np.lexsort((pts[:, 1], pts[:, 0]))]

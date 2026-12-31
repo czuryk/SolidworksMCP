@@ -117,9 +117,10 @@ async def main(output, report, save):
             near(check(create, 'clearance').get('clearance_mm'), 0.15) and holding(create),
         'the skeleton component has no bodies': report['facts'].get((create.get('components') or [{}])[0].get(
             'component')) == 0,
-        'the wheel height rebuilds only the skeleton, makes the broken mates again, the wheel follows':
+        # H-04 (18.12.2026): the mates of a component the edit moves are planned to be made again, broken or not.
+        'the wheel height rebuilds only the skeleton, makes the mates again, the wheel follows':
             report['edit_height']['success'] is True and plan_raised.get('parts_rebuild') == ['skeleton'] and
-            plan_raised.get('move') == ['wheel'] and sorted(plan_raised.get('mates_made_again') or []) == sorted(pairs)
+            plan_raised.get('move') == ['wheel'] and sorted(plan_raised.get('mates_add') or []) == sorted(pairs)
             and at(raised, 'wheel') == [0.0, 8.0, 0.0] and holding(raised) and
             near(check(raised, 'clearance').get('clearance_mm'), 0.15),
         'the shared diameters rebuild the skeleton, the axle and the wheel; clearance 0.25 mm':

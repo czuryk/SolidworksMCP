@@ -62,7 +62,7 @@ def acceptance(path):
     replaced=edit("H=model.parameter('H',100)\nGap=model.parameter('Gap',.25)\nmodel.ellipsoid('Replacement',(H/10,H/8,H/12))")
     assert set(read_record(doc)['native']['components'])=={'Replacement'}
     assert len(sw._get_solid_bodies(doc))==1
-    sw.app.CloseDoc(sw._get_doc_title(doc));assert sw.open_document(str(path))['success']
+    sw.app.CloseDoc(str(path));assert sw.open_document(str(path))['success']
     doc=sw.app.ActiveDoc;assert doc.ForceRebuild3(False);assert sw.save_document(str(path))['success']
     return {'status':'NATIVE_RECONCILE_PARAMETER_GROWTH_PASS','constant_gap':measured,
             'old_dimension_equations_removed':True,'independent_reorder_preserved':True,

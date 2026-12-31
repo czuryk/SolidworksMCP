@@ -6,7 +6,9 @@ import tempfile
 import threading
 import time
 import unittest
+from concurrent.futures import Future
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from solidworks_mcp.automation.sta_executor import StaExecutor
@@ -88,15 +90,19 @@ class ExecutorTests(unittest.TestCase):
         self.assertFalse(status['operation']['result_available'])
         with self.assertRaises(SessionBusy):
             SessionLease(self.path).acquire()
-        # A detached running operation answers busy at once, with its identity.
+        # A request that arrives meanwhile keeps its place; a restart is refused with the
+        # identity of the operation in the way.
         with self.assertRaises(SessionBusy) as raised:
-            self.executor.submit('read', {}, lambda: self.fail('Ran beside a running operation'))
+            self.executor.submit('restart_solidworks', {}, lambda: self.fail('Ran beside a running operation'),
+                                 maintenance=True)
         self.assertNotIsInstance(raised.exception, SessionQuarantined)
         self.assertEqual(raised.exception.details['operation_id'], op.id)
+        behind = self.executor.submit('read', {}, lambda: ok(after=self.release.is_set()))
         self.release.set()
         collected = asyncio.run(self.executor.wait(op, 1, withdraw_queued=False))
         self.assertTrue(collected['success'])
         self.assertEqual(collected['data']['document'], 'fixture.SLDPRT')
+        self.assertTrue(behind.response.result(1)['data']['after'])
         self.wait_idle()
         status = self.executor.status(op.id)
         self.assertEqual(status['journal']['status'], 'COMPLETED')
@@ -109,20 +115,61 @@ class ExecutorTests(unittest.TestCase):
             pass
         self.assertTrue(self.executor.submit('new', {}, lambda: ok()).response.result(1)['success'])
 
-    def test_queued_wait_expiry_never_runs_callback_or_disturbs_active_request(self):
+    def test_a_queued_request_keeps_its_place_when_its_caller_stops_waiting(self):
+        """It was withdrawn (CAD_SESSION_BUSY, 290 answers in two days) and repeated by hand."""
         first = self.executor.submit('first', {}, self.blocking)
         self.assertTrue(self.entered.wait(1))
-        second = self.executor.submit('second', {}, lambda: self.fail('Queued callback executed'))
+        second = self.executor.submit('second', {}, lambda: ok(document='second.SLDPRT'))
         reply = asyncio.run(self.executor.wait(second, .05))
-        self.assertEqual(reply['error_name'], 'CAD_SESSION_BUSY')
-        self.assertEqual(reply['data']['operation_id'], first.id)
-        self.assertFalse(reply['data']['request_executed'])
-        self.assertEqual(self.executor.status(second.id)['operation']['status'], 'NOT_EXECUTED')
+        self.assertTrue(reply['success'])
+        self.assertEqual((reply['data']['status'], reply['data']['operation_id'], reply['data']['queue_position']),
+                         ('QUEUED', second.id, 1))
+        self.assertEqual((reply['data']['running_now']['tool'], reply['data']['running_now']['operation_id']),
+                         ('first', first.id))
         self.assertEqual(self.executor.status()['journal']['operation_id'], first.id)
+        self.assertEqual([item['operation_id'] for item in self.executor.status()['queue']], [second.id])
         self.release.set()
+        collected = asyncio.run(self.executor.wait(second, 2))
+        self.assertEqual(collected['data']['document'], 'second.SLDPRT')
         self.assertTrue(first.response.result(1)['success'])
         self.wait_idle()
         self.assertEqual(self.executor.status()['journal']['status'], 'COMPLETED')
+
+    def test_a_cancelled_call_takes_its_queued_request_with_it(self):
+        async def scenario():
+            self.executor.submit('first', {}, self.blocking)
+            await asyncio.to_thread(self.entered.wait, 1)
+            op = self.executor.submit('second', {}, lambda: self.fail('Nobody knows this request'))
+            task = asyncio.create_task(self.executor.wait(op))
+            await asyncio.sleep(.02)
+            task.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await task
+            return op
+        op = asyncio.run(scenario())
+        self.assertEqual(op.status, 'NOT_EXECUTED')
+        self.release.set()
+        self.wait_idle()
+
+    def test_only_a_full_queue_refuses(self):
+        self.executor.max_pending = 2
+        self.executor.submit('first', {}, self.blocking)
+        self.assertTrue(self.entered.wait(1))
+        for _ in range(2):
+            self.executor.submit('next', {}, lambda: ok())
+        with self.assertRaises(SessionBusy) as raised:
+            self.executor.submit('next', {}, lambda: ok())
+        self.assertIn('queue is full', str(raised.exception))
+        self.assertEqual(raised.exception.details['tool'], 'first')
+
+    def test_a_request_nobody_collected_for_half_an_hour_does_not_run(self):
+        self.executor.submit('first', {}, self.blocking)
+        self.assertTrue(self.entered.wait(1))
+        op = self.executor.submit('second', {}, lambda: self.fail('Its caller moved on'))
+        asyncio.run(self.executor.wait(op, .02))
+        op.left_at -= 1801
+        self.release.set()
+        self.assertEqual(op.response.result(1)['error_name'], 'NOT_EXECUTED')
 
     def test_cancelled_wait_leaves_operation_running_and_collectable(self):
         async def scenario():
@@ -274,10 +321,47 @@ class ExecutorTests(unittest.TestCase):
         op = self.executor.submit('reconcile', {}, lambda _: self.fail('Wrong identity bypass'), recovery_id='wrong')
         self.assertEqual(op.response.result(1)['error_name'], 'SESSION_QUARANTINED')
 
-    def test_other_thread_cannot_reenter_lease(self):
+    def test_a_writer_of_another_process_is_waited_for(self):
+        """The request answered CAD_SESSION_BUSY at once while another server process wrote to SolidWorks."""
+        held = []
+        with SessionLease(self.path):
+            atomic_json_write(self.executor.state_path, {
+                'status': 'RUNNING', 'tool': 'execute_model_code', 'operation_id': 'far', 'owner_pid': 1,
+                'started_at': time.time() - 12, 'document_hint': 'D:/x/other.SLDPRT'})
+            op = self.executor.submit('read', {}, lambda: ok(held=list(held)))
+            reply = asyncio.run(self.executor.wait(op, .3))
+            self.assertEqual(reply['data']['status'], 'QUEUED')
+            now = reply['data']['running_now']
+            self.assertEqual((now['tool'], now['another_process'], now['document']),
+                             ('execute_model_code', True, 'D:/x/other.SLDPRT'))
+            atomic_json_write(self.executor.state_path, {'status': 'COMPLETED', 'operation_id': 'far'})
+            held.append('free')
+        self.assertEqual(op.response.result(2)['data']['held'], ['free'])
+
+    def test_a_request_waiting_for_another_process_can_be_withdrawn(self):
         with SessionLease(self.path):
             op = self.executor.submit('read', {}, lambda: self.fail('Lease bypass'))
+            time.sleep(.15)
+            self.assertEqual(self.executor.cancel(op.id)['status'], 'NOT_EXECUTED')
+        time.sleep(.2)
+        self.assertEqual(op.status, 'NOT_EXECUTED')
+
+    def test_the_wait_for_another_process_has_an_end(self):
+        with patch.dict('os.environ', {'SOLIDWORKS_MCP_QUEUE_WAIT_SEC': '0'}), SessionLease(self.path):
+            op = self.executor.submit('read', {}, lambda: self.fail('Lease bypass'))
             self.assertEqual(op.response.result(1)['error_name'], 'CAD_SESSION_BUSY')
+        with SessionLease(self.path):
+            # A restart is never held back until later.
+            op = self.executor.submit('restart_solidworks', {}, lambda: self.fail('Lease bypass'), maintenance=True)
+            self.assertEqual(op.response.result(1)['error_name'], 'CAD_SESSION_BUSY')
+
+    def test_the_time_in_the_queue_is_told_apart(self):
+        self.executor.submit('first', {}, self.blocking)
+        self.assertTrue(self.entered.wait(1))
+        op = self.executor.submit('second', {}, lambda: ok())
+        op.created_at -= 5
+        self.release.set()
+        self.assertGreaterEqual(op.response.result(1)['data']['executor']['queued_ms'], 5000)
 
     def test_mcp_status_and_analysis_remain_available_during_background_job(self):
         async def scenario():
@@ -289,8 +373,8 @@ class ExecutorTests(unittest.TestCase):
             analysis = await server.call_tool('execute_model_code', {'code':"model.dome('Cap', 10, 5)"})
             self.assertTrue(analysis.structuredContent['success'])
             queued = await server.call_tool('get_document_info', {'execution_timeout_sec':.03})
-            self.assertEqual(queued.structuredContent['error_name'], 'CAD_SESSION_BUSY')
-            self.assertEqual(queued.structuredContent['data']['operation_id'], job_id)
+            self.assertEqual(queued.structuredContent['data']['status'], 'QUEUED')
+            self.assertEqual(queued.structuredContent['data']['running_now']['operation_id'], job_id)
             waiting = await server.call_tool('wait_operation', {'operation_id':job_id, 'wait_sec':.03})
             self.assertFalse(waiting.isError)
             self.assertEqual(waiting.structuredContent['data']['status'], 'RUNNING')
@@ -299,6 +383,9 @@ class ExecutorTests(unittest.TestCase):
             self.assertTrue(polled.structuredContent['success'])
             self.assertEqual(polled.structuredContent['data']['operation']['status'], 'COMPLETED')
             self.assertTrue(polled.structuredContent['data']['operation']['result']['success'])
+            done = await server.call_tool('wait_operation', {
+                'operation_id': queued.structuredContent['data']['operation_id'], 'wait_sec': 2})
+            self.assertEqual(done.structuredContent['data']['executor']['status'], 'COMPLETED')
         with patch.object(server, 'cad_executor', self.executor), \
              patch.object(server, '_call_tool_direct', side_effect=lambda *_:self.blocking()):
             asyncio.run(scenario())
@@ -312,10 +399,11 @@ class ExecutorTests(unittest.TestCase):
             self.assertEqual(running['tool'], 'get_model_context')
             self.assertEqual(running['next'], 'wait_operation')
             self.assertEqual(self.executor.status()['journal']['status'], 'RUNNING')
-            # CAD tools answer busy with the operation identity; COM-free tools keep working.
-            blocked = await server.call_tool('get_model_context', {})
-            self.assertEqual(blocked.structuredContent['error_name'], 'CAD_SESSION_BUSY')
-            self.assertEqual(blocked.structuredContent['data']['operation_id'], running['operation_id'])
+            # CAD tools queue behind it under their own identity; COM-free tools keep working.
+            blocked = await server.call_tool('get_model_context', {'execution_timeout_sec':.05})
+            self.assertFalse(blocked.isError)
+            self.assertEqual(blocked.structuredContent['data']['status'], 'QUEUED')
+            self.assertNotEqual(blocked.structuredContent['data']['operation_id'], running['operation_id'])
             self.assertEqual(blocked.structuredContent['data']['next'], 'wait_operation')
             lookup = await server.call_tool('model_api_lookup', {'topic':'index'})
             self.assertFalse(lookup.isError)
@@ -329,6 +417,9 @@ class ExecutorTests(unittest.TestCase):
             status = await server.call_tool('get_executor_status', {'operation_id':running['operation_id']})
             self.assertFalse(status.structuredContent['data']['quarantined'])
             self.assertNotIn('result', status.structuredContent['data']['operation'])
+            behind = await server.call_tool('wait_operation', {
+                'operation_id': blocked.structuredContent['data']['operation_id'], 'wait_sec': 2})
+            self.assertEqual(behind.structuredContent['data']['executor']['status'], 'COMPLETED')
             missing = await server.call_tool('wait_operation', {'operation_id':'missing'})
             self.assertEqual(missing.structuredContent['error_name'], 'OPERATION_NOT_FOUND')
         with patch.object(server, 'cad_executor', self.executor), \
@@ -340,8 +431,9 @@ class ExecutorTests(unittest.TestCase):
         self.assertNotIn('OUTCOME_UNKNOWN', json.dumps(self.executor.status()))
 
     def test_no_call_waits_longer_than_the_sync_limit(self):
-        # A client that cuts calls at about a minute restarts the server when it does (measured on the
-        # Claude desktop app bridge, local-agent-mode-*): such clients never wait longer than SYNC_WAIT_SEC.
+        # A client that cuts calls at about a minute restarts the server when it does (measured on the Claude
+        # desktop app before 19.39161): such clients never wait longer than SYNC_WAIT_SEC. The newer app has
+        # waits of its own: test_client_wait_2026_12_31.
         self.assertEqual(server._sync_wait(None), server.SYNC_WAIT_SEC)
         self.assertEqual(server._sync_wait(900), server.SYNC_WAIT_SEC)
         self.assertEqual(server._sync_wait(5), 5)
@@ -349,7 +441,8 @@ class ExecutorTests(unittest.TestCase):
             server._sync_wait(0)
         self.assertLessEqual(server.SYNC_WAIT_SEC, 55)
         self.assertGreaterEqual(server.MAX_WAIT_SEC, 600)
-        with patch.object(server, '_client_name', return_value='local-agent-mode-solidworks'):
+        with patch.object(server, '_client_name', return_value='local-agent-mode-solidworks'), \
+             patch.object(server.client_wait, 'app_version', return_value=None):
             self.assertEqual(server._default_wait(), server.SYNC_WAIT_SEC)
             self.assertEqual(server._sync_wait(900), server.SYNC_WAIT_SEC)
             self.assertEqual(server._client_transport()['call_limit_sec'], 60)
@@ -407,6 +500,24 @@ class ExecutorTests(unittest.TestCase):
         # The cached answer did not queue a second CAD read.
         self.assertEqual(calls, ['get_model_context', 'execute_model_code'])
         server._LAST_CONTEXT.clear()
+
+    def test_an_operation_that_has_answered_gives_no_cached_context(self):
+        # 28.12.2026: open_document had answered and was still the active one for a moment; the context asked right after
+        # it was found in the cache at the first look and not at the second, and the answer was None.
+        stored = {'result': {'success': True, 'data': {'revision': 'old'}}, 'at': 0.}
+        op = SimpleNamespace(name='open_document', arguments={}, response=Future())
+        busy = SimpleNamespace(status=lambda: {'active': {'operation_id': 'op', 'tool': 'open_document'}},
+                               find=lambda operation_id: op)
+        with patch.object(server, 'cad_executor', busy), \
+             patch.dict(server._LAST_CONTEXT, {server._context_key({}): stored}, clear=True):
+            self.assertTrue(server._cached_context({})['data']['cache']['from_cache'])
+            op.response.set_result({'success': True})
+            self.assertIsNone(server._cached_context({}))
+        # One look decides, whatever happens to the operation afterwards.
+        answers = [{'success': True, 'message': 'x', 'data': {'cache': {}, 'revision': 'old'}}, None]
+        with patch.object(server, '_cached_context', side_effect=lambda arguments: answers.pop(0)):
+            result = asyncio.run(server.call_tool('get_model_context', {}))
+        self.assertEqual((result.structuredContent['data']['revision'], len(answers)), ('old', 1))
 
     def test_stage_is_published_for_running_answers(self):
         def staged():

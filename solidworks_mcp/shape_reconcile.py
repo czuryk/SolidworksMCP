@@ -34,7 +34,7 @@ def native_shape_values(spec):
             for sketch in spec.get('sketches') or [] if any(key in sketch for key in NATIVE_SHAPE_KEYS)]
 
 
-def reconcile_plan(old_specs,new_specs,rebuild_native_shapes=False,keep_order=False):
+def reconcile_plan(old_specs,new_specs,rebuild_native_shapes=False,keep_order=False,rebuild=()):
     """Components to remove, build and preserve when the program changes from old to new specs.
 
     rebuild_native_shapes: a rounded_prism drawn as a native slot or circle (corner radius half
@@ -45,11 +45,15 @@ def reconcile_plan(old_specs,new_specs,rebuild_native_shapes=False,keep_order=Fa
     keep_order (6.46.0rc66, parts with an ownership map): a component whose place in the program order
     changed (outside a longest common subsequence of the two orders) is built again, at its new place:
     an edit builds in place, so the tree keeps the program order and its folders.
+
+    rebuild (6.46.0rc68): components of the part that cannot take their new values in place for a reason their topology
+    does not show (an outline of plain lines one side of which is bent or follows a parameter now).
     """
     old={s['id']:s for s in old_specs};new={s['id']:s for s in new_specs}
     old_top={s['id']:s for s in topology(old_specs)}
     new_top={s['id']:s for s in topology(new_specs)}
     changed=set(old)^set(new)
+    changed.update(set(rebuild) & old.keys() & new.keys())
     changed.update(k for k in old.keys() & new.keys()
                    if json.dumps(old_top[k],sort_keys=True)!=json.dumps(new_top[k],sort_keys=True))
     moved=set()

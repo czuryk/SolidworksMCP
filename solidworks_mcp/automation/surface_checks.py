@@ -33,7 +33,7 @@ RIPPLE_FLOOR_PER_MM = 1e-4         # ... and below this in any case (a radius of
 EDGE_SAMPLES = 9
 SHARP_DEG = 5.                     # neighbours meeting at more than this are a corner, not a kink
 TANGENT_DEG = 0.05                 # ... at less than this they are tangent (G1)
-MAX_FACES = 200
+MAX_FACES = 5000                   # a shell of 1 000 faces takes about two minutes with its edges
 MAX_GRID = 40
 
 
@@ -271,13 +271,25 @@ def smoothness(target, grid=12, edges=True, doc=None):
     mean curvature along the rows and columns of a grid x grid sample) and the steepest change of mean curvature; per
     edge between two of the faces how they meet (edge_continuity: corner, kink, tangent, smooth). Planes are counted
     and skipped. {faces: [...], edges: [...], summary: {faces, curved_faces, ripples, kinks, worst_kink, ...}}."""
+    from .cancellation import check as stop_when_cancelled
     automation, doc = helpers._context(doc)
+    report_progress = getattr(getattr(automation, '_runtime', None), 'record_progress', None)
+
+    def tell(phase, done, total, unit):
+        # More than 200 faces were refused; now they take their time and can be stopped.
+        stop_when_cancelled()
+        if report_progress is not None and (done % 20 == 0 or done == total):
+            try:
+                report_progress(phase, completed=done, total=total, unit=unit)
+            except Exception:
+                pass                # Telemetry never stops a measurement.
     faces = _faces_of(target, doc)
     if len(faces) > MAX_FACES:
         raise ValueError(f'{len(faces)} faces: smoothness takes up to {MAX_FACES}; name faces or a smaller body')
     report, planes = [], 0
     from .com_helpers import surface_kind
-    for body, index, face in faces:
+    for done, (body, index, face) in enumerate(faces):
+        tell('smoothness_faces', done, len(faces), 'faces')
         try:
             kind = surface_kind(face)
         except Exception:
@@ -297,7 +309,8 @@ def smoothness(target, grid=12, edges=True, doc=None):
         # A face is found again by its area and box: every GetEdges / GetTwoAdjacentFaces2 gives new COM wrappers.
         positions = {_face_key(face): position for position, (_, _, face) in enumerate(faces)}
         seen = set()
-        for body, _, face in faces:
+        for done, (body, _, face) in enumerate(faces):
+            tell('smoothness_edges', done, len(faces), 'faces')
             for edge in list(com_get(face, 'GetEdges', default=None) or []):
                 neighbours = [typed(item, 'IFace2') for item in list(com_get(edge, 'GetTwoAdjacentFaces2',
                                                                              default=None) or []) if item is not None]

@@ -87,6 +87,27 @@ def named_components(automation, doc, recursive=False, order=None):
     return sorted(named, key=lambda pair: (order.get(pair[0].split('/')[0], last), pair[0].count('/'), pair[0]))
 
 
+def program_names(doc):
+    """{name in the assembly program: name of its component ('Pin': 'pin-1')} of an open assembly a program made; {}
+    of any other. A caller who wrote the program knows its names, SolidWorks and the answers use the others."""
+    try:
+        from .assembly_program import read_assembly_record
+        record = read_assembly_record(str(com_get(doc, 'GetPathName', default='') or ''))
+        names = (record or {}).get('names')
+        return dict(names) if isinstance(names, dict) else {}
+    except Exception:
+        return {}
+
+
+def known_names(doc, names, known):
+    """names with every one the assembly does not know replaced by the component its program calls so."""
+    if not names or all(name in known for name in names):
+        return names
+    written = program_names(doc)
+    return list(dict.fromkeys(name if name in known or written.get(name) not in known else written[name]
+                              for name in names))
+
+
 def component_state(item):
     """{name, path, suppression, fixed, constrained, file_exists} of one component (few reads; no geometry)."""
     name = str(com_get(item, 'Name2', default='') or '')
@@ -210,16 +231,22 @@ def _read(item, member, convert, fallback=None):
 
 
 def part_stamp(item):
-    """(update stamp, feature count, unsaved) of the document of a component, None when it is not loaded."""
+    """(update stamp, feature count, unsaved[, solids]) of the document of a component, None when it is not loaded."""
     try:
         model = com_get(item, 'GetModelDoc2', default=None)
         if model is None:
             return None
-        return (int(com_get(model, 'GetUpdateStamp', default=0) or 0),
-                int(com_get(model, 'GetFeatureCount', default=0) or 0),
-                bool(com_get(model, 'GetSaveFlag', default=False)))
+        stamp = (int(com_get(model, 'GetUpdateStamp', default=0) or 0),
+                 int(com_get(model, 'GetFeatureCount', default=0) or 0),
+                 bool(com_get(model, 'GetSaveFlag', default=False)))
     except Exception:
         return None
+    if not stamp[2]:
+        return stamp
+    # What an unsaved part is, for a revision that a mere rebuild does not change.
+    from .assembly_identity import solids_token
+    token = solids_token(model, stamp)
+    return stamp if token is None else (*stamp, token)
 
 
 def component_record(item, full=False):
@@ -351,8 +378,9 @@ def file_fingerprint(path):
 
 
 def state_revision(path, state):
-    """sha256 of the content of an assembly: its path, configuration, feature count, components, mates and the
-    content of its component files (6.46.0rc12: update stamps alone repeat after a part is reopened)."""
+    """sha256 of everything read of an assembly, update stamps included: its path, configuration, feature count,
+    components, mates and the content of its component files (6.46.0rc12: update stamps alone repeat after a part is
+    reopened). The revision of the answers is assembly_revision."""
     content = {'path': str(path or '').lower(), 'configuration': state.get('configuration'),
                'feature_count': state.get('feature_count'),
                'components': sorted([name, str(key[0]).lower(), *[list(v) if isinstance(v, tuple) else v
@@ -365,8 +393,10 @@ def state_revision(path, state):
 
 
 def assembly_revision(automation, doc, state=None):
+    """The revision of an assembly, the same after a rebuild that changes nothing (assembly_identity)."""
+    from .assembly_identity import revision_of
     state = state if state is not None else assembly_state(automation, doc)
-    return state_revision(com_get(doc, 'GetPathName', default=''), state)
+    return revision_of(com_get(doc, 'GetPathName', default=''), state)
 
 
 def assembly_context(automation, doc, full=False):
@@ -393,6 +423,11 @@ def assembly_context(automation, doc, full=False):
         context['free_components'] = free[:SUMMARY_COMPONENTS]
     if not full and len(records) > SUMMARY_COMPONENTS:
         context['components_not_listed'] = len(records) - SUMMARY_COMPONENTS
+    from .same_name import mixed_up, needed
+    path = str(com_get(doc, 'GetPathName', default='') or '')
+    others = mixed_up([file for file, _ in state.get('files') or []], needed(path)) if path else []
+    if others:
+        context['other_files'] = others
     return context
 
 

@@ -12,8 +12,9 @@ import json
 from pathlib import Path
 import sys
 
-from mcp import ClientSession, StdioServerParameters
+from mcp import StdioServerParameters
 from mcp.client.stdio import stdio_client
+from stdio_session import ClientSession
 
 ROOT = Path(__file__).resolve().parents[1]
 NAMES = {

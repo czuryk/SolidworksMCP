@@ -138,12 +138,14 @@ def retry_settings(settings, default_deviation=.02):
     """Other ways to write a body whose STL failed the strict checks, in the order to try them.
 
     All faces of the body with the same tolerances (a closed mesh where a body selection or a
-    3MF object was not), then finer and coarser chords, also from the faces.
+    3MF object was not), then finer chords, the same chords with a coarser angle, coarser chords. On a bend
+    of 0.3 mm an angle of 10 degrees asks for facets of 0.01 mm, which SolidWorks folds over each other; with
+    a coarser angle the chord alone sets the facets there and still keeps the mesh within the deviation.
     """
     base = float(settings.get('deviation_mm', default_deviation))
     angle = float(settings.get('angle_tolerance_deg', 10.))
     trials = [{**settings, 'selection': 'faces', 'deviation_mm': base, 'angle_tolerance_deg': angle}]
-    for factor, chord_angle in ((.6, 7.), (1.6, 12.)):
+    for factor, chord_angle in ((.6, 7.), (1., 20.), (1.6, 12.), (1., 30.)):
         trials.append({**settings, 'selection': 'faces', 'deviation_mm': base * factor,
                        'angle_tolerance_deg': chord_angle})
     return trials

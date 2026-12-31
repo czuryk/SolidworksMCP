@@ -75,6 +75,35 @@ def _valid(body):
         raise ProgramError('BODY_KERNEL_INVALID', 'Body kernel check unavailable or failed')
 
 
+def _once(body, key, read):
+    """A reading of a body, taken once in a run of checks (pair_order.pair_memory): Check3 of a cabin took 3.2 s and was
+    repeated for each of its 28 screws."""
+    from .pair_order import current_memory
+    memory = current_memory()
+    return read(body) if memory is None else memory.once(body, key, read)
+
+
+def body_box(body):
+    """[x0, y0, z0, x1, y1, z1] mm of a body (IBody2.GetBodyBox: approximate, around the body), read once in a run."""
+    def read(item):
+        box = [float(v) * 1000. for v in list(com_get(item, 'GetBodyBox'))[:6]]
+        if len(box) != 6 or not all(math.isfinite(v) for v in box):
+            raise ProgramError('BODY_BOX_UNAVAILABLE', 'The body has no box')
+        return box
+    return _once(body, 'box', read)
+
+
+def _apart(a, b):
+    """Whether two bodies whose surfaces do not meet lie side by side: one could be inside the other only with its box
+    inside the other's. SolidWorks keeps a solid body in one piece, so there is no third case. A box that cannot be
+    read decides nothing."""
+    from .pair_order import may_be_nested
+    try:
+        return not may_be_nested(body_box(a), body_box(b))
+    except Exception:
+        return False
+
+
 def _operation(a, b, operation, shapes=None):
     """Volumes (mm3) of the bodies of a Boolean of copies. shapes (a list) receives {area_mm2, box_mm} of each:
     the size and place of an intersection."""
@@ -115,9 +144,9 @@ def _shape(body):
 
 
 def native_intersection(a, b, boundary_distance_mm=None):
-    _valid(a)
-    _valid(b)
-    va, vb = _volume(a), _volume(b)
+    _once(a, 'valid', _valid)
+    _once(b, 'valid', _valid)
+    va, vb = _once(a, 'volume', _volume), _once(b, 'volume', _volume)
     shapes = []
     volumes = _operation(a, b, 'SWBODYINTERSECT', shapes)
     volume = math.fsum(volumes)
@@ -173,7 +202,13 @@ def _failure(phase, exc):
             'hresult': getattr(exc, 'hresult', None)}
 
 
-def measure_pair(doc, a, b, query=None):
+def _pair_geometry(doc, a, b):
+    """The relation of two bodies: the distance of their surfaces first, the Boolean of copies only where it decides.
+
+    The kernel check, both volumes and the Boolean took 95 % of the time of a check, also for bodies
+    100 mm apart. Surfaces that do not meet leave two cases, side by side or one inside the other, and the second needs
+    a box inside a box (_apart): everywhere else the distance alone is the answer, and a Boolean that fails there
+    changes nothing."""
     evidence = {'relation': 'UNKNOWN', 'boundary_distance_mm': None, 'clearance_mm': None,
                 'intersection_volume_mm3': None, 'interference': None, 'errors': [],
                 'volume_method': 'IBody2.GetMassProperties_numerical_integration',
@@ -187,6 +222,10 @@ def measure_pair(doc, a, b, query=None):
                         distance_method=result['method'])
     except Exception as exc:
         evidence['errors'].append(_failure('distance', exc))
+    if distance is not None and distance > CONTACT_MM and _apart(a, b):
+        evidence.update(relation='SEPARATED', clearance_mm=distance, intersection_volume_mm3=0., interference=False,
+                        intersection_method='none needed: the surfaces are apart and no body can hold the other')
+        return evidence
     try:
         intersection = native_intersection(a, b, distance)
         volume = intersection['volume_mm3']
@@ -206,6 +245,17 @@ def measure_pair(doc, a, b, query=None):
                             clearance_mm=distance)
     except Exception as exc:
         evidence['errors'].append(_failure('intersection', exc))
+    return evidence
+
+
+def measure_pair(doc, a, b, query=None):
+    """Relation, clearance and overlap of two bodies, with the clearance check of query (min_clearance_mm,
+    max_clearance_mm). Inside a run of checks (pair_order.pair_memory) a pair is measured once."""
+    from .pair_order import current_memory
+    memory = current_memory()
+    evidence = dict(_pair_geometry(doc, a, b) if memory is None else
+                    memory.pair(a, b, lambda: _pair_geometry(doc, a, b)))
+    distance = evidence['boundary_distance_mm']
     query = query or {}
     if 'min_clearance_mm' in query or 'max_clearance_mm' in query:
         passed = None
@@ -258,10 +308,20 @@ def box_distance(a, b):
 
 def interference_scan(automation, doc, options):
     """Every pair of bodies at once. Pairs whose boxes lie farther apart than the clearance
-    are skipped; the others get ClosestDistance and an intersection of copies (measure_pair), nearest boxes first,
-    at most max_pairs. Overlaps, clearances below min_clearance_mm and unmeasured pairs come back by name."""
+    are skipped; the others get ClosestDistance and, where it decides, an intersection of copies (measure_pair),
+    nearest boxes first, at most max_pairs. Overlaps, clearances below min_clearance_mm and unmeasured pairs come back
+    by name. cancel_operation stops the scan between two pairs (reason CANCELLED, passed false)."""
+    from .pair_order import pair_memory
+    with pair_memory():
+        return _interference_scan(automation, doc, options)
+
+
+def _interference_scan(automation, doc, options):
     import time
+    from .cancellation import stopper
     started = time.perf_counter()
+    stop, stopped = stopper(), None
+    runtime = getattr(automation, '_runtime', None)
     found = {str(com_get(b, 'Name')): b for b in automation._get_solid_bodies(doc)}
     wanted = options.get('bodies')
     if wanted is not None:
@@ -287,7 +347,17 @@ def interference_scan(automation, doc, options):
     candidates.sort()
     checked = candidates[:options['max_pairs']]
     overlaps, close, unknown = [], [], []
-    for _, a, b in checked:
+    for done, (_, a, b) in enumerate(checked):
+        stopped = stop()
+        if stopped:
+            checked = checked[:done]
+            break
+        if runtime is not None:
+            try:
+                runtime.record_progress('interference', completed=done, total=len(checked), unit='body_pairs',
+                                        pair=f'{a} - {b}')
+            except Exception:
+                pass            # Telemetry never stops a check.
         evidence = measure_pair(doc, found[a], found[b], {'min_clearance_mm': options['min_clearance_mm']})
         if evidence['relation'] == 'OVERLAP':
             overlaps.append({'a': a, 'b': b, 'volume_mm3': round(evidence['intersection_volume_mm3'], 4),
@@ -306,6 +376,7 @@ def interference_scan(automation, doc, options):
             'not_checked': len(candidates) - len(checked), 'min_clearance_mm': options['min_clearance_mm'],
             'overlaps': overlaps, 'too_close': close, 'unknown': unknown,
             'passed': (not overlaps and not close and not unknown and len(candidates) == len(checked)),
+            **({'reason': stopped or 'UNMEASURED'} if stopped or unknown else {}),
             'elapsed_ms': round((time.perf_counter() - started) * 1000)}
 
 
@@ -397,6 +468,12 @@ def measure_pairs(automation, doc, record, queries, cache_key=None):
     resolved = [(q, resolve(q['a']), resolve(q['b'])) for q in queries]
     if any(a == b for _, a, b in resolved):
         raise ProgramError('BODY_PAIR_SCOPE', 'Choose two distinct bodies')
+    from .pair_order import pair_memory
+    with pair_memory():
+        return _measured_pairs(automation, doc, resolved, bodies, cache_key)
+
+
+def _measured_pairs(automation, doc, resolved, bodies, cache_key):
     result = []
     for q, a, b in resolved:
         item = {'id': q['id'], 'a': q['a'], 'b': q['b'], 'body_a': a, 'body_b': b,

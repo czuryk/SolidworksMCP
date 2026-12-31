@@ -121,8 +121,10 @@ class AdvancedFeatureOperations:
 
     def _body_names(self, doc) -> List[str]:
         """Names of all solid bodies (hidden included)."""
-        return [com_get(b, "Name", default="?")
-                for b in self._get_solid_bodies(doc)]
+        # A build asks before and after every component. Typed bodies answer a name in one call instead of three: at 80
+        # bodies the names took a third of the build, at 200 half of it (31.12.2026).
+        from .com_lists import every_solid_body
+        return [com_get(b, "Name", default="?") for b in every_solid_body(self, doc)]
 
     def _feature_bbox_m(self, feat):
         """

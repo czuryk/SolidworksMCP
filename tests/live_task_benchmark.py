@@ -71,7 +71,8 @@ def overhead_sec(spent):
     """Seconds of an edit outside the rebuild and the native update."""
     if not spent or 'total' not in spent:
         return None
-    return round((spent['total'] - spent.get('rebuild', 0) - spent.get('native_update', 0)) / 1000, 2)
+    native = sum(spent.get(name, 0) for name in ('rebuild', 'delete', 'native_update'))
+    return round((spent['total'] - native) / 1000, 2)
 
 
 async def main(options):

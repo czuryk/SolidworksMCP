@@ -13,6 +13,7 @@ The report is <output>/report.json; the parts are closed without saving and dele
 """
 import json
 import shutil
+from pathlib import Path
 
 from live_common import expert, run  # noqa: E402
 from live_feature_index import BUILD, PINS  # noqa: E402
@@ -86,8 +87,9 @@ async def script(code, args=None, **options):
                                       quiet=True)
     assert result.get('success'), text[:4000]
     data = result['data']
-    return json.loads(data['stdout'].strip().splitlines()[-1]), {'wall_sec': wall,
-                                                                  'server_ms': data.get('server_elapsed_ms')}
+    # The names of 819 features are more than an answer carries: the whole output is in the file then.
+    printed = Path(data['stdout_path']).read_text(encoding='utf-8') if data.get('stdout_path') else data['stdout']
+    return json.loads(printed.strip().splitlines()[-1]), {'wall_sec': wall, 'server_ms': data.get('server_elapsed_ms')}
 
 
 def same_pixels(first, second):

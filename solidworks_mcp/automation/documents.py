@@ -14,7 +14,7 @@ import pythoncom
 
 from ..constants import SwErrors, SwDocumentTypes, SwFileTypes, SwSaveAsOptions
 from ..utils import find_template
-from .com_utils import close_name, com_get, resolve_solidworks_constant, typed
+from .com_utils import app_scope, close_name, com_get, resolve_solidworks_constant, typed
 
 logger = logging.getLogger(__name__)
 
@@ -30,6 +30,9 @@ def save_in_place(doc) -> Dict:
     tuple (ok, errors, warnings); the dynamic call without VARIANT out parameters raises Type mismatch. Works for
     any open document, not only the active one (restart_solidworks(save_unsaved=true) saves them all).
     """
+    from .document_refresh import after_save, before_save
+    # A save that changed nothing keeps the record of a part valid.
+    before = before_save(doc)
     ok, errors_v, warnings_v, saved_via = False, 0, 0, ""
     md_typed = typed(doc, "IModelDoc2")
     if md_typed is not None:
@@ -55,6 +58,8 @@ def save_in_place(doc) -> Dict:
             saved_via = "Save3(dynamic)"
         except Exception as e:
             logger.debug(f"Dynamic Save3 failed: {e}")
+    if ok:
+        after_save(doc, before)
     return {'ok': ok, 'errors': errors_v, 'warnings': warnings_v, 'method': saved_via}
 
 
@@ -87,8 +92,9 @@ def load_warning_names():
 
 
 # swFileLoadError_e (the type library has no table of them): the values seen and documented.
+SAME_NAME_OPEN = 65536
 LOAD_ERRORS = {1: 'generic error', 2: 'file not found', 1024: 'invalid file type', 8192: 'future version',
-               65536: 'a document of the same name is already open'}
+               SAME_NAME_OPEN: 'a document of the same name is already open'}
 
 
 def load_error_name(value):
@@ -340,6 +346,13 @@ class DocumentOperations:
             }
             doc_type = type_map.get(ext, SwDocumentTypes.swDocPART)
 
+            if external_references != 'ask':
+                from .same_name import refusal, taken_by_open
+                others = taken_by_open(self, filepath)
+                if others:
+                    told, details = refusal(self, others, os.path.basename(filepath))
+                    return self._error('DOCUMENT_NAME_TAKEN', told, details=details)
+
             # Open document
             errors = win32com.client.VARIANT(pythoncom.VT_BYREF | pythoncom.VT_I4, 0)
             warnings = win32com.client.VARIANT(pythoncom.VT_BYREF | pythoncom.VT_I4, 0)
@@ -364,6 +377,14 @@ class DocumentOperations:
                 missing = missing_references(self._sw_app, filepath)
                 load_errors = {'error_code': int(errors.value), 'error_name': load_error_name(errors.value),
                                **({'missing_references': missing[:64]} if missing else {})}
+            if doc is None and int(errors.value) & SAME_NAME_OPEN:
+                from .same_name import taken, to_close
+                others = taken(self, [filepath])
+                if others:
+                    return self._error(
+                        'DOCUMENT_NAME_TAKEN', f"{os.path.basename(filepath)} was not opened: {others[0]['open']} has the same "
+                        'file name and is open, and SolidWorks opens one document of a name. Close that one first',
+                        details={'documents': others[:12], 'close': to_close(self, others), 'error_code': int(errors.value)})
             if doc is None:
                 # Say which referenced files are missing (a subassembly
                 # that names the parts of a STEP by their first names: 'Failed to open (error 2)' and nothing else).
@@ -391,8 +412,9 @@ class DocumentOperations:
             active_path=self._get_doc_path(active) if active is not None else ''
             activation_status=0
             if not active_path or os.path.normcase(os.path.abspath(active_path))!=requested:
+                # The full path, as SolidWorks spells it, names this one of two open documents of one name.
                 activated,activation_status=typed(self._sw_app,'ISldWorks').ActivateDoc3(
-                    os.path.basename(filepath),False,
+                    self._get_doc_path(doc) or os.path.basename(filepath),False,
                     resolve_solidworks_constant('swDontRebuildActiveDoc'),0)
                 active=self._sw_app.ActiveDoc
                 active_path=self._get_doc_path(active) if active is not None else ''
@@ -407,9 +429,18 @@ class DocumentOperations:
                 f"; {len(missing)} referenced file(s) not found, their components hold no bodies: " +
                 ', '.join(os.path.basename(item['path']) for item in missing[:6]) if missing else
                 f" with load error {load_errors['error_code']} ({load_errors['error_name']})" if load_errors else '')
+            other_files = []
+            if ext == '.sldasm':
+                # Opened by hand beside a document of the same name and saved, it refers to that folder for good.
+                from .same_name import loaded_files, mixed_text, mixed_up, needed
+                other_files = mixed_up(loaded_files(active), needed(filepath))
+                if other_files:
+                    message += '. ' + mixed_text(other_files)
             return self._result(True, message,
                               SwErrors.swSuccess,
                               {"name": title, "path": filepath,
+                               **({"warnings": [{'code': 'COMPONENT_OTHER_FILE', 'documents': other_files[:12]}]}
+                                  if other_files else {}),
                                "active_document_verified":True,
                                "activation_status":activation_status,
                                "external_references": external_references,
@@ -567,14 +598,20 @@ class DocumentOperations:
         if app is None or not document_path:
             return None
         wanted = os.path.normcase(os.path.abspath(str(document_path)))
-        try:
-            documents = list(com_get(app, 'GetDocuments', default=None) or [])
-        except Exception:
-            documents = []
-        for doc in documents:
-            path = str(self._get_doc_path(doc) or '')
-            if path and os.path.normcase(os.path.abspath(path)) == wanted:
-                return doc
+        found = None
+        with app_scope(app):
+            try:
+                documents = list(com_get(app, 'GetDocuments', default=None) or [])
+            except Exception:
+                documents = []
+            for doc in documents:
+                path = str(self._get_doc_path(doc) or '')
+                if path and os.path.normcase(os.path.abspath(path)) == wanted:
+                    found = doc
+                    break
+            documents = doc = None      # let go in here too: after the scope each of them costs a call of its own
+        if found is not None:
+            return found
         try:
             found = typed(app, 'ISldWorks').GetOpenDocumentByName(str(document_path))
         except Exception:
@@ -587,12 +624,13 @@ class DocumentOperations:
 
     def _open_document_names(self):
         """[{title, path}] of the open documents, for an answer that names them."""
-        try:
-            documents = list(com_get(self._sw_app, 'GetDocuments', default=None) or [])
-        except Exception:
-            return []
-        return [{'title': str(self._get_doc_title(doc) or ''), 'path': str(self._get_doc_path(doc) or '') or None}
-                for doc in documents]
+        with app_scope(self._sw_app):
+            try:
+                documents = list(com_get(self._sw_app, 'GetDocuments', default=None) or [])
+            except Exception:
+                return []
+            return [{'title': str(self._get_doc_title(doc) or ''), 'path': str(self._get_doc_path(doc) or '') or None}
+                    for doc in documents]
 
     def _keep_active(self, path, title):
         """{'active_document': ...} once the document of path (or title) is active again after a close of another one,
@@ -603,7 +641,7 @@ class DocumentOperations:
             os.path.normcase(os.path.abspath(path)) if path else str(self._get_doc_title(doc) or '') == title)
         if not same(current):
             try:
-                typed(self._sw_app, 'ISldWorks').ActivateDoc3(os.path.basename(path) if path else title, False,
+                typed(self._sw_app, 'ISldWorks').ActivateDoc3(path or title, False,
                                                               resolve_solidworks_constant('swDontRebuildActiveDoc'), 0)
             except Exception as exc:
                 return {'active_restore_error': str(exc)[:200]}
@@ -746,8 +784,10 @@ class DocumentOperations:
                 info["has_active_sketch"] = None
             if doc_type == int(SwDocumentTypes.swDocPART):
                 try:
-                    bodies = doc.GetBodies2(0, False)  # solid bodies incl. hidden
-                    info["solid_body_count"] = len(bodies) if bodies else 0
+                    from .com_lists import solid_body_count
+                    from .com_utils import read_scope
+                    with read_scope(self):
+                        info["solid_body_count"] = solid_body_count(doc)        # hidden ones too
                 except Exception:
                     info["solid_body_count"] = None
 
@@ -773,37 +813,38 @@ class DocumentOperations:
 
             docs = []
 
-            # GetFirstDocument is a PROPERTY in SW 2025 COM, not a method.
-            # Calling it as a method raises DISP_E_MEMBERNOTFOUND
-            # (-2147352573, "Member not found").
-            try:
-                doc = self._sw_app.GetFirstDocument
-            except AttributeError:
-                doc = self._sw_app.GetFirstDocument()
-
-            while doc:
+            with app_scope(self._sw_app):
+                # GetFirstDocument is a PROPERTY in SW 2025 COM, not a method.
+                # Calling it as a method raises DISP_E_MEMBERNOTFOUND
+                # (-2147352573, "Member not found").
                 try:
-                    # GetTitle / GetType are properties in SW 2025
-                    title = doc.GetTitle
+                    doc = self._sw_app.GetFirstDocument
+                except AttributeError:
+                    doc = self._sw_app.GetFirstDocument()
+
+                while doc:
                     try:
-                        doc_type = doc.GetType
+                        # GetTitle / GetType are properties in SW 2025
+                        title = doc.GetTitle
+                        try:
+                            doc_type = doc.GetType
+                        except:
+                            doc_type = doc.GetType()
+
+                        type_names = {1: "Part", 2: "Assembly", 3: "Drawing"}
+
+                        docs.append({
+                            "title": title,
+                            "type": type_names.get(doc_type, "Unknown")
+                        })
                     except:
-                        doc_type = doc.GetType()
+                        pass
 
-                    type_names = {1: "Part", 2: "Assembly", 3: "Drawing"}
-
-                    docs.append({
-                        "title": title,
-                        "type": type_names.get(doc_type, "Unknown")
-                    })
-                except:
-                    pass
-
-                # GetNext is a PROPERTY in SW 2025 COM
-                try:
-                    doc = doc.GetNext
-                except:
-                    break
+                    # GetNext is a PROPERTY in SW 2025 COM
+                    try:
+                        doc = doc.GetNext
+                    except:
+                        break
 
             return self._result(True, f"{len(docs)} document(s) open",
                               SwErrors.swSuccess, {"documents": docs})

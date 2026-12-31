@@ -10,8 +10,9 @@ Parts (shape programs, <output>/parts):
 - H-01: close_document(document_path) closes that document, not the active one; save_document with an assembly
   path while a part is active is refused.
 Assemblies (<output>):
-- H-03: a component that is a mesh imported as graphics: the clearance and no_interference checks are not passed
-  (UNMEASURED), unmeasured_components names it; exclude=[mesh] passes no_interference.
+- H-03: a component that is a mesh imported as graphics, without a mesh file: since 6.46.0rc68 its mesh is read from
+  SolidWorks, so the clearance is measured (10 mm) and no_interference names it in measured_by_mesh; before, both failed as
+  UNMEASURED. exclude=[mesh] passes no_interference without it.
 - H-04 p. 1: a component locked to the base moved by an edit of its at: it ends at the new at (the lock is made
   again), the mate holds.
 - H-02: the base part edited by its program while the assembly is open, the assembly rebuilt (SolidWorks marks it
@@ -220,7 +221,7 @@ async def main(output, report, save):
         refused.get('error_name') == 'INVALID_TARGET' and not (output / 'wrong.SLDASM').exists()
     save()
 
-    # H-03: a mesh component is unmeasured; the checks are not passed.
+    # H-03: a mesh component without a mesh file was unmeasured; 6.46.0rc68 reads its mesh from SolidWorks.
     unmeasured_path = output / 'unmeasured.SLDASM'
     made, seconds, text = await create(unmeasured_path, UNMEASURED)
     data = made.get('data') or {}
@@ -228,11 +229,11 @@ async def main(output, report, save):
     report['h03'] = {'success': made.get('success'), 'seconds': seconds, 'text': text[:600],
                      'unmeasured_components': data.get('unmeasured_components'), 'checks': data.get('checks'),
                      'checks_passed': data.get('checks_passed')}
-    mesh_entry = {'component': 'mesh', 'reason': 'graphics_only'}
-    checks['H-03 a mesh component fails the checks as UNMEASURED'] = bool(made.get('success')) and \
-        data.get('checks_passed') is False and mesh_entry in (data.get('unmeasured_components') or []) and \
-        checks_by_kind.get('clearance', {}).get('reason') == 'UNMEASURED' and \
-        checks_by_kind.get('no_interference', {}).get('reason') == 'UNMEASURED'
+    clearance = checks_by_kind.get('clearance', {})
+    checks['H-03: a mesh component is measured by the mesh read from SolidWorks'] = bool(made.get('success')) and \
+        data.get('checks_passed') is True and not data.get('unmeasured_components') and \
+        clearance.get('method') == 'mesh' and abs((clearance.get('clearance_mm') or 0.) - 10.) < .001 and \
+        [item['component'] for item in checks_by_kind.get('no_interference', {}).get('measured_by_mesh') or []] == ['mesh']
     excluded, _, text = await call('execute_model_code', {
         'mode': 'edit', 'document_path': str(unmeasured_path), 'expected_revision': await revision(unmeasured_path),
         'patch': [{'old': 'asm.check.clearance(base, mesh, min=1)\nasm.check.no_interference()',

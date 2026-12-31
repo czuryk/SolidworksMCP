@@ -2,6 +2,115 @@
 
 [Project overview](README.md) · [Current tool reference](docs/tools.md)
 
+## 6.46.0rc68: large models faster, mechanisms, shared geometry, pictures, print sets
+
+**Restart every session of the server together.** A part saved by this version carries a
+record of version 3, which older servers do not read; parts of older versions stay
+readable and editable.
+
+Speed and size:
+
+- The checks of an assembly measure the nearest pairs of bodies first, stop at the
+  distance asked for and keep the results of parts that have not changed: all
+  interferences of an assembly of 40 components take 112 s instead of 2130 s, 5.5 s when
+  repeated. Clearances between meshes are exact, for open meshes too.
+- An edit takes its old features out in one step: a groove of a hull of 929 features is
+  changed in 133 s instead of 266 s. A straight outline that follows no parameter is drawn
+  with plain sketch lines: twelve prisms of 26 sides build in 16 s instead of 120 s
+  (`SOLIDWORKS_MCP_PLAIN_LINES=off` draws curves by formula as before).
+- Up to **1024 components** in a program, 64 sections of a loft and 64 points of a path;
+  the record in the part takes about half the space. `SOLIDWORKS_MEMORY_FORECAST` names,
+  before anything is built, the components that will take gigabytes of SOLIDWORKS memory.
+- One call waits 115 s in the Claude desktop app (from version 19.39161 on) and up to 170 s
+  when it asks; it was 45 s.
+
+Assemblies and mechanisms:
+
+- New checks: `asm.check.path` (several joints together, or a component along no single
+  axis), `insertion` (can the part be put in), `access` (does a screwdriver reach the
+  screw), `seating` (what every component rests on), `passage` (does a wire go through),
+  `free_map` (which positions of two joints are free) and `motion(mate=..., values=...)`
+  for a closed chain driven by one of its mates. `asm.pose` names positions,
+  `asm.joint(kind='screw', lead=)` and `asm.mate.gear` are new.
+  `inspect_model(checks=...)` runs the same checks on an assembly without a program.
+- A changed part is tried in its assembly before it is built: `analyze` with
+  `document_path`, `part_programs={component: file}` and `poses=[...]`.
+- `drive_mate` moves an open assembly by one mate, shows every step and puts it back;
+  `route_hose` gives the shape of a hose between two ports.
+- The mates of a create or an edit are made together with one rebuild. `create` with
+  `replace=true` works on assemblies, and on parts that open assemblies or drawings hold;
+  `rebuild_references` renews the documents that use a changed part.
+
+Shape programs:
+
+- Geometry shared by several parts: `model.include(file)` with `model.only(...)`,
+  `model.grow(component, mm)`, `model.piece(...)`, and
+  `asm.part_from_program(from_part=, keep=, clearance=)` for a removable piece.
+- New constructors: `model.channel`, `model.groove_run`, `model.on_surface`,
+  `model.surface_holes`, `model.sweep`, `model.torus`, `model.scale`, `model.part_color`.
+  `revolve` takes an outline, any axis and an angle, `loft` outlines, `pattern` a free axis
+  or a curve, `mirror` a `model.plane`, `extrude` a slanted direction, islands and
+  `keep_radius`; fillets and chamfers take two sizes; threads take several starts, play
+  and a lead-in; pipes are cylinders and tori in every plane.
+- `combine` takes several targets. A crumb of no thickness a cutter leaves is deleted and
+  named (`BOOLEAN_CRUMB_DELETED`). The copies of a pattern keep their names from build to
+  build.
+
+Edits, history and answers:
+
+- A `create` that fails late keeps what it built beside the output path; `create` with
+  `resume=true` goes on from there. The expert tool `history` lists the kept states with
+  their dates and pins one for good; `mode="revert"` with `to=` restores it.
+- An edit may remove parameters, and rebuilds the first body of a part in place.
+- Every refusal the program causes says so (`fix: "code"`, with the line where one is
+  known); a misspelt constructor, argument or name comes back with the right one
+  (`did_you_mean`).
+- More is told before the build: `CUT_REMOVES_NOTHING`, `CUT_SPLITS_BODY`,
+  `CUTTERS_TOUCH_ALONG_EDGE`, `UNION_INPUTS_TOUCH`, `FACE_MISS`, `SURFACE_CURVES_CROSS`,
+  `CHAMFER_EDGE_TOO_FLAT` and others (topic `warnings`). Fewer false alarms: the room of a
+  fillet is what SOLIDWORKS allows, and a cutter that ends in a corner a fillet takes away
+  is no `NEAR_COINCIDENT_CUT`.
+- A skin SOLIDWORKS joins one corner off is refused with the place
+  (`SECTION_MATCH_SHIFTED`), and the mesh of every body an edit changed is checked at once
+  (`MESH_NOT_MANIFOLD`).
+
+Pictures, photographs and meshes:
+
+- `observe_model` on an assembly takes `hide`, `opaque`, `explode`, `section`, `labels`,
+  `pose` and `compare_with` (another model, a program or an earlier state beside it); the
+  model does not change.
+- Without SOLIDWORKS: `solve_camera`, `overlay_model` and `photo_to_model` lay a photograph
+  on the model, `blueprint` a scanned drawing; `mesh_geometry` reads outlines, holes and
+  stations of a mesh as numbers for a program; `print_check` finds thin walls and narrow
+  slots of a part, a draft or an STL.
+- `compare_mesh` takes several reference meshes and measures exact distances to the true
+  curved faces of the model.
+
+Print and delivery:
+
+- `export_print_set` keeps one folder of print files for a set of parts and writes only
+  what changed; `identify_print` says which parts in which versions lie in a slicer
+  project; `pack_and_go` copies an assembly with everything it refers to, still editable;
+  `set_part_color` colours whole parts.
+- The printability check of a hull of 89 000 facets takes 6 s instead of 111 s. An export
+  waits out a file another program reads, `step=false` leaves the STEP out, and a part
+  changed by hand since its last edit is named with the features that differ
+  (`PART_CHANGED_BY_HAND`).
+
+Several sessions:
+
+- A CAD call during another one answers `QUEUED` and runs by itself instead of failing with
+  `CAD_SESSION_BUSY`; `cancel_operation` takes it out or stops a long check.
+  `session_lease` holds back every changing call without its token.
+- SOLIDWORKS takes an open document by its file name alone, so an assembly could get the
+  parts of a copy of the project in another folder. This is refused now with the documents
+  to close (`DOCUMENT_NAME_TAKEN`, `COMPONENT_OTHER_FILE`).
+- The revision of an assembly no longer changes because SOLIDWORKS rebuilt it. The caches
+  of the server stay within `SOLIDWORKS_MCP_DRAFT_CACHE_MB` (512); an idle server gives
+  the memory of a heavy draft back.
+- Fixes: the first call of a fresh server that loaded a part of SciPy could stand still for
+  minutes; a request refused before anything changed runs again once the reason is gone.
+
 ## 6.46.0rc66–rc67: feature tree folders from the program, edits that keep the tree
 
 - `model.folder('Body')` puts the components made after it into the folder Body of

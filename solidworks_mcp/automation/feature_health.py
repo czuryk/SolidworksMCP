@@ -496,7 +496,7 @@ class FeatureHealthOperations:
     """feature_health (expert tool)."""
 
     def feature_health(self, document_path=None, scope=None, rebuild=False, end_refs=False, sketch_relations=False,
-                       end_refs_limit=8, bodies=False):
+                       end_refs_limit=8, bodies=False, parts=False):
         try:
             if document_path is not None:
                 if not isinstance(document_path, str):
@@ -506,8 +506,23 @@ class FeatureHealthOperations:
             doc, error = self.get_active_doc()
             if error:
                 return error
+            every_part = None
+            if parts:
+                # The parts first, so a rebuild of them is in the state read below.
+                from .assembly_parts_state import parts_health
+                from .assembly_reading import is_assembly
+                if not is_assembly(doc):
+                    raise ProgramError('ASSEMBLY_REQUIRED', 'parts=true reads every part of an assembly; without it '
+                                       'feature_health reads this part')
+                every_part = parts_health(self, doc, bool(rebuild))
             report = feature_health(self, doc, scope, bool(rebuild), bool(end_refs), bool(sketch_relations),
                                     end_refs_limit=end_refs_limit, bodies=bool(bodies))
         except ProgramError as exc:
             return self._error(exc.code, str(exc), details=exc.details or None)
-        return self._result(True, message(report), data=report)
+        said = message(report)
+        if every_part is not None:
+            from .assembly_parts_state import parts_message
+            report['parts'] = every_part
+            report['healthy'] = report['healthy'] and every_part['healthy']
+            said += '; ' + parts_message(every_part)
+        return self._result(True, said, data=report)

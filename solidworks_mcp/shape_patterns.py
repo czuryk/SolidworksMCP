@@ -1,17 +1,19 @@
 """Joint and stripe patterns drawn on a plane of the program.
 
-17.12: the brick wall of a game model (0.5 mm joints over every outer face, about 800 bricks) took three rewrites of
-a generator of the agent's own (INVALID_OUTLINE: 256 segments, PROGRAM_LIMIT: 50000 line steps, a false
-END_MISMATCH) and ended as 41 outlines, 190 components and 395 s per create. The yellow-black stripes for an AMS
-print (phase, islands, cutters past the edge) were computed in shapely outside the server. These functions give the
-polygons in plane coordinates (u, v); shape_program turns them into outlines of at most MAX_SEGMENTS segments and
-extrudes.
+17.12: the brick wall of a game model (0.5 mm joints over every outer face, about 800 bricks) took three rewrites of a
+generator of the agent's own (INVALID_OUTLINE: 256 segments, PROGRAM_LIMIT: 50000 line steps, a false END_MISMATCH)
+and ended as 41 outlines, 190 components and 395 s per create. The yellow-black stripes for an AMS print (phase,
+islands, cutters past the edge) were computed in shapely outside the server. These functions give the polygons in
+plane coordinates (u, v); shape_program turns them into outlines of at most MAX_SEGMENTS segments and extrudes.
 """
 
 from __future__ import annotations
 
 import math
 
+# kind: the sizes a pattern needs, those it may have (mm; angle in degrees, offset a share of a brick)
+KEYS = {'brick': (('course', 'brick'), ('bed_joint', 'head_joint', 'offset')), 'grid': (('cell_u', 'cell_v'), ('joint',)),
+        'lines': (('pitch',), ('width', 'angle')), 'stripes': (('pitch',), ('width', 'angle'))}
 SLIVER_MM = .3               # a strip of material or a stripe thinner than this is a sliver
 
 
@@ -19,6 +21,17 @@ def _shapely():
     from shapely.geometry import MultiPolygon, Polygon, box
     from shapely.ops import unary_union
     return MultiPolygon, Polygon, box, unary_union
+
+
+def lacking(pattern):
+    """What a pattern of a known kind is short of, in words; '' for a complete one."""
+    needed, more = KEYS[pattern['kind']]
+    short = [key for key in needed if key not in pattern]
+    if not short:
+        return ''
+    unknown = [str(key) for key in pattern if key not in (*needed, *more, 'kind')]
+    return (f"a pattern of kind '{pattern['kind']}' needs {' and '.join(short)}; it may have {', '.join(more)}" +
+            (f" ({', '.join(unknown)} says nothing to it)" if unknown else ''))
 
 
 def polygons_of(geometry):

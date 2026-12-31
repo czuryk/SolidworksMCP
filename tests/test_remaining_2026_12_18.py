@@ -233,19 +233,25 @@ class ExtrudeEndTests(unittest.TestCase):
         return (f"ol = model.outline('Bev', under, [{segments}], coords='model')\n"
                 "model.extrude('Bevel', ol, operation='join', direction=(0, 0, -1), depth=4, scope=[u])\n")
 
-    def warnings(self, code):
+    def warnings(self, code, estimated=()):
         from solidworks_mcp.automation.shape_service import draft_for_checks
         from solidworks_mcp.shape_checks import program_warnings
         from solidworks_mcp.shape_program import run_program
         program = run_program(code, None)
-        return [w for w in program_warnings(program, draft_for_checks(program))
-                if w['code'] == 'EXTRUDE_END_CHECK_AMBIGUOUS']
+        drafted = draft_for_checks(program)
+        for name in estimated:
+            drafted[name]['estimated'] = True
+        return [w for w in program_warnings(program, drafted) if w['code'] == 'EXTRUDE_END_CHECK_AMBIGUOUS']
 
     def test_the_draft_names_a_join_whose_rays_all_run_into_merged_material(self):
-        inside = self.warnings(self.BASE + self.outline(2, 18))
+        inside = self.warnings(self.BASE + self.outline(2, 18), estimated=['U', 'Bevel'])
         self.assertEqual([w['component'] for w in inside], ['Bevel'])
         self.assertAlmostEqual(inside[0]['ray_end_mm'], 20., places=2)
-        self.assertEqual(self.warnings(self.BASE + self.outline(-5, 25)), [])
+        self.assertEqual(self.warnings(self.BASE + self.outline(-5, 25), estimated=['U', 'Bevel']), [])
+
+    def test_an_exact_draft_settles_the_end_by_its_volume(self):
+        # The warning came with every right cut across an opening.
+        self.assertEqual(self.warnings(self.BASE + self.outline(2, 18)), [])
 
     def test_interior_points_spread_and_the_median_decides(self):
         from solidworks_mcp.automation import shape_freeform
@@ -483,7 +489,15 @@ class PipeTests(unittest.TestCase):
         solid = draft_components(program)['P']['solid']
         exact = math.pi * 3.44 ** 2 * length(pipe_segments(self.POINTS, 5.5))
         self.assertLess(abs(solid.volume() - exact) / exact, .01)
+        # Since 6.46.0rc68 one 3D sketch of real lines and arcs; a part saved before keeps its equation curves.
         spec = plan_recipes(program, {})[0]
+        self.assertIn('pipe_lines_v2', spec['variant'])
+        self.assertEqual([s.get('role') for s in spec['sketches']], ['path', None])
+        self.assertEqual([piece['kind'] for piece in spec['sketches'][0]['segments_model']],
+                         ['line', 'arc', 'line', 'arc', 'line'])
+        kept = run_program("model.pipe('P', %r, 3.44, 5.5)\n" % (self.POINTS,), None,
+                           recipe_versions={'P': 'pipe_path_chord_v2'})
+        spec = plan_recipes(kept, {})[0]
         self.assertIn('pipe_v1', spec['variant'])
         self.assertEqual([s.get('role') for s in spec['sketches']], ['path'] * 5 + [None])
 

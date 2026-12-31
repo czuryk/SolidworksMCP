@@ -6,6 +6,10 @@ with the folders Detail A and Detail B made by group_features):
   its end tag '<first name>___EndTag___' after its last member. Neither has faces, parents or children, and
   IFeatureFolder.GetFeatures of either lists the same top-level members. get_feature_status called both
   'DEAD (0 faces)';
+- the end tag takes a number when its name is in the tree already: after the part was closed and opened again the
+  default name Folder1 is free (the first folder was renamed) but its end tag is not, so the next folder ends with
+  'Folder1___EndTag___0' (27.12.2026). Taken for the head of a folder, such a tag
+  made a folder inside a folder, FOLDER_NAME_TAKEN for the program's own folder and DELETE_UNEXPECTED_LOSS;
 - the tree holds other folders without faces as well: CommentsFolder, FavoriteFolder, HistoryFolder,
   SelectionSetFolder, SensorFolder, DocsFolder, SurfaceBodyFolder, SolidBodyFolder, EnvFolder, InkMarkupFolder,
   EqnFolder, MaterialFolder, and DetailCabinet (the annotations);
@@ -17,10 +21,13 @@ with the folders Detail A and Detail B made by group_features):
 
 from __future__ import annotations
 
+import re
+
 from .com_utils import com_get, typed
 
 FOLDER_TYPE = 'FtrFolder'
 END_TAG = '___EndTag___'
+END_TAG_NAME = re.compile(re.escape(END_TAG) + r'\d*$')
 # Tree entries that hold no geometry by nature without ending in 'Folder'.
 OTHER_FOLDER_TYPES = frozenset({'DetailCabinet'})
 
@@ -32,8 +39,8 @@ def is_folder_type(type_name):
 
 
 def is_end_tag(name, type_name=FOLDER_TYPE):
-    """Whether a tree entry is the end tag of a feature folder."""
-    return str(type_name or '') == FOLDER_TYPE and str(name or '').endswith(END_TAG)
+    """Whether a tree entry is the end tag of a feature folder, numbered or not: the one place that knows the name."""
+    return str(type_name or '') == FOLDER_TYPE and END_TAG_NAME.search(str(name or '')) is not None
 
 
 def _name_type(entry):
@@ -52,7 +59,7 @@ def spans(entries):
     for index, (name, kind) in enumerate(order):
         if kind != FOLDER_TYPE:
             continue
-        if not name.endswith(END_TAG):
+        if not is_end_tag(name, kind):
             stack.append((name, index))
         elif stack:
             folder, start = stack.pop()

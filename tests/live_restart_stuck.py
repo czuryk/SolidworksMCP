@@ -9,7 +9,8 @@ A saved part Stuck is open. Two held calls, each with min_stuck_sec=30 (the smal
   answered NOT_STUCK after 47 s: its CPU time never advanced, so seconds_without_cpu stayed null);
 - dialog: execute_python waits on a message box (sw.SendMsgToUser2) nobody answers (6.46.0rc49: NOT_STUCK, a dialog
   was no sign while a call ran).
-For each: the forced restart answers NOT_STUCK with the numbers at once and CAD tools answer CAD_SESSION_BUSY; after
+For each: the forced restart answers NOT_STUCK with the numbers at once and another CAD call waits in the queue
+(QUEUED; CAD_SESSION_BUSY before 6.46.0rc68); after
 30 s it ends the SolidWorks process the call started on (PID and start time), the call is answered
 SOLIDWORKS_TERMINATED, the journal says TERMINATED without quarantine, SolidWorks starts again with Stuck open and
 active again (6.46.0rc49 opened nothing: a part opened by open_document was not noted), the answer comes in under
@@ -18,7 +19,7 @@ active again (6.46.0rc49 opened nothing: a part opened by open_document was not 
 import asyncio
 import time
 
-from live_common import active_path, call, expert, run, same_path, server  # noqa: E402
+from live_common import active_path, call, expert, once, run, same_path  # noqa: E402
 
 PART = "model.rounded_prism('Stuck', 20, 10, 5, 0, center=(0, 2.5, 0), axis='Y')\n"
 HOLDS = {
@@ -41,8 +42,8 @@ async def hold(name, code, part, report):
     facts['pid_before'] = solidworks_pids(status)
     started = time.monotonic()
     # One call, not collected: live_common.call waits a RUNNING answer out, and this call is meant to hang.
-    rendered = await server._dispatch_tool('expert_tools', {'action': 'call', 'name': 'execute_python',
-                                                            'arguments': {'code': code, 'execution_timeout_sec': 5}})
+    rendered = await once('expert_tools', {'action': 'call', 'name': 'execute_python',
+                                           'arguments': {'code': code, 'execution_timeout_sec': 5}})
     held = getattr(rendered, 'structuredContent', None) or {}
     text = rendered.content[0].text if getattr(rendered, 'content', None) else ''
     data = held.get('data') or {}
@@ -51,8 +52,9 @@ async def hold(name, code, part, report):
     assert data.get('status') == 'RUNNING' and operation, text[:2000]
     early, _, _ = await expert('restart_solidworks', {'force': True, 'min_stuck_sec': THRESHOLD}, True)
     facts['early'] = {'error': early.get('error_name'), 'operation': (early.get('data') or {}).get('operation')}
-    busy, _, _ = await call('get_model_context', {'detail': 'revision'}, True)
-    facts['busy'] = busy.get('error_name')
+    # Not collected: it stays behind the stuck call until the restart.
+    queued = await once('get_model_context', {'detail': 'revision'})
+    facts['busy'] = ((getattr(queued, 'structuredContent', None) or {}).get('data') or {}).get('status')
     await asyncio.sleep(max(0., THRESHOLD + 4 - (time.monotonic() - started)))
     ended, seconds, text = await expert('restart_solidworks', {'force': True, 'min_stuck_sec': THRESHOLD}, True)
     data = ended.get('data') or {}
@@ -86,7 +88,7 @@ def verdict(name, facts, part):
         sign = bool((signs.get('solidworks') or {}).get('dialogs'))
     return {
         f'{name}_not_stuck_before_the_threshold': (facts.get('early') or {}).get('error') == 'NOT_STUCK',
-        f'{name}_cad_tools_busy': facts.get('busy') == 'CAD_SESSION_BUSY',
+        f'{name}_cad_tools_wait': facts.get('busy') == 'QUEUED',
         f'{name}_ended_after_the_threshold': forced.get('success') is True and signs.get('stuck') is True and sign,
         f'{name}_process_of_the_call_ended': bool(facts.get('pid_before')) and
         forced.get('ended_pids') == facts.get('pid_before'),

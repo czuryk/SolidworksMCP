@@ -45,6 +45,13 @@ def largest_gap(native, draft):
     return max(abs(a - b) for name in draft for a, b in zip(native[name], draft[name]))
 
 
+async def every_body(path):
+    """The boxes of all bodies: an edit lists the ones it changed."""
+    context, _, text = await call('get_model_context', {'document_path': path}, quiet=True)
+    assert context.get('success'), text[:3000]
+    return boxes(context['data']['bodies'])
+
+
 async def main(output, report, save):
     path = str(output / 'math.SLDPRT')
     created, wall, text = await call('execute_model_code', {'mode': 'create', 'output_path': path, 'code': BEFORE,
@@ -75,7 +82,7 @@ async def main(output, report, save):
                                                           'expected_revision': edit['revision'],
                                                           'parameters': {'H': 40}, 'observe': False})
     assert moved.get('success'), text[:3000]
-    native, draft = boxes(moved['data']['bodies']), drafted(AFTER, {'H': 40})
+    native, draft = await every_body(path), drafted(AFTER, {'H': 40})
     report['edit_parameter'] = {'wall_sec': wall, 'rebuilt': moved['data'].get('rebuilt_components'),
                                 'tube_native': native['T'], 'tube_draft': draft['T'],
                                 'largest_gap_mm': largest_gap(native, draft)}

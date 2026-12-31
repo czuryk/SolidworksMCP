@@ -1,13 +1,15 @@
 """Opt-in public acceptance: body pairs, native edits and read-only integrity."""
 import asyncio
+import os
 import hashlib
 import json
 import math
 import sys
 import time
 from pathlib import Path
-from mcp import ClientSession, StdioServerParameters
+from mcp import StdioServerParameters
 from mcp.client.stdio import stdio_client
+from stdio_session import ClientSession
 
 ROOT = Path(__file__).resolve().parents[1]
 OUT = Path(sys.argv[1]).resolve()
@@ -45,7 +47,8 @@ print(json.dumps({'dirty':bool(com_get(doc,'GetSaveFlag')),'stamp':int(com_get(d
 async def main():
  report={'status':'IN_PROGRESS','calls':[]}
  def save(): (OUT/'live_verification.json').write_text(json.dumps(report,indent=2))
- config=StdioServerParameters(command=sys.executable,args=['-X','utf8',str(ROOT/'solidworks_mcp_server.py')],cwd=str(ROOT))
+ # The MCP client hands only PATH and the like on: SOLIDWORKS_MCP_AUTO_RESTART_ABOVE_GB=off never reached the server.
+ config=StdioServerParameters(command=sys.executable,args=['-X','utf8',str(ROOT/'solidworks_mcp_server.py')],cwd=str(ROOT),env=dict(os.environ))
  async with stdio_client(config) as (reader,writer):
   async with ClientSession(reader,writer) as client:
    report['version']=(await client.initialize()).serverInfo.version
@@ -56,7 +59,8 @@ async def main():
     assert result['success']==ok,result
     return result.get('data',{})
    async def raw(code):
-    data=await call('expert_tools',{'action':'call','name':'execute_python','arguments':{'code':code}})
+    # Outside the command a script runs in since 6.44: the state between two calls is what the test compares.
+    data=await call('expert_tools',{'action':'call','name':'execute_python','arguments':{'code':code,'command_in_progress':False}})
     return data['stdout']
    async def context(): return await call('get_model_context',{})
    async def target():

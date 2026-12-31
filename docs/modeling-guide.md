@@ -142,12 +142,14 @@ child runs only while its parent owns that lease; it cannot run beside another
 CAD request. Pure shape analysis, reference measurement, API lookup and executor
 status use no COM and remain available during native work.
 
-`execution_timeout_sec` only shortens the wait of one call, including queue time
-(default and maximum `SOLIDWORKS_MCP_SYNC_WAIT_SEC`, 45 seconds). When the wait
+`execution_timeout_sec` sets the wait of one call within what its client allows
+([waits and client settings](setup.md#waits-and-client-settings)). When the wait
 ends first, the call answers `status: RUNNING` and the operation continues;
-`wait_operation(operation_id)` collects the result. A request still queued at
-that moment is withdrawn and answered `CAD_SESSION_BUSY`; it was not executed.
-Waiting or client cancellation never cancels COM. The owner keeps the lease
+`wait_operation(operation_id)` collects the result. A request that arrives while
+another one runs, also in another server process, keeps its place: it answers
+`status: QUEUED`, runs by itself and is collected the same way. Waiting or client
+cancellation never cancels COM; `cancel_operation` takes a queued request out and
+stops a running one between two native calls. The owner keeps the lease
 until the callback returns and then records `COMPLETED`. Only an abandoned call
 (UI watchdog, shutdown), a killed native client, a dead owner process or a failed
 mutation without confirmed rollback leaves an unresolved journal.
@@ -246,9 +248,12 @@ changing the interactive document during an operation.
 
 `mode="analyze"` validates without COM. `mode="create"` requires a new absolute
 `.SLDPRT` output path and returns native Front/Right/Isometric images as MCP
-ImageContent, component state and a `.shape.json` sidecar. Existing files are
-never overwritten. The compiler owns only its newly created document and closes
-it on construction failure. Errors after save identify `committed_document`.
+ImageContent, component state and a `.shape.json` sidecar. An existing file is
+refused; `replace=true` builds a part or an assembly made by a program anew and
+moves the old one into its history. The compiler owns only its newly created
+document and closes it on construction failure; what a failed create had built stays
+beside the output path, and `create` with `resume=true` goes on from there. Errors
+after save identify `committed_document`.
 
 Native global variables drive dimensions and equation-backed Loft/Sweep/Revolve
 geometry; Mirror and dependent path planes rebuild inside the saved SLDPRT.
@@ -258,7 +263,8 @@ Same-topology edits update existing curves and features. A revised complete prog
 can also add/remove/replace components: only changed topology and its Boolean/Mirror
 dependents are rebuilt. Owned obsolete features and their equations are deleted;
 independent feature IDs survive. New parameters receive native driver bindings.
-Existing parameter declarations and units must remain. Source and persistent
+A parameter the program no longer declares is deleted with its equation; the units
+of the others must remain. Source and persistent
 mappings are embedded in the part; the sidecar is optional for editing. A failed
 edit restores the saved file checkpoint and reopens it. Save manual changes first.
 
@@ -276,7 +282,7 @@ Topology reconciliation requires compiler v3 ownership metadata. Older v2 files
 remain editable with the same topology; unmanaged feature changes block destructive
 reconciliation rather than being silently deleted. Native face anchors currently
 provide ray-normal extrusion frames. Tangent frames, parameter-driven ray
-directions and parameter removal/unit changes remain unsupported. Native rigid
+directions and changes of a parameter's unit remain unsupported. Native rigid
 rotation/translation is available through `model.place` within its stated domain.
 
 `surface_patch(name, host, mask, thickness, offset=0, inward=False)` creates a
@@ -334,23 +340,28 @@ Every tool either works on an active assembly or answers
 the components, their placement and the mates; script helpers place, move, fix
 and mate components (`model_api_lookup("assembly")`). An assembly program in
 `execute_model_code` declares parts, ports, mates, subassemblies, patterns,
-mirrors and motion checks; like a shape program it is analyzed without
+mirrors and checks; like a shape program it is analyzed without
 SOLIDWORKS, created in one call, edited with the fewest native changes and
 reverted. Parts can be built top down from assembly parameters or a master
-skeleton part. `split_part_to_assembly` turns a multibody part into part files
-and an assembly in place; `inspect_model` checks interference, clearance and
-motion; `export_model` delivers STEP, one STL per part and 3MF with a manifest.
+skeleton part, and `analyze` with `part_programs` tries changed parts in the
+assembly before they are built. Besides interference, clearance and motion the
+checks answer whether a part can be put in (`insertion`), a screwdriver reaches a
+screw (`access`), a wire goes through (`passage`), what every component rests on
+(`seating`) and which positions of two joints are free (`free_map`);
+`inspect_model(checks=...)` runs them on an assembly without a program.
+`split_part_to_assembly` turns a multibody part into part files and an assembly in
+place; `export_model` delivers STEP, one STL per part and 3MF with a manifest.
 
 ## Program limits
 
-Shape programs accept up to **512 components** at the interpreter boundary. A
+Shape programs accept up to **1024 components** at the interpreter boundary. A
 component is one node added by a shape constructor, including pattern, mirror,
 placement and Boolean operations. Consumed nodes still count. Parameters and
 expressions do not count. This is an MCP program limit, independent of SolidWorks
 body/feature counts. Read the active values with `model_api_lookup(topic="limits")`.
 
 Pattern count remains 2–100 including the seed; combine expected_bodies remains
-1–32. Source is limited to 150,000 characters, range to 10,000 entries and execution
+1–32; a loft takes up to 64 sections, a path up to 64 points. Source is limited to 150,000 characters, range to 10,000 entries and execution
 to 50,000 line events. Delivery accepts 1–64 named bodies by default and up to 1000
 with `export_model(max_bodies=...)`. STL triangle
 budgets, native record size and diagnostic face budgets remain separate.

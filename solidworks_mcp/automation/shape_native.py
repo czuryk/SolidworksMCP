@@ -153,12 +153,14 @@ class NativeCompiler:
         return self.finish_sketch(name)
 
     def bodies(self):
-        return list(self.a._get_solid_bodies(self.doc))
+        from .com_lists import solid_bodies
+        found = solid_bodies(self.doc)
+        return list(self.a._get_solid_bodies(self.doc)) if found is None else found
 
     def body_names(self):
         return {str(com_get(b, "Name", default="")) for b in self.bodies()}
 
-    def finish_solid(self, name, feature, before, expected=1):
+    def finish_solid(self, name, feature, before, expected=1, order=None):
         self.require(feature is not None and feature_face_count(feature) > 0,
                      "The recipe did not create a feature with real faces")
         feature.Name = name
@@ -166,6 +168,8 @@ class NativeCompiler:
                if str(com_get(b, "Name", default="")) not in before]
         self.require(len(new) == expected,
                      f"Expected {expected} new solid bodies, found {len(new)}")
+        if order is not None and expected > 1:
+            new = order(new)
         names = []
         for i, body in enumerate(new):
             body.Name = name if expected == 1 else f"{name}_{i+1}"
@@ -305,18 +309,28 @@ class NativeCompiler:
         return self.revolved_profile(
             name, geometry["center_xz"], geometry["profile"])
 
+    def mirror_plane(self, name, geometry):
+        """The plane a mirror is made about: a default plane, or <name>_Plane where the plane of the program stood when
+        the numbers were taken (frame: its origin and normal)."""
+        if geometry.get("frame"):
+            return self.frame_plane(name+"_Plane", *geometry["frame"])
+        return self.standard_plane(geometry["plane"])
+
     def mirror(self, name, geometry):
         seeds = [body for key in geometry["seeds"]
                  for body in self.components[key]["bodies"]]
         before = self.body_names()
+        from .body_order import by_seeds, mirror_motion, seed_facts
+        facts = seed_facts([self.a._find_body(self.doc, body) for body in seeds]) if len(seeds) > 1 else []
         self.stage = "mirror"
-        plane_name = str(com_get(self.standard_plane(geometry["plane"]), "Name"))
+        plane_name = str(com_get(self.mirror_plane(name, geometry), "Name"))
         result = self.a.mirror_feature(
             mirror_plane=plane_name, mirror_bodies=seeds, merge=False,
             feature_name=name, unit="mm")
         self.require(result.get("success"), result.get("message", "Mirror failed"))
         return self.finish_solid(
-            name, self.a._find_feature(self.doc, name), before, expected=len(seeds))
+            name, self.a._find_feature(self.doc, name), before, expected=len(seeds),
+            order=lambda new: by_seeds(facts, new, [mirror_motion(geometry)]))
 
     def compile(self, program):
         self.require(self.doc.SketchManager.ActiveSketch is None,

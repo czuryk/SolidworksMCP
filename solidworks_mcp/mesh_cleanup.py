@@ -170,8 +170,9 @@ def write_binary_stl(path, triangles):
     dtype = np.dtype([('normal', '<f4', (3,)), ('vertices', '<f4', (3, 3)), ('attribute', '<u2')])
     records = np.zeros(len(tri), dtype=dtype)
     normals = np.cross(tri[:, 1].astype(float)-tri[:, 0], tri[:, 2].astype(float)-tri[:, 0])
-    normals /= np.linalg.norm(normals, axis=1)[:, None]
-    records['normal'] = normals
+    lengths = np.linalg.norm(normals, axis=1)[:, None]
+    # A facet without area gets the zero normal of the format ("compute it"), not NaN.
+    records['normal'] = np.divide(normals, lengths, out=np.zeros_like(normals), where=lengths > 0)
     records['vertices'] = tri
     Path(path).write_bytes(b'SolidWorks MCP bounded seam cleanup'.ljust(80, b' ') +
                           struct.pack('<I', len(records)) + records.tobytes())

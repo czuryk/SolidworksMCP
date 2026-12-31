@@ -23,6 +23,7 @@ from __future__ import annotations
 import math
 import time
 
+from ..shape_program import ProgramError
 from .assembly_reading import CONSTRAINED, transform_array, tree_order
 from .assembly_transforms import placement, same_placement
 from .com_utils import array_r8, build_scope, com_get, read_scope, typed
@@ -251,70 +252,58 @@ def check_made(automation, doc, made, errors=None, cache=None):
     return holds, reason, measured, (code, warning)
 
 
-def create_mate(automation, doc, spec, guard=(), cache=None):
-    """Make one mate and keep it only when it holds. spec: {kind, a, b, value=None, align=None, name=None} where a and
-    b are {component (SolidWorks name or IComponent2), name (feature: plane, axis or port), entity=None ('plane',
-    'axis', 'port'; read from the part when None)}; a lock takes {component} sides. guard: mates made before (the
-    'made' entries of earlier answers) that must still hold afterwards; cache: entity_geometry's, for a batch.
-
-    {ok, mate, kind, native, entities, error_code, solved, measured, constrained, made} or {ok: False, reason:
-    MATE_FAILED, cause, error_code, error_name, measured, removed} (the mate is deleted again), or a refusal before
-    any change (INVALID_MATE, COMPONENT_NOT_FOUND, ENTITY_NOT_FOUND, NAME_TAKEN)."""
+def prepared(automation, doc, spec, stage=lambda label: None):
+    """The checked parts of a mate spec: {kind, name, native, value, limits, align, reverse, features, sides}; a
+    MateError before any change."""
     kind, name = spec.get('kind'), spec.get('name')
-    clock = [time.perf_counter()]
-    timing = {}
+    if kind not in NATIVE_TYPES:
+        raise MateError('INVALID_MATE', f'kind is one of {", ".join(NATIVE_TYPES)}')
+    resolved = _resolved_sides(automation, doc, kind, spec)
+    found_roles = [role for _, role in resolved]
+    value = check_value(kind, spec.get('value'), tuple(found_roles)) if kind != 'width' else None
+    limits = check_limits(kind, value, spec.get('min'), spec.get('max'))
+    align = check_align(kind, spec.get('align'))
+    if name is not None and (not isinstance(name, str) or not name.strip() or len(name) > 80 or
+                             any(c in name for c in '@/\\"')):
+        raise MateError('INVALID_MATE', 'name is 1-80 characters without @ / \\ "')
+    if name and (typed(doc, 'IAssemblyDoc') or doc).FeatureByName(name) is not None:
+        raise MateError('NAME_TAKEN', f'a feature named {name!r} exists', name=name)
+    stage('name')
+    features = []
+    sides = []
+    for side, role in resolved:
+        if role == 'component':
+            features.append(side['component'])
+            sides.append({'component': _name(side['component']), 'role': role})
+            continue
+        feature_name = native_feature(side['entity'], side['name'], role) if side['entity'] in (
+            'plane', 'port') else side['name']
+        feature = _feature_in(side['component'], feature_name, automation)
+        if feature is None or (side['entity'] == 'port' and role != 'coordinate_system' and
+                               _feature_in(side['component'], side['name']) is None):
+            raise MateError('ENTITY_NOT_FOUND', f"{_name(side['component'])} has no {side['entity']} "
+                            f"{side['name']!r} (feature {feature_name!r})", component=_name(side['component']),
+                            entity=side['name'])
+        native_type = str(com_get(feature, 'GetTypeName2', default='') or '')
+        expected = EXPECTED_FEATURES[role]
+        if native_type != expected:
+            raise MateError('ENTITY_KIND_MISMATCH', f"{feature_name!r} of {_name(side['component'])} is a "
+                            f'{native_type}, not a {role}', component=_name(side['component']),
+                            entity=side['name'], feature_type=native_type)
+        features.append(feature)
+        sides.append({'component': _name(side['component']), 'entity': side['entity'], 'name': side['name'],
+                      'role': role, 'feature': str(com_get(feature, 'Name', default=feature_name) or
+                                                   feature_name)})
+    return {'kind': kind, 'name': name, 'native': NATIVE_TYPES[kind], 'value': value, 'limits': limits,
+            'align': align, 'reverse': bool(spec.get('reverse')), 'features': features, 'sides': sides}
 
-    def stage(label):
-        now = time.perf_counter()
-        timing[label] = round((now - clock[0]) * 1000)
-        clock[0] = now
-    try:
-        if kind not in NATIVE_TYPES:
-            raise MateError('INVALID_MATE', f'kind is one of {", ".join(NATIVE_TYPES)}')
-        resolved = _resolved_sides(automation, doc, kind, spec)
-        found_roles = [role for _, role in resolved]
-        value = check_value(kind, spec.get('value'), tuple(found_roles)) if kind != 'width' else None
-        limits = check_limits(kind, value, spec.get('min'), spec.get('max'))
-        align = check_align(kind, spec.get('align'))
-        if name is not None and (not isinstance(name, str) or not name.strip() or len(name) > 80 or
-                                 any(c in name for c in '@/\\"')):
-            raise MateError('INVALID_MATE', 'name is 1-80 characters without @ / \\ "')
-        if name and (typed(doc, 'IAssemblyDoc') or doc).FeatureByName(name) is not None:
-            raise MateError('NAME_TAKEN', f'a feature named {name!r} exists', name=name)
-        stage('name')
-        features = []
-        sides = []
-        for side, role in resolved:
-            if role == 'component':
-                features.append(side['component'])
-                sides.append({'component': _name(side['component']), 'role': role})
-                continue
-            feature_name = native_feature(side['entity'], side['name'], role) if side['entity'] in (
-                'plane', 'port') else side['name']
-            feature = _feature_in(side['component'], feature_name, automation)
-            if feature is None or (side['entity'] == 'port' and role != 'coordinate_system' and
-                                   _feature_in(side['component'], side['name']) is None):
-                raise MateError('ENTITY_NOT_FOUND', f"{_name(side['component'])} has no {side['entity']} "
-                                f"{side['name']!r} (feature {feature_name!r})", component=_name(side['component']),
-                                entity=side['name'])
-            native_type = str(com_get(feature, 'GetTypeName2', default='') or '')
-            expected = EXPECTED_FEATURES[role]
-            if native_type != expected:
-                raise MateError('ENTITY_KIND_MISMATCH', f"{feature_name!r} of {_name(side['component'])} is a "
-                                f'{native_type}, not a {role}', component=_name(side['component']),
-                                entity=side['name'], feature_type=native_type)
-            features.append(feature)
-            sides.append({'component': _name(side['component']), 'entity': side['entity'], 'name': side['name'],
-                          'role': role, 'feature': str(com_get(feature, 'Name', default=feature_name) or
-                                                       feature_name)})
-    except MateError as exc:
-        return {'ok': False, 'reason': exc.code, 'message': str(exc), **exc.details, 'part_changed': False}
-    stage('resolve')
+
+def mate_data(doc, item):
+    """The mate feature data of SolidWorks for a prepared mate."""
     import pythoncom
     from win32com.client import VARIANT
     assembly = typed(doc, 'IAssemblyDoc') or doc
-    model = _model(doc)
-    native = NATIVE_TYPES[kind]
+    native, value, limits, features = item['native'], item['value'], item['limits'], item['features']
     data = _as(assembly.CreateMateData(native), INTERFACES[native])
     if native == NATIVE_TYPES['width']:
         # 6.46.0rc48, probe as4a: the planes of the width on WidthSelection, those of the tab on TabSelection, centred.
@@ -324,7 +313,7 @@ def create_mate(automation, doc, spec, guard=(), cache=None):
     else:
         data.EntitiesToMate = VARIANT(pythoncom.VT_ARRAY | pythoncom.VT_DISPATCH, features)
     if native in ALIGNED_TYPES:
-        data.MateAlignment = ALIGNMENTS[align]
+        data.MateAlignment = ALIGNMENTS[item['align']]
     if native == 5:
         data.Distance = abs(value) / 1000.
         data.FlipDimension = False
@@ -336,17 +325,77 @@ def create_mate(automation, doc, spec, guard=(), cache=None):
         data.FlipDimension = False
         if limits:
             data.MinimumAngle, data.MaximumAngle = math.radians(limits[0]), math.radians(limits[1])
+    elif native == NATIVE_TYPES['gear']:
+        set_gear(data, value, item['reverse'])
+    return data
+
+
+def made_entry(item):
+    """What the record of the assembly keeps of a mate (its native name is added once it is made)."""
+    sides, kind = item['sides'], item['kind']
+    made = {'kind': kind, 'a': sides[0], 'b': sides[2] if kind == 'width' else sides[1], 'value': item['value'],
+            'align': item['align']}
+    if kind == 'width':
+        made.update(a2=sides[1], b2=sides[3])
+    if item['limits']:
+        made['limits'] = list(item['limits'])
+    return made
+
+
+def other_side(made, measured):
+    """Whether a distance solved to the other side of its plane."""
+    value = made.get('value')
+    return made['kind'] == 'distance' and bool(measured) and measured.get('signed_mm') is not None and \
+        abs(measured['signed_mm'] + value) <= max(1e-3, abs(value) * 1e-6)
+
+
+def flip(doc, feature):
+    """Turn a distance to the other side (FlipDimension decides the side from either start: probe p19)."""
+    definition = _as(com_get(feature, 'GetDefinition'), 'IDistanceMateFeatureData')
+    definition.FlipDimension = not definition.FlipDimension
+    feature.ModifyDefinition(definition, doc, None)
+
+
+def rename(feature, made, name):
+    """Give a mate that holds the name of the program."""
+    if name and made['native'] != name:
+        feature.Name = name
+        made['native'] = str(com_get(feature, 'Name', default='') or '')
+    made['name'] = name or made['native']
+
+
+def create_mate(automation, doc, spec, guard=(), cache=None):
+    """Make one mate and keep it only when it holds. spec: {kind, a, b, value=None, align=None, name=None} where a and
+    b are {component (SolidWorks name or IComponent2), name (feature: plane, axis or port), entity=None ('plane',
+    'axis', 'port'; read from the part when None)}; a lock takes {component} sides. guard: mates made before (the
+    'made' entries of earlier answers) that must still hold afterwards; cache: entity_geometry's, for a batch.
+
+    {ok, mate, kind, native, entities, error_code, solved, measured, constrained, made} or {ok: False, reason:
+    MATE_FAILED, cause, error_code, error_name, measured, removed} (the mate is deleted again), or a refusal before
+    any change (INVALID_MATE, COMPONENT_NOT_FOUND, ENTITY_NOT_FOUND, NAME_TAKEN)."""
+    clock = [time.perf_counter()]
+    timing = {}
+
+    def stage(label):
+        now = time.perf_counter()
+        timing[label] = round((now - clock[0]) * 1000)
+        clock[0] = now
+    try:
+        item = prepared(automation, doc, spec, stage)
+    except MateError as exc:
+        return {'ok': False, 'reason': exc.code, 'message': str(exc), **exc.details, 'part_changed': False}
+    stage('resolve')
+    kind, name, native, sides = item['kind'], item['name'], item['native'], item['sides']
+    limits = item['limits']
+    assembly = typed(doc, 'IAssemblyDoc') or doc
+    model = _model(doc)
+    data = mate_data(doc, item)
     started = time.perf_counter()
     raw = assembly.CreateMate(data)
     stage('create')
     model.EditRebuild3()
     stage('rebuild')
-    made = {'kind': kind, 'a': sides[0], 'b': sides[2] if kind == 'width' else sides[1], 'value': value,
-            'align': align}
-    if kind == 'width':
-        made.update(a2=sides[1], b2=sides[3])
-    if limits:
-        made['limits'] = list(limits)
+    made = made_entry(item)
     base = {'mate': name, 'kind': kind, 'native_type': TYPE_NAMES.get(native), 'entities': sides,
             **({'limits': list(limits)} if limits else {})}
     if raw is None:
@@ -360,12 +409,8 @@ def create_mate(automation, doc, spec, guard=(), cache=None):
     if solved_type is not None and solved_type != native:
         holds, cause = False, 'TYPE'
     stage('check')
-    if not holds and cause in ('DISTANCE',) and native == 5 and measured and measured.get('signed_mm') is not None \
-            and abs(measured['signed_mm'] + value) <= max(1e-3, abs(value) * 1e-6):
-        # The other side of the plane: flip once (FlipDimension decides the side from either start: probe p19).
-        definition = _as(com_get(feature, 'GetDefinition'), 'IDistanceMateFeatureData')
-        definition.FlipDimension = not definition.FlipDimension
-        feature.ModifyDefinition(definition, doc, None)
+    if not holds and cause == 'DISTANCE' and other_side(made, measured):
+        flip(doc, feature)
         model.EditRebuild3()
         code, warning = _code(feature)
         holds, cause, measured, flipped = _check_new(automation, doc, made, code, warning, cache)
@@ -398,13 +443,21 @@ def create_mate(automation, doc, spec, guard=(), cache=None):
                             'BREAKS_MATE': 'it turned an earlier mate off its intent',
                             'TYPE': f'SolidWorks made a mate of another type ({TYPE_NAMES.get(solved_type)})',
                             'ENTITY_NOT_FOUND': 'its entities could not be measured'}.get(cause, cause)}
-    if name and made['native'] != name:
-        feature.Name = name
-        made['native'] = str(com_get(feature, 'Name', default='') or '')
+    rename(feature, made, name)
     stage('rename')
-    made['name'] = name or made['native']
     return {'ok': True, **answer, 'mate': made['native'], 'solved': True, **({'flipped': True} if flipped else {}),
             'made': made, 'timing_ms': timing, 'part_changed': True}
+
+
+def set_gear(data, ratio, same_way):
+    """The ratio and the sense of a gear mate. Probed on SW2026 SP2.1 (27.12.2026):
+    numerator 1 and denominator 2 turn b half as far as a, although the pair reads back as 2 and 1; Reverse False turns b
+    against a whichever way their axes point. The mate shows only when a mate drives one of the sides: a component moved
+    by its transform or dragged leaves the other where it is."""
+    from fractions import Fraction
+    share = Fraction(ratio).limit_denominator(1000)
+    data.GearRatioNumerator, data.GearRatioDenominator = float(share.numerator), float(share.denominator)
+    data.Reverse = bool(same_way)
 
 
 def _mate_type(feature):
@@ -494,6 +547,11 @@ def mate_record(doc, name, error=None):
             if bool(com_get(definition, 'IsAdvancedMate', default=False)):
                 record['limits_deg'] = [round(math.degrees(float(definition.MinimumAngle)), 9),
                                         round(math.degrees(float(definition.MaximumAngle)), 9)]
+        elif kind == NATIVE_TYPES['gear']:
+            definition = _as(com_get(feature, 'GetDefinition'), 'IGearMateFeatureData')
+            # The pair reads back turned over (set_gear): the turns of the second side in one turn of the first.
+            record['ratio'] = round(float(definition.GearRatioDenominator) / float(definition.GearRatioNumerator), 9)
+            record['reverse'] = bool(definition.Reverse)
     except Exception as exc:
         record['unreadable'] = str(exc)[:160]
     return record
@@ -584,20 +642,23 @@ def ref(target, feature_name, doc=None):
 
 def mates(component=None, doc=None):
     """The mates of the active assembly in tree order ({name, kind, native_type, alignment, components, entities
-    [{component, type, point_mm, direction}], value_mm | value_deg, error, error_name, warning}), or those that tie
-    the component named component."""
+    [{component, type, point_mm, direction}], value_mm | value_deg, error (0: none), error_name, warning}), or those
+    that tie the component named component."""
     automation, doc = _assembly(doc)
     if component is not None and not isinstance(component, str):
         component = _name(typed(component, 'IComponent2') or component)
-    return read_mates(automation, doc, component)
+    # Error is 0 for a mate without one, as for every other status.
+    return [{**item, 'error': item.get('error', 0)} for item in read_mates(automation, doc, component)]
 
 
 def free_motion(target, step_mm=1.0, step_deg=10.0, doc=None):
     """Which motions the mates leave a component: each of move_x, move_y, move_z (step_mm along an assembly axis)
     and turn_x, turn_y, turn_z (step_deg about an assembly axis through the component origin) is written to
     Transform2 and rebuilt; a motion the solver keeps is free, one it puts back is held, one it turns into another
-    placement is coupled. The placement is put back afterwards. {component, fixed, constrained, free, held,
-    coupled, restored}."""
+    placement is coupled. The solver moves the components mated to it as well, so every component that is not fixed
+    is put back afterwards and compared (a hub locked to the arm stayed turned by
+    10 degrees while restored said true): FREE_MOTION_NOT_RESTORED names what did not go back. {component, fixed,
+    constrained, free, held, coupled, moved_together [{component, motions}], restored}."""
     automation, doc = _assembly(doc)
     component = _component(doc, target)
     if component is None:
@@ -609,6 +670,9 @@ def free_motion(target, step_mm=1.0, step_deg=10.0, doc=None):
     name = _name(component)
     answer = {'component': name, 'fixed': bool(com_get(component, 'IsFixed', default=False)),
               'constrained': _constrained(component), 'free': [], 'held': [], 'coupled': []}
+    others = _loose_components(automation, doc, name)
+    home = {label: transform_array(item) for label, item in others.items()}
+    carried = {}
     raw = com_get(automation.app, 'GetMathUtility')
     utility = typed(raw, 'IMathUtility') or raw
     model = _model(doc)
@@ -635,10 +699,53 @@ def free_motion(target, step_mm=1.0, step_deg=10.0, doc=None):
                 answer['held'].append(motion)
             else:
                 answer['coupled'].append(motion)
-        restored = write(start)
-    answer['restored'] = same_placement(start, restored)
+            for label, item in others.items():
+                if not same_placement(home[label], transform_array(item), 1e-4, 1e-4):
+                    carried.setdefault(label, []).append(motion)
+        left = _put_back(utility, model, {name: (component, start),
+                                          **{label: (item, home[label]) for label, item in others.items()}})
+    answer['moved_together'] = [{'component': label, 'motions': motions} for label, motions in carried.items()]
+    answer['restored'] = not left
     answer['at'], answer['rotate'] = place['at'], place['rotate']
+    if left:
+        raise ProgramError('FREE_MOTION_NOT_RESTORED', 'These components did not go back to where they were before the '
+                           'trial: ' + ', '.join(left[:8]) + '. The assembly is marked changed: close it without '
+                           'saving (close_document with save=false) and open it again', components=left[:32],
+                           motions=answer, stage='free_motion')
     return answer
+
+
+def _loose_components(automation, doc, name):
+    """{name: component} of the resolved top-level components that are not fixed, apart from name: what the solver may
+    move along."""
+    from .assembly_reading import components
+    found = {}
+    for item in components(automation, doc, order={}):       # the order does not matter: no walk of the tree
+        item = typed(item, 'IComponent2') or item
+        label = _name(item)
+        if label == name or bool(com_get(item, 'IsFixed', default=False)) or \
+                bool(com_get(item, 'IsSuppressed', default=False)):
+            continue
+        found[label] = item
+    return found
+
+
+def _put_back(utility, model, homes, passes=3):
+    """Write the placements before a trial back, those that are off only, and rebuild once per pass: a component mated
+    to another one goes home once both have been written. The names still off after the last pass."""
+    def off():
+        return [label for label, (component, array) in homes.items()
+                if not same_placement(array, transform_array(component), 1e-6, 1e-6)]
+    left = off()
+    for _ in range(passes):
+        if not left:
+            break
+        for label in left:
+            component, array = homes[label]
+            component.Transform2 = utility.CreateTransform(array_r8(array))
+        model.EditRebuild3()
+        left = off()
+    return left
 
 
 HELPERS = {'mate': mate, 'ref': ref, 'mates': mates, 'free_motion': free_motion}

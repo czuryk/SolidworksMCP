@@ -18,6 +18,7 @@ per loop (a hole is a region of its own) and an extrude of it subtracts the hole
 from __future__ import annotations
 
 import math
+from collections import OrderedDict
 
 # Helpers make no body. A split region (S6, shape_regions) is one too: it splits the faces of its host, which keeps
 # its body and name. A port is a coordinate system with its Z axis and the
@@ -27,8 +28,10 @@ HELPER_KINDS = frozenset({'plane', 'outline', 'curve', 'surface_curve', 'split_r
 # Surfaces (S5, shape_sheets): sheets, knits and thickened or cut solids; trim_sheet (S6) is a sheet as well.
 SHEET_KINDS = frozenset({'boundary_surface', 'loft_surface', 'planar_surface', 'offset_surface', 'knit', 'thicken',
                          'cut_with_surface', 'trim_sheet'})
+# An outline turned about an axis or carried along a curve, a body stretched by factors (shape_sweeps).
+SWEPT_KINDS = frozenset({'revolve_outline', 'sweep', 'scale', 'loft_outlines'})
 # A groove (S7, shape_recipes) cuts a tube along a line projected onto its host at every build.
-FREEFORM_KINDS = HELPER_KINDS | {'extrude', 'groove'} | SHEET_KINDS
+FREEFORM_KINDS = HELPER_KINDS | {'extrude', 'groove'} | SHEET_KINDS | SWEPT_KINDS
 OUTPUTS = {'plane': 'plane', 'outline': 'outline', 'curve': 'curve', 'surface_curve': 'curve', 'split_region': 'region',
            'port': 'port', 'cosmetic_thread': 'thread'}
 # The native features of a port besides its coordinate system <name>: the Z axis, the plane normal to it through the
@@ -41,7 +44,8 @@ STANDARD_PLANES = {
     'Right': {'origin': (0., 0., 0.), 'x_axis': (0., 0., -1.), 'y_axis': (0., 1., 0.), 'normal': (1., 0., 0.)},
 }
 TOLERANCE = 1e-6           # mm: segment ends meet
-ON_PLANE = 1e-5            # mm: a model point given for an outline lies on its plane
+ON_PLANE = 1e-3            # mm: a model point given for an outline lies on its plane; it is drawn projected on it
+                           # (1e-5 made programs write 13-18 digits)
 ARC_SEGMENTS = 64          # draft polygon segments of a full circle
 SPLINE_STEPS = 32          # draft polygon segments per spline span (fewer for a spline with many points)
 SPLINE_POLYGON_POINTS = 2048   # at most this many draft polygon points per spline
@@ -50,6 +54,7 @@ MAX_SEGMENTS = 256         # segments of one outline
 SURFACE_SPACING_MM = 2.0   # a surface curve is projected at points at most this far apart
 FINE_ENDS = 8              # ... and its first and last step are cut into this many
 DIRECTION_COS = 1e-3       # an extrude direction this close to the outline plane picks no side
+SLANT_COS = math.sin(math.radians(5))   # an extrude runs aslant at least 5 degrees out of its plane
 OPERATIONS = ('new', 'cut', 'join')
 END_TYPES = ('blind', 'mid_plane', 'through_all', 'up_to_next', 'up_to_body', 'up_to_face', 'offset_from_face')
 FACE_ENDS = ('up_to_face', 'offset_from_face')
@@ -85,12 +90,14 @@ def node_consumes(node):
     if kind == 'extrude':
         return [seeds[i] for i in [roles.get('profile', 0)] + (roles.get('scope', [])
                                                               if geometry.get('operation') != 'new' else [])]
-    if kind == 'knit':
+    if kind in ('knit', 'scale', 'loft_outlines'):
         return list(seeds)
     if kind == 'trim_sheet':
         return [seeds[roles['sheet']], seeds[roles['outline']]]
+    if kind == 'cut_with_surface' and geometry.get('removes_sheet'):
+        return [seeds[roles['target']], seeds[roles['sheet']]]
     picked = {'thicken': 'sheet', 'cut_with_surface': 'target', 'planar_surface': 'outline',
-              'split_region': 'outline'}.get(kind)
+              'split_region': 'outline', 'revolve_outline': 'profile', 'sweep': 'profile'}.get(kind)
     return [seeds[roles[picked]]] if picked and picked in roles else []
 
 
@@ -269,6 +276,10 @@ def spline_steps(count, closed=False):
     return max(4, min(SPLINE_STEPS, SPLINE_POLYGON_POINTS // max(spans, 1)))
 
 
+_spline_cache = OrderedDict()   # (points, closed, steps, min_chord) -> sample array; a program draws a curve many times
+SPLINE_CACHE_SIZE = 512
+
+
 def spline_samples(points, closed=False, steps=SPLINE_STEPS, min_chord=0.):
     """Points along an interpolating cubic spline through points (chord-length parameters); the last
     point is left out of a closed one. Natural ends for an open spline, periodic for a closed one.
@@ -277,8 +288,29 @@ def spline_samples(points, closed=False, steps=SPLINE_STEPS, min_chord=0.):
     (-6, 25), (6, 25), (6, 35), (-6, 35) encloses 184.555 mm2, these samples 184.555 with 256 steps per
     span and 184.538 with 64; an open one closed by a line, 133.759 against 133.763 and 133.757.
     """
+    return [tuple(point) for point in spline_array(points, closed, steps, min_chord).tolist()]
+
+
+def spline_array(points, closed=False, steps=SPLINE_STEPS, min_chord=0.):
+    """spline_samples as a read-only (N, D) array; the last curves are remembered (12.3 of the 13.9 s run_program took
+    on a large part went into the same splines, point by point)."""
     import numpy as np
     pts = np.asarray(points, float)
+    key = (pts.shape, pts.tobytes(), bool(closed), int(steps), float(min_chord))
+    known = _spline_cache.get(key)
+    if known is not None:
+        _spline_cache.move_to_end(key)
+        return known
+    samples = _spline(pts, closed, int(steps), min_chord)
+    samples.setflags(write=False)
+    _spline_cache[key] = samples
+    while len(_spline_cache) > SPLINE_CACHE_SIZE:
+        _spline_cache.popitem(last=False)
+    return samples
+
+
+def _spline(pts, closed, steps, min_chord):
+    import numpy as np
     if closed:
         pts = np.vstack([pts, pts[:1]])
     n = len(pts) - 1                       # spans
@@ -287,8 +319,8 @@ def spline_samples(points, closed=False, steps=SPLINE_STEPS, min_chord=0.):
         # Coincident neighbours (curves that meet, through a surface) are a span of no length, not a failure.
         h = np.maximum(h, min_chord)
     if n == 1:
-        lines = [pts[0] + (pts[1] - pts[0]) * s for s in np.linspace(0, 1, steps + 1)]
-        return [tuple(float(v) for v in p) for p in (lines[:-1] if closed else lines)]
+        lines = pts[0] + (pts[1] - pts[0]) * np.linspace(0, 1, steps + 1)[:, None]
+        return lines[:-1] if closed else lines
     # Second derivatives M_i of each coordinate at the points: periodic (M_n = M_0, the neighbours of
     # point 0 are points n-1 and 1) or natural (M_0 = M_n = 0).
     size = n if closed else n + 1
@@ -307,18 +339,14 @@ def spline_samples(points, closed=False, steps=SPLINE_STEPS, min_chord=0.):
     curvature = np.linalg.solve(matrix, rhs)
     if closed:
         curvature = np.vstack([curvature, curvature[:1]])
-    samples = []
-    for i in range(n):
-        for s in np.linspace(0, 1, steps, endpoint=False):
-            x = s * h[i]
-            a, b = pts[i], pts[i + 1]
-            ma, mb = curvature[i], curvature[i + 1]
-            value = (ma * (h[i] - x) ** 3 / (6 * h[i]) + mb * x ** 3 / (6 * h[i]) +
-                     (a / h[i] - ma * h[i] / 6) * (h[i] - x) + (b / h[i] - mb * h[i] / 6) * x)
-            samples.append(tuple(float(v) for v in value))
-    if not closed:
-        samples.append(tuple(float(v) for v in pts[-1]))
-    return samples
+    # Every span at once: x runs over (spans, steps), the values over (spans, steps, coordinates). The order of the
+    # operations is the one of the loop this replaces, so the samples are the same to the last bit.
+    span = h[:, None, None]
+    x = np.linspace(0, 1, steps, endpoint=False)[None, :, None] * span
+    a, b, ma, mb = (item[:, None, :] for item in (pts[:-1], pts[1:], curvature[:-1], curvature[1:]))
+    samples = (ma * (span - x) ** 3 / (6 * span) + mb * x ** 3 / (6 * span) +
+               (a / span - ma * span / 6) * (span - x) + (b / span - mb * span / 6) * x).reshape(-1, pts.shape[1])
+    return samples if closed else np.vstack([samples, pts[-1:]])
 
 
 def _segment_polygon(segment):
@@ -421,7 +449,8 @@ def outline_loops_checked(segments, name='outline'):
 
     segments: [{'kind': 'line'|'arc'|'spline'|'circle', 'points' | 'center', 'radius', 'closed'}] with
     (u, v) points. Returns [{'segments': [...], 'polygon': [(u, v)], 'edge_segments': [segment numbers],
-    'area', 'depth'}]: depth 0 is an outer loop, 1 a hole. Errors name the segment (1-based).
+    'area', 'depth'}]: depth 0 is an outer loop, 1 a hole, 2 an island inside a hole and so on. Errors name the
+    segment (1-based).
     """
     checked = []
     for number, segment in enumerate(segments, start=1):
@@ -538,10 +567,6 @@ def outline_loops_checked(segments, name='outline'):
         inside = [other for other in result if other is not loop and point_in_polygon(loop['polygon'][0],
                                                                                    other['polygon'])]
         loop['depth'] = len(inside)
-        if loop['depth'] > 1:
-            raise _error('OUTLINE_NESTING', f"outline '{name}': the loop that starts at segment "
-                         f"{loop['segments'][0]['index']} lies inside a hole; an outline has outer loops and "
-                         'holes, two levels at most', component=name, segment=loop['segments'][0]['index'])
         del loop['edges']
     return result
 
@@ -553,9 +578,51 @@ _SCAN_CACHE = {}
 SCAN_CACHE_SIZE = 4096
 
 
+def wall_points(polygon, holes):
+    """The middle of the wall opposite every edge: a frame thinner than the step of
+    the grid has no grid point inside, and was refused as an outline without an area."""
+    import numpy as np
+    rings = [polygon] + [hole for hole in holes if point_in_polygon(hole[0], polygon)]
+    edges = np.array([edge for ring in rings for edge in zip(ring, ring[1:] + ring[:1])], float)
+    a, ab = edges[:, 0], edges[:, 1] - edges[:, 0]
+    found = []
+    for i, (p, d) in enumerate(zip(a, ab)):
+        size = math.hypot(*d)
+        if size < 1e-9:
+            continue
+        middle = p + d / 2
+        for n in (np.array([-d[1], d[0]]) / size, np.array([d[1], -d[0]]) / size):      # both sides of the edge
+            across = n[0] * ab[:, 1] - n[1] * ab[:, 0]
+            with np.errstate(divide='ignore', invalid='ignore'):
+                s = ((a[:, 0] - middle[0]) * ab[:, 1] - (a[:, 1] - middle[1]) * ab[:, 0]) / across
+                t = ((a[:, 0] - middle[0]) * n[1] - (a[:, 1] - middle[1]) * n[0]) / across
+            hit = (np.abs(across) > 1e-12) & (s > 1e-9) & (t >= 0) & (t <= 1)
+            hit[i] = False
+            if hit.any():
+                q = tuple(float(v) for v in middle + n * s[hit].min() / 2)
+                if point_in_polygon(q, polygon) and not any(point_in_polygon(q, hole) for hole in holes):
+                    found.append(q)
+    return found
+
+
+def _clearances(points, edges):
+    """The distance of every point to the nearest edge."""
+    import numpy as np
+    p = np.asarray(points, float)
+    a = np.array([e[0] for e in edges], float)
+    ab = np.array([e[1] for e in edges], float) - a
+    length = (ab ** 2).sum(axis=1)
+    qx, qy = p[:, 0][:, None], p[:, 1][:, None]
+    with np.errstate(divide='ignore', invalid='ignore'):
+        t = np.where(length < 1e-24, 0., ((qx - a[:, 0]) * ab[:, 0] + (qy - a[:, 1]) * ab[:, 1]) / length)
+    t = np.clip(t, 0., 1.)
+    return np.hypot(qx - (a[:, 0] + t * ab[:, 0]), qy - (a[:, 1] + t * ab[:, 1])).min(axis=1)
+
+
 def _loop_scan(polygon, holes, grid):
     """(points [(u, v)], clearance array) of the grid points of one outer loop that lie inside it and outside the
-    holes, in the order of the original scan (i outer, j inner; the same floating point as point_in_polygon)."""
+    holes, in the order of the original scan (i outer, j inner; the same floating point as point_in_polygon). A wall
+    between two grid lines has none: then the middles of the walls."""
     import numpy as np
     us, vs = [p[0] for p in polygon], [p[1] for p in polygon]
     u0, u1, v0, v1 = min(us), max(us), min(vs), max(vs)
@@ -580,7 +647,8 @@ def _loop_scan(polygon, holes, grid):
         keep &= ~inside(hole)
     points = [p for p, kept in zip(grid_points, keep) if kept]
     if not points:
-        return [], np.zeros(0), edges
+        points = wall_points(polygon, holes)
+        return points, (_clearances(points, edges) if points else np.zeros(0)), edges
     qx, qy = px[keep][:, None], py[keep][:, None]
     a = np.array([e[0] for e in edges], float)
     b = np.array([e[1] for e in edges], float)
@@ -598,8 +666,11 @@ def _scans(loops, grid):
     key = (grid, tuple((loop['depth'], tuple(map(tuple, loop['polygon']))) for loop in loops))
     found = _SCAN_CACHE.get(key)
     if found is None:
-        holes = [loop['polygon'] for loop in loops if loop['depth'] == 1]
-        found = [(loop, _loop_scan(loop['polygon'], holes, grid)) for loop in loops if loop['depth'] == 0]
+        # The holes of an island are the loops one level below it; its own hole holds it and is none of them.
+        holes = {depth: [loop['polygon'] for loop in loops if loop['depth'] == depth + 1]
+                 for depth in {loop['depth'] for loop in loops}}
+        found = [(loop, _loop_scan(loop['polygon'], holes[loop['depth']], grid)) for loop in loops
+                 if not loop['depth'] % 2]
         if len(_SCAN_CACHE) >= SCAN_CACHE_SIZE:
             _SCAN_CACHE.pop(next(iter(_SCAN_CACHE)))
         _SCAN_CACHE[key] = found
@@ -625,18 +696,37 @@ def interior_point(loops, grid=32):
     raise _error('INVALID_OUTLINE', 'The outline has no area to extrude')
 
 
-def interior_points(loops, count=5, grid=32):
+MOST_LOOP_POINTS = 12       # outlines of many loops: rays from this many of them check the end
+
+
+def interior_points(loops, count=5, grid=32, room=0.):
     """Up to count points of the profile region well inside it and spread over it: one ray can meet an opening or merged
-    material, the median of several does not."""
+    material, the median of several does not.
+
+    An outline of several loops has a point in every loop (at most
+    MOST_LOOP_POINTS, spread over them: a grille of twelve slots was judged by the slots around one spot), and room
+    is how far the walls of an inward draft come in: rays nearer than that to an edge end in the wall, not at the
+    floor."""
+    scans = _scans(loops, grid)
     candidates = []
-    for loop, scan in _scans(loops, grid):
+    for loop, scan in scans:
         candidates += [(float(value), p) for value, p in zip(scan[1], scan[0])]
     if not candidates:
         return []
     candidates.sort(key=lambda item: -item[0])
     floor = .3 * candidates[0][0]
+    if room > floor and candidates[0][0] > room:
+        floor = room + .1 * (candidates[0][0] - room)
     chosen = [candidates[0][1]]
     pool = [p for clearance, p in candidates if clearance >= floor]
+    filled = [(loop, scan) for loop, scan in scans if scan[0]]
+    if len(filled) > 1:
+        step = max(1., len(filled) / MOST_LOOP_POINTS)
+        picked = [filled[int(i * step)] for i in range(min(len(filled), MOST_LOOP_POINTS))]
+        best = [max(zip(scan[1], scan[0]), key=lambda item: item[0]) for _, scan in picked]
+        chosen += [p for clearance, p in best if clearance > room and math.dist(p, chosen[0]) > 1e-6]
+        chosen = chosen[:MOST_LOOP_POINTS]
+        pool = [p for p in pool if p not in chosen]
     while len(chosen) < count and pool:
         far = max(pool, key=lambda p: min(math.dist(p, q) for q in chosen))
         if min(math.dist(far, q) for q in chosen) < 1e-6:
@@ -746,7 +836,12 @@ def plan_freeform(kind, name, g, planned):
                              for loop in loops]}
     if kind == 'curve':
         closed = bool(g.get('closed'))
-        return {'points': _curve_points(g['points'], name, kind, closed), 'closed': closed}
+        points = _curve_points(g['points'], name, kind, closed)
+        return {'points': points, 'closed': closed,
+                **({'runs': curve_runs(name, points, float(g['bend_radius']))} if g.get('bend_radius') is not None else {})}
+    if kind in SWEPT_KINDS:
+        from .shape_sweeps import plan
+        return plan(kind, name, g, planned)
     if kind == 'surface_curve':
         points = _curve_points(g['points'], name, kind, False)
         jump = float(g['max_jump_mm'])
@@ -772,6 +867,19 @@ def plan_freeform(kind, name, g, planned):
         from .shape_sheets import plan_sheet
         return plan_sheet(kind, name, g, planned)
     raise _error('UNSUPPORTED_SHAPE', kind)
+
+
+def curve_runs(name, points, bend_radius):
+    """The straight runs and arcs of a curve with bends (shape_pipe.pipe_segments)."""
+    from .shape_pipe import pipe_segments
+    if not bend_radius > 0:
+        raise _error('INVALID_CURVE', f"curve '{name}': bend_radius must be positive (got {bend_radius:g})", component=name,
+                     value=bend_radius)
+    try:
+        return pipe_segments(points, bend_radius)
+    except ValueError as exc:
+        code, message, details = exc.args
+        raise _error(code, f"curve '{name}': {message}", component=name, **details) from None
 
 
 def _curve_points(points, name, kind, closed):
@@ -903,7 +1011,18 @@ def plan_extrude(name, g, planned):
     if kind == 'through_all' and operation != 'cut':
         raise _error('INVALID_EXTRUDE', f"{where}: through_all is for a cut; a boss ends at depth, at the next face "
                      "(up_to_next), at a body or at a face", component=name)
-    if g.get('direction') is None:
+    along = None
+    if g.get('along') is not None:
+        along = unit(g['along'], 'INVALID_DIRECTION', f'{where}: along is zero', component=name)
+        cosine = dot(along, normal)
+        if abs(cosine) < SLANT_COS:
+            raise _error('INVALID_DIRECTION', f'{where}: along leaves the plane of {profile} at '
+                         f'{math.degrees(math.asin(min(1., abs(cosine)))):.3g} degrees; at least '
+                         f'{math.degrees(math.asin(SLANT_COS)):.0f} are needed', component=name,
+                         normal=rounded(list(normal), 6), direction=rounded(list(along), 6))
+        if abs(cosine) > 1 - 1e-12:
+            along = None                    # square to the plane: an extrude like any other
+    elif g.get('direction') is None:
         cosine = 1.
     else:
         direction = unit(g['direction'], 'INVALID_DIRECTION', f'{where}: the direction is zero', component=name)
@@ -927,7 +1046,12 @@ def plan_extrude(name, g, planned):
     loops = [{'polygon': p['points'], 'depth': p['depth'], 'area': p['area']} for p in outline['polygons']]
     point, clearance = interior_point(loops)
     interior = to_model(frame, *point)
-    interiors = [to_model(frame, *p) for p in interior_points(loops)]
+    # An inward draft: the walls of a depth come in by depth x tan(angle).
+    taper = math.tan(math.radians(draft[0])) if draft and draft[1] == 'inward' else 0.
+    inside = interior_points(loops, room=(depth or 0.) * taper)
+    interiors = [to_model(frame, *p) for p in inside]
+    outlines = [edge for loop in loops for edge in zip(loop['polygon'], loop['polygon'][1:] + loop['polygon'][:1])]
+    rooms = [round(float(value), 6) for value in _clearances(inside, outlines)] if inside and taper else []
     if 'next' in roles:
         end['next'] = [seeds[i] for i in roles['next']]
     if 'body' in roles:
@@ -947,9 +1071,12 @@ def plan_extrude(name, g, planned):
         end.update(distance=distance, translate=bool(until.get('translate', True)))
     return {'profile': profile, 'operation': operation, 'end': end, 'depth': depth, 'draft': draft,
             'scope': [seeds[i] for i in roles.get('scope', [])], 'normal': normal,
-            'direction': scale(normal, sign), 'sign': sign, 'interior': interior,
-            'interior_clearance_mm': clearance, 'interiors': interiors,
-            'outer_loops': sum(1 for p in outline['polygons'] if p['depth'] == 0)}
+            'direction': along or scale(normal, sign), 'sign': sign, 'interior': interior,
+            **({'slant': along} if along else {}),
+            'interior_clearance_mm': clearance, 'interiors': interiors, 'interior_rooms': rooms,
+            'outer_loops': sum(1 for p in outline['polygons'] if not p['depth'] % 2),
+            'levels': 1 + max(p['depth'] for p in outline['polygons']),
+            **({'expected_bodies': int(g['expected_bodies'])} if g.get('expected_bodies') else {})}
 
 
 def freeform_key(kind, freeform):
@@ -957,6 +1084,9 @@ def freeform_key(kind, freeform):
     if kind in SHEET_KINDS:
         from .shape_sheets import sheet_key
         return sheet_key(kind, freeform)
+    if kind in SWEPT_KINDS:
+        from .shape_sweeps import key
+        return key(freeform)
     if kind == 'outline':
         return rounded({'plane': freeform['plane'], 'frame': freeform['frame'], 'loops': freeform['loops']})
     if kind == 'surface_curve':
@@ -966,7 +1096,7 @@ def freeform_key(kind, freeform):
         # The points of the end check are no definition of the feature (interiors came with 6.46.0rc58: kept in the
         # key, they failed every definition edit of a part built before it, TOPOLOGY_CHANGE_REQUIRED).
         return rounded({key: value for key, value in freeform.items()
-                        if key not in ('interior', 'interior_clearance_mm', 'interiors')})
+                        if key not in ('interior', 'interior_clearance_mm', 'interiors', 'interior_rooms', 'levels')})
     return rounded(freeform)
 
 
@@ -980,10 +1110,10 @@ def extrude_contours(outline):
     result = []
     for polygon in outline['polygons']:
         points = list(polygon['points'])
-        hole = polygon['depth'] == 1
+        hole = polygon['depth'] % 2 == 1
         if (polygon_area(points) > 0) == hole:
             points.reverse()
-        result.append({'points': points, 'hole': hole})
+        result.append({'points': points, 'hole': hole, 'depth': polygon['depth']})
     return result
 
 
@@ -995,6 +1125,11 @@ def draft_rate(plan):
     return math.tan(math.radians(angle)) * (1. if side == 'outward' else -1.)
 
 
+def ahead(plan):
+    """The unit normal of the outline plane on the side an extrude runs to (its direction, unless it runs aslant)."""
+    return scale(plan['normal'], plan['sign']) if 'normal' in plan else plan['direction']
+
+
 def contour_ring(outline, plan, contour, w):
     """Model points of a contour at w mm along the extrude direction, drafted; None when the draft turns an
     edge over."""
@@ -1003,12 +1138,91 @@ def contour_ring(outline, plan, contour, w):
     if ring is None:
         return None
     frame, sign = outline['frame'], plan['sign']
+    if plan.get('slant'):
+        return [add(to_model(frame, u, v), scale(plan['slant'], w)) for u, v in ring]
     return [to_model(frame, u, v, sign * w) for u, v in ring]
+
+
+MAX_INSET_STEPS = 60
+
+
+def _corner_rates(points):
+    """(where every corner goes, how much every edge i -> i + 1 grows) per mm the polygon moves outward."""
+    count, moves = len(points), []
+    for i in range(count):
+        p0, p1, p2 = points[i - 1], points[i], points[(i + 1) % count]
+        t1 = unit((p1[0] - p0[0], p1[1] - p0[1], 0.))
+        t2 = unit((p2[0] - p1[0], p2[1] - p1[1], 0.))
+        n1, n2 = (t1[1], -t1[0]), (t2[1], -t2[0])
+        denominator = 1 + n1[0] * n2[0] + n1[1] * n2[1]
+        if denominator < 1e-6:
+            return None, None
+        moves.append(((n1[0] + n2[0]) / denominator, (n1[1] + n2[1]) / denominator))
+    growth = []
+    for i in range(count):
+        a, b = points[i], points[(i + 1) % count]
+        size = math.dist(a, b)
+        run = ((b[0] - a[0]) / size, (b[1] - a[1]) / size)
+        c, d = moves[i], moves[(i + 1) % count]
+        growth.append((d[0] - c[0]) * run[0] + (d[1] - c[1]) * run[1])
+    return moves, growth
+
+
+def inset_steps(points, rate, start, stop):
+    """[(w0, ring, w1, ring)] of a contour of a drafted extrude between two stations (mm along the extrude, the
+    polygon as given at 0), the same corners at both ends of a step. An edge the
+    draft closes up leaves the polygon at its station; the steps end where the polygon closes up altogether. None when
+    a corner runs into another side: the region falls apart there."""
+    from shapely.geometry import Polygon
+    first = offset_polygon(points, rate * start) if start else list(points)
+    if first is None:
+        return None
+    result, ring, at = [], [tuple(p) for p in first], start
+    while at < stop - 1e-9 and len(ring) >= 3:
+        if len(result) >= MAX_INSET_STEPS:
+            return None
+        moves, growth = _corner_rates(ring)
+        if moves is None:
+            return None
+        lengths = [math.dist(ring[i], ring[(i + 1) % len(ring)]) for i in range(len(ring))]
+        closing = [(-length / (grows * rate), i) for i, (length, grows) in enumerate(zip(lengths, growth))
+                   if grows * rate < -1e-12]
+        step = min([stop - at] + [value for value, _ in closing])
+        there = [(p[0] + m[0] * rate * step, p[1] + m[1] * rate * step) for p, m in zip(ring, moves)]
+        if step > 1e-9:
+            middle = Polygon([(p[0] + m[0] * rate * step * .999, p[1] + m[1] * rate * step * .999)
+                              for p, m in zip(ring, moves)])
+            if not middle.is_valid:
+                return None
+            result.append((at, ring, at + step, there))
+        at += step
+        gone = {i for value, i in closing if value <= step + 1e-7}
+        ring = [p for i, p in enumerate(there) if i not in gone]
+        # Edges in one line after a corner left: one edge.
+        kept = [p for i, p in enumerate(ring) if len(ring) > 2 and abs(
+            (p[0] - ring[i - 1][0]) * (ring[(i + 1) % len(ring)][1] - p[1]) -
+            (p[1] - ring[i - 1][1]) * (ring[(i + 1) % len(ring)][0] - p[0])) > 1e-12]
+        ring = kept
+        if len(ring) < 3 or abs(polygon_area(ring)) < 1e-9:
+            break
+    return result
+
+
+def contour_steps(outline, plan, contour, start, stop):
+    """The steps of a contour in model points: [[ring, ring]], or None."""
+    steps = inset_steps(contour['points'], draft_rate(plan), start, stop)
+    if not steps:
+        return None
+    frame, sign = outline['frame'], plan['sign']
+    return [[[to_model(frame, u, v, sign * w) for u, v in ring] for w, ring in ((w0, a), (w1, b))]
+            for w0, a, w1, b in steps]
 
 
 def extrude_reach(plan, outline, boxes):
     """mm along the extrude direction from the outline plane to the farthest corner of the boxes."""
-    origin, direction = outline['frame']['origin'], plan['direction']
+    origin, direction = outline['frame']['origin'], ahead(plan)
+    if plan.get('slant'):
+        direction = scale(direction, 1 / dot(direction, plan['slant']))
     reach = 0.
     for low, high in boxes:
         for corner in ((x, y, z) for x in (low[0], high[0]) for y in (low[1], high[1]) for z in (low[2], high[2])):
@@ -1130,6 +1344,8 @@ def freeform_hosts(kind, freeform):
         return sheet_hosts(kind, freeform)
     if kind in ('surface_curve', 'split_region', 'groove', 'cosmetic_thread'):
         return [freeform['host']]
+    if kind == 'scale':
+        return [freeform['source']]
     if kind != 'extrude':
         return []
     hosts = list(freeform['scope'])
@@ -1176,6 +1392,9 @@ def freeform_consumes(kind, freeform):
         return [freeform['outline']]
     if kind == 'groove':
         return [freeform['host']]
+    if kind in SWEPT_KINDS:
+        from .shape_sweeps import consumes
+        return consumes(kind, freeform)
     if kind != 'extrude':
         return []
     return [freeform['profile']] + (list(freeform['scope']) if freeform['operation'] in ('cut', 'join') else [])

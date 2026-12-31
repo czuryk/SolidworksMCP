@@ -33,6 +33,7 @@ RESERVED = frozenset(name.lower() for name in (
     'Markups', 'Material', 'Origin', 'Front Plane', 'Top Plane', 'Right Plane',
     'Selection Sets', 'Sensors', 'Solid Bodies', 'Surface Bodies', 'Tables', 'ShapeParameters'))
 PIECE = re.compile(r'^(?P<folder>.+) \((?P<index>\d+)\)$')
+END_TAG_NAME = re.compile(r'___EndTag___\d*$')      # as automation.feature_folders.END_TAG_NAME (this module is COM-free)
 BAD_CHARACTERS = re.compile(r'[/\\@"<>|:*?\x00-\x1f]')
 
 
@@ -56,7 +57,7 @@ def parse_path(path):
         if BAD_CHARACTERS.search(name):
             raise ProgramError('INVALID_FOLDER', 'A folder name has no / \\ @ " < > | : * ? or control characters: '
                                + repr(name))
-        if PIECE.match(name) or name.endswith('___EndTag___'):
+        if PIECE.match(name) or END_TAG_NAME.search(name):
             raise ProgramError('INVALID_FOLDER', f'{name!r} looks like a piece of a split folder (Name (2)) or an '
                                'end tag: choose another name')
     return names

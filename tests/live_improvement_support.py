@@ -73,9 +73,11 @@ class LiveRun:
         return (await self.call('get_model_context',{}))['data']
 
     async def inspect(self,path,revision):
+        # The compact answer has no body facts: all([]) would pass for a part nothing was read of.
         result=await self.call('inspect_model',{'document_path':str(path),'expected_revision':revision,
-                                               'precision':'delivery'})
-        assert all(b['kernel_health']['passed'] for b in result['data']['bodies']),result
+                                               'precision':'delivery','verbose':True})
+        bodies=result['data']['bodies']
+        assert bodies and all(b['kernel_health']['passed'] for b in bodies),result
         return result['data']
 
     async def ready(self):

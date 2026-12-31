@@ -14,13 +14,14 @@ from solidworks_mcp import server  # noqa: E402
 
 CLOSE = """import json
 from solidworks_mcp.automation.com_utils import com_get
-closed = []
-for doc in list(com_get(sw, 'GetDocuments', default=None) or []):
-    path = str(com_get(doc, 'GetPathName') or '')
-    if path.lower().startswith(%r):
-        closed.append(path)
-        # By path: two open documents of one file name (other folders) made CloseDoc(title) close the other one.
-        sw.CloseDoc(path)
+# Every path first: closing an assembly also closes the parts only it holds, and their objects answer no more.
+docs = list(com_get(sw, 'GetDocuments', default=None) or [])
+paths = [str(com_get(doc, 'GetPathName', default='') or '') for doc in docs]
+closed = [path for path in paths if path.lower().startswith(%r)]
+closed.sort(key=lambda path: not path.lower().endswith('.sldasm'))
+for path in closed:
+    # By path: two open documents of one file name (other folders) made CloseDoc(title) close the other one.
+    sw.CloseDoc(path)
 print(json.dumps(closed))
 """
 ACTIVE = """import json
@@ -30,12 +31,28 @@ print(json.dumps(str(com_get(active, 'GetPathName') or '') if active is not None
 """
 
 
+# 6.46.0rc68: a live test holds the session lease while it runs, so no parallel session builds beside it.
+LEASE = {}
+
+
+def leased(name, arguments):
+    """arguments with the token of the lease of this test: without it the call is refused (SESSION_LEASED)."""
+    if LEASE.get('token') and name != 'restart_solidworks' and 'lease_token' not in arguments:
+        return {**arguments, 'lease_token': LEASE['token']}
+    return arguments
+
+
+async def once(name, arguments):
+    """One tool call as it answers, RUNNING and QUEUED not collected: for a call that is meant to hang."""
+    return await server._dispatch_tool(name, leased(name, arguments))
+
+
 async def call(name, arguments, quiet=False):
-    """(structured result, wall seconds, text) of one tool call, RUNNING answers collected."""
+    """(structured result, wall seconds, text) of one tool call, RUNNING and QUEUED answers collected."""
     started = time.perf_counter()
-    rendered = await server._dispatch_tool(name, arguments)
+    rendered = await once(name, arguments)
     result = rendered.structuredContent if hasattr(rendered, 'structuredContent') else None
-    while result and result.get('success') and (result.get('data') or {}).get('status') == 'RUNNING':
+    while result and result.get('success') and (result.get('data') or {}).get('status') in ('RUNNING', 'QUEUED'):
         rendered = await server._dispatch_tool('wait_operation', {'operation_id': result['data']['operation_id'],
                                                                   'wait_sec': 45})
         result = rendered.structuredContent
@@ -54,7 +71,10 @@ async def python(code, quiet=True):
     """The last stdout line of a script, read as JSON."""
     result, _, text = await expert('execute_python', {'code': code}, quiet)
     assert result.get('success'), text[:3000]
-    return json.loads((result.get('data') or {}).get('stdout', '').strip().splitlines()[-1])
+    data = result.get('data') or {}
+    # A long output comes clipped, the whole text is in the file the answer names.
+    printed = Path(data['stdout_path']).read_text(encoding='utf-8') if data.get('stdout_path') else data.get('stdout', '')
+    return json.loads(printed.strip().splitlines()[-1])
 
 
 async def active_path():
@@ -81,13 +101,22 @@ def run(main, doc):
 
     async def guarded():
         prefix = str(output).lower()
-        report['closed_before'] = await python(CLOSE % prefix)
+        lease = (await expert('session_lease', {'action': 'acquire', 'label': 'live test ' + Path(sys.argv[0]).stem,
+                                                'ttl_sec': 1800, 'wait_sec': 30}, quiet=True))[0]
+        if not lease.get('success'):
+            raise SystemExit('SolidWorks is leased by another session: ' + str(lease.get('message')))
+        LEASE['token'] = lease['data']['token']
         try:
+            report['closed_before'] = await python(CLOSE % prefix)
             await main(output, report, save)
         finally:
-            report['closed_after'] = await python(CLOSE % prefix)
-            report['finished_at'] = time.time()
-            save()
+            try:
+                report['closed_after'] = await python(CLOSE % prefix)
+            finally:
+                # A lease left behind would hold every other session up until it runs out.
+                await expert('session_lease', {'action': 'release', 'token': LEASE.pop('token')}, quiet=True)
+                report['finished_at'] = time.time()
+                save()
         print(report.get('status'), flush=True)
     try:
         asyncio.run(guarded())

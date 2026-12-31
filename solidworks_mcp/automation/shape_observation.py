@@ -64,9 +64,11 @@ def activate_target(automation, document_path):
         raise ProgramError('DOCUMENT_NOT_FOUND', 'The requested document does not exist: ' + str(document_path))
     opened = automation.open_document(str(document_path))
     if not opened.get('success'):
-        raise ProgramError('DOCUMENT_ACTIVATION_FAILED',
+        error = (opened.get('data') or {}).get('error') or {}
+        named = error.get('code') == 'DOCUMENT_NAME_TAKEN'
+        raise ProgramError('DOCUMENT_NAME_TAKEN' if named else 'DOCUMENT_ACTIVATION_FAILED',
                            opened.get('message', 'Cannot activate the requested document'),
-                           document_path=str(document_path))
+                           document_path=str(document_path), **((error.get('details') or {}) if named else {}))
     automation._target_activated = True
     return True
 
@@ -84,8 +86,7 @@ def restore_previous_active(automation):
         return None
     try:
         app = automation.app
-        typed(app, 'ISldWorks').ActivateDoc3(os.path.basename(path) if path else title, False,
-                                             resolve_solidworks_constant('swDontRebuildActiveDoc'), 0)
+        typed(app, 'ISldWorks').ActivateDoc3(path or title, False, resolve_solidworks_constant('swDontRebuildActiveDoc'), 0)
         active = app.ActiveDoc
         now_path = str(automation._get_doc_path(active) or '') if active is not None else ''
         now_title = str(automation._get_doc_title(active) or '') if active is not None else ''
@@ -132,6 +133,26 @@ def body_fingerprints(doc):
     return result
 
 
+def fingerprint_key(doc, state=None, feature_count=None):
+    """What the measured solids of a part are kept under."""
+    state = state or geometry_state(doc)
+    path = Path(state['path'])
+    # The saved bytes only key the cache: a part replaced on disk and reopened is measured again.
+    saved = hashlib.sha256(path.read_bytes()).hexdigest() if path.is_file() else None
+    return (state['path'].lower(), state['configuration'], state['update_stamp'],
+            com_get(doc, 'GetFeatureCount') if feature_count is None else feature_count,
+            bool(com_get(doc, 'GetSaveFlag', default=False)), saved)
+
+
+def carry_fingerprints(doc, before):
+    """After a save that rebuilt nothing the solids measured before it still stand: their key changes with the bytes
+    of the file, and the next call measured a large part again."""
+    if before in _fingerprints:
+        now = fingerprint_key(doc)
+        if now != before and now[:4] == before[:4]:
+            _fingerprints.setdefault(now, _fingerprints[before])
+
+
 def content_state(doc):
     """What a revision describes: path, configuration, feature count and the solids themselves.
 
@@ -140,11 +161,7 @@ def content_state(doc):
     state = geometry_state(doc)
     content = {'path': state['path'], 'configuration': state['configuration'],
                'feature_count': com_get(doc, 'GetFeatureCount')}
-    path = Path(state['path'])
-    # The saved bytes only key the cache: a part replaced on disk and reopened is measured again.
-    saved = hashlib.sha256(path.read_bytes()).hexdigest() if path.is_file() else None
-    key = (state['path'].lower(), state['configuration'], state['update_stamp'], content['feature_count'],
-           bool(com_get(doc, 'GetSaveFlag', default=False)), saved)
+    key = fingerprint_key(doc, state, content['feature_count'])
     fingerprints = _fingerprints.get(key)
     if fingerprints is None:
         try:
@@ -165,7 +182,8 @@ def content_state(doc):
 def document_revision(doc, record=None):
     if record:
         return observed_revision(doc, record)
-    return hashlib.sha256(json.dumps(content_state(doc), sort_keys=True).encode()).hexdigest()
+    from .revision_state import stable_revision
+    return stable_revision(content_state(doc))
 
 
 # A read-only tool may take the revision the part has now instead of a fresh
@@ -196,10 +214,16 @@ def require_target(automation, document_path, expected_revision, allow_current=T
         kind = int(com_get(doc, 'GetType'))
         if kind == 2 and assembly:
             from .assembly_reading import assembly_revision
+            from .document_refresh import refresh_assembly, stale_details
+            # Marked as changed only by the parts this server rebuilt, it is rebuilt and saved first.
+            refresh_assembly(automation, doc, document_path)
             revision = assembly_revision(automation, doc)
             if expected_revision != CURRENT_REVISION and revision != expected_revision:
-                raise stale_revision(doc, None, 'The assembly changed; retrieve a fresh get_model_context',
-                                     current=revision)
+                words, details = stale_details(expected_revision, revision)
+                error = stale_revision(doc, None, 'The assembly changed' + (f' ({words})' if words else '') +
+                                       '; retrieve a fresh get_model_context', current=revision)
+                error.details.update(details)
+                raise error
             return doc, None, revision
         if kind != 1:
             raise ProgramError('PART_REQUIRED', 'Shape observation currently supports native part documents' +
@@ -501,10 +525,13 @@ def normalize_views(views):
             raise ProgramError('INVALID_VIEWS', 'A custom view is {name, direction:[x,y,z], up:[x,y,z], box_mm or fit, '
                                                 'width}')
         name = view['name']
-        if (not isinstance(name, str) or not re.fullmatch(r'[A-Za-z][A-Za-z0-9_-]{0,39}', name) or
-                name.lower() in STANDARD_VIEWS):
-            raise ProgramError('INVALID_VIEWS', 'A custom view name uses 1-40 letters, digits, _ or - '
-                                                'and is not a standard view name')
+        if not isinstance(name, str) or not re.fullmatch(r'[A-Za-z][A-Za-z0-9_-]{0,39}', name):
+            raise ProgramError('INVALID_VIEWS', 'A custom view name uses 1-40 letters, digits, _ or -')
+        asked = {}
+        if name.lower() in STANDARD_VIEWS:
+            # A camera called top is no mistake worth a refused call; its picture gets a name of its own.
+            asked = {'asked_name': name}
+            name += '_cam'
         vectors = {}
         for key, default in (('direction', None), ('up', [0, 1, 0])):
             value = view.get(key, default)
@@ -520,24 +547,30 @@ def normalize_views(views):
             raise ProgramError('INVALID_VIEWS', 'up must not be parallel to direction')
         # A camera's own image width (D1): a close-up larger than the overview, or the other way round.
         own = {'width': image_width(view['width'], 'A camera width')} if 'width' in view else {}
-        result.append({'name': name, **vectors, **_camera_framing(view), **own})
+        result.append({'name': name, **asked, **vectors, **_camera_framing(view), **own})
     names = [view['name'].lower() for view in result]
     if len(set(names)) != len(names):
         raise ProgramError('INVALID_VIEWS', 'View names must be unique')
     return result
 
 
-def assembly_view_facts(automation, doc, components=None):
+def assembly_view_facts(automation, doc, components=None, without=None):
     """(facts, bbox, signature) of an assembly for observe_model (AS1): one fact per component in view (name, file,
     bodies, box in assembly mm of copies of its bodies), the frame box, and the signature of the top level (name,
-    visibility, placement). components names the ones to frame (a close-up); default every visible one."""
+    visibility, placement). components names the ones to frame (a close-up); default every visible one.
+    Parts without a body copy (a mesh imported as graphics, lightweight ones) are
+    framed by IComponent2.GetBox and named in shown_by_box; those without a box go into without (a list) with the
+    reason."""
     from .assembly_reading import components as listed
+    from .graphics_mesh import bodiless_leaves, joined_box, shown_box
     from .build_assembly import _box, _placed_copies
     items = {str(com_get(item, 'Name2')): item for item in listed(automation, doc)}
     if components is not None:
         if (not isinstance(components, list) or not 1 <= len(components) <= 32 or
                 any(not isinstance(x, str) for x in components) or len(set(components)) != len(components)):
             raise ProgramError('INVALID_COMPONENTS', 'Supply one to 32 unique component names of the assembly')
+        from .assembly_reading import known_names
+        components = known_names(doc, components, items)
         unknown = [name for name in components if name not in items]
         if unknown:
             raise ProgramError('UNKNOWN_COMPONENT', 'No component named ' + ', '.join(unknown),
@@ -548,15 +581,26 @@ def assembly_view_facts(automation, doc, components=None):
     facts = []
     for name in names:
         copies = _placed_copies(items[name])
-        if not copies:
+        boxes = [_box([copy for _, copy in copies])] if copies else []
+        by_box = []
+        for leaf, reason in bodiless_leaves(items[name]):
+            found = shown_box(leaf) if reason != 'suppressed' else None
+            label = str(com_get(leaf, 'Name2'))
+            if found is not None:
+                boxes.append(found)
+                by_box.append({'component': label, 'reason': reason})
+            elif without is not None:
+                without.append({'component': label, 'reason': reason})
+        if not boxes:
             if components is not None:
                 raise ProgramError('HIDDEN_TARGET', f'Component {name} has no bodies to show (suppressed, lightweight '
                                                     'or empty)', component=name)
             continue
-        box = _box([copy for _, copy in copies])
+        box = joined_box(boxes)
         facts.append({'name': name, 'file': Path(str(com_get(items[name], 'GetPathName', default='') or '')).name,
                       'bodies': len(copies), 'bbox': {'min': [round(v, 4) for v in box[:3]],
-                                                      'max': [round(v, 4) for v in box[3:]]}})
+                                                      'max': [round(v, 4) for v in box[3:]]},
+                      **({'shown_by_box': by_box} if by_box else {})})
         copies = None
     if not facts:
         raise ProgramError('INVALID_BODY_SCOPE', 'The assembly shows no component with bodies')
@@ -578,15 +622,22 @@ def assembly_signature(automation, doc):
     return signature
 
 
-def framing_box(automation, doc, framing, assembly=False):
+def united(boxes):
+    """{'min', 'max'} around boxes of that kind."""
+    boxes = list(boxes)
+    return {'min': [min(box['min'][i] for box in boxes) for i in range(3)],
+            'max': [max(box['max'][i] for box in boxes) for i in range(3)]}
+
+
+def framing_box(automation, doc, framing, assembly=False, arranged=None):
     """{'min', 'max'} (mm) a camera with its own framing shows: box_mm, or the exact extents of the bodies of fit
-    (of an assembly: the components of fit, or every visible one with 'all')."""
+    (of an assembly: the components of fit, or every visible one with 'all'; where arranged shows them)."""
     if 'box_mm' in framing:
         low, high = framing['box_mm']
         return {'min': list(low), 'max': list(high)}
     if assembly:
         facts, box, _ = assembly_view_facts(automation, doc, None if framing['fit'] == 'all' else framing['fit'])
-        return box
+        return box if arranged is None else united(fact['bbox'] for fact in arranged.frame(facts))
     from .model_inspection import body_extents
     by_name = {str(com_get(b, 'Name')): b for b in automation._get_solid_bodies(doc)}
     names = ([name for name, body in by_name.items() if bool(com_get(body, 'Visible'))] if framing['fit'] == 'all'
@@ -603,7 +654,10 @@ def framing_box(automation, doc, framing, assembly=False):
 
 
 def observe(automation, directory, document_path, expected_revision, components=None,
-            views=None, width=1000, sections=None, flat=False, overwrite=False, bodies=None, display='current'):
+            views=None, width=1000, sections=None, flat=False, overwrite=False, bodies=None, display='current',
+            arrange=None, moves=None, frame_box=None, crop=None):
+    """arrange: the options of arranged_view.arrangement; moves: {component: ArrayData} it is shown moved by;
+    frame_box: {'min', 'max'} mm the shared frame holds as well; crop: a function applied to a frame before its labels."""
     started = time.monotonic()
     from .shape_sections import validate_sections
     sections = validate_sections(sections)
@@ -627,13 +681,56 @@ def observe(automation, directory, document_path, expected_revision, components=
     if assembly and (sections or bodies is not None):
         raise ProgramError('ASSEMBLY_NOT_SUPPORTED', 'sections and bodies of observe_model measure the bodies of a '
                            'part; on an assembly frame components (components=[names]) or open the part')
-    with command_scope(automation.app):
-        return _observe_bound(automation, target, doc, record, revision, components,
-                              views, width, sections, started, flat, bodies, display, assembly)
+    def capture():
+        with command_scope(automation.app):
+            return _observe_bound(automation, target, doc, record, revision, components,
+                                  views, width, sections, started, flat, bodies, display, assembly,
+                                  arrange, moves, frame_box, crop)
+
+    from .document_refresh import settle, take_note
+    if assembly:
+        settle(doc)
+    try:
+        return {**capture(), **take_note(automation)}
+    except ProgramError as exc:
+        if exc.code not in REPEATED:
+            raise
+        # SolidWorks finished a rebuild during the first capture; the content
+        # is the same, so the capture is repeated once. Another content stays a refusal.
+        try:
+            doc, record, _ = require_target(automation, document_path, revision, assembly=True)
+        except ProgramError as changed:
+            current = (getattr(changed, 'details', None) or {}).get('current_revision')
+            exc.details = {**(getattr(exc, 'details', None) or {}), **({'current_revision': current} if current else {})}
+            raise exc from changed
+        settle(doc)
+        return {**capture(), **take_note(automation), 'retried': {'count': 1, 'reason': exc.code, 'message': str(exc)}}
+
+
+REPEATED = {'OBSERVATION_STATE_CHANGED'}
+
+
+def look_direction(spec):
+    """The direction a view looks along, from the eye into the model."""
+    if 'direction' in spec:
+        return list(spec['direction'])
+    from ..reference_probe import VIEW_DIRECTIONS
+    return list(VIEW_DIRECTIONS[spec['name']][0])
+
+
+def _frame_ready(automation, frames, total, flat):
+    """The frames taken so far stand in the progress of the call, so a long one shows them before the last."""
+    runtime = getattr(automation, '_runtime', None)
+    try:
+        runtime.record_progress('views', completed=len(frames), total=total, unit='views', view=frames[-1]['view'],
+                                **({} if flat else {'ready': [frame['path'] for frame in frames]}))
+    except Exception:
+        pass                    # Telemetry never stops a capture.
 
 
 def _observe_bound(automation, target, doc, record, revision, components,
-                   views, width, sections, started, flat=False, bodies=None, display='current', assembly=False):
+                   views, width, sections, started, flat=False, bodies=None, display='current', assembly=False,
+                   arrange=None, moves=None, frame_box=None, crop=None):
     """Capture real native views within a restoring external command scope.
 
     display (D1): shaded or shaded_edges sets IModelView.DisplayMode for the frames and puts the user's mode back
@@ -642,8 +739,9 @@ def _observe_bound(automation, target, doc, record, revision, components,
     from .shape_sections import measure_sections
     state = geometry_state(doc)
     require_full_model_view(doc)
+    bodiless = []
     if assembly:
-        facts, bbox, signature = assembly_view_facts(automation, doc, components)
+        facts, bbox, signature = assembly_view_facts(automation, doc, components, bodiless)
         bbox_method = 'approximate_GetBodyBox'
         section_facts = []
     else:
@@ -651,8 +749,17 @@ def _observe_bound(automation, target, doc, record, revision, components,
                                                max_bodies=MAX_OBSERVED_BODIES, full_facts=FULL_FACT_BODIES)
         facts, bbox, bbox_method = framed_extents(automation, doc, facts, bbox)
         section_facts = measure_sections(automation, doc, record, sections)
+    arranged = None
+    if arrange or moves:
+        from .arranged_view import Arranged
+        arranged = Arranged(automation, doc, arrange, state['path'], assembly, moves)
+        if assembly:
+            facts = arranged.frame(facts)
+            bbox = united(fact['bbox'] for fact in facts)
+    if frame_box is not None:
+        bbox = united([bbox, frame_box])
     # Cameras that frame their own region (D1): the boxes are read before the camera moves.
-    framed = [framing_box(automation, doc, spec['framing'], assembly) if spec.get('framing') else None
+    framed = [framing_box(automation, doc, spec['framing'], assembly, arranged) if spec.get('framing') else None
               for spec in views]
     ensure_unchanged(automation, doc, state)
     facts_done = time.monotonic()
@@ -669,7 +776,7 @@ def _observe_bound(automation, target, doc, record, revision, components,
     option = resolve_solidworks_constant('swDetailingNoOptionSpecified')
     hide_original = doc.Extension.GetUserPreferenceToggle(hide_enum, option)
     run_dir = target / uuid.uuid4().hex
-    frames = []; saved = []; cleanup_errors = []
+    frames = []; saved = []; cleanup_errors = []; retaken = []
     failed = None
     try:
         doc.ClearSelection2(True)
@@ -687,6 +794,8 @@ def _observe_bound(automation, target, doc, record, revision, components,
         # view rotation. Calibrate one Front frame, then center each orientation
         # explicitly. A sphere enclosing the target bbox fits every rotation.
         math_util = typed(com_get(automation.app, 'GetMathUtility'), 'IMathUtility')
+        if arranged is not None:
+            arranged.start()
 
         def calibrate(box):
             """Scale, viewport bias and the pixel of the centre (the image centre) of a Front frame of box."""
@@ -714,7 +823,8 @@ def _observe_bound(automation, target, doc, record, revision, components,
             if box is not None and json.dumps(box) not in calibrations:
                 calibrations[json.dumps(box)] = calibrate(box)
         run_dir.mkdir(parents=True)
-        for spec, box in zip(views, framed):
+
+        def shoot(spec, box):
             name = spec['name']
             frame_cal = shared if box is None else calibrations[json.dumps(box)]
             ensure_unchanged(automation, doc, state)
@@ -725,6 +835,7 @@ def _observe_bound(automation, target, doc, record, revision, components,
                 oriented = automation.set_view_orientation(name, zoom_to_fit=False)
             if not oriented.get('success'):
                 raise ProgramError('CAMERA_FAILED', f'Cannot orient {name}')
+            cut = arranged.cut(look_direction(spec)) if arranged is not None else None
             scale = frame_cal['scale']
             view.Scale2 = scale
             rotated = math_util.CreatePoint(array_r8(frame_cal['centre'])).MultiplyTransform(view.Orientation3).ArrayData
@@ -743,17 +854,36 @@ def _observe_bound(automation, target, doc, record, revision, components,
             with Image.open(path) as img:
                 size = list(img.size)
             source = [detail.get('source_width'), detail.get('source_height')]
-            frames.append({'view': name, 'path': str(path), 'document': state['path'],
-                           'revision': revision, 'configuration': state['configuration'],
-                           'size_px': size, 'sha256': hashlib.sha256(path.read_bytes()).hexdigest(),
-                           'native_scale': scale, 'perspective': False,
-                           **({'mapping': frame_mapping(transform, frame_cal['centre'], frame_cal['reference_px'],
-                                                        size, source if source[0] else None)}
-                              if transform and frame_cal['reference_px'] else {}),
-                           **({'direction': spec['direction'], 'up': spec['up']} if 'direction' in spec else {}),
-                           **({'own_framing': spec['framing'],
-                               'frame_box_mm': {k: [round(v, 4) for v in box[k]] for k in ('min', 'max')}}
-                              if box is not None else {})})
+            return {'view': name, **({'asked_name': spec['asked_name']} if 'asked_name' in spec else {}),
+                    'path': str(path), 'document': state['path'],
+                    'revision': revision, 'configuration': state['configuration'],
+                    'size_px': size, 'sha256': hashlib.sha256(path.read_bytes()).hexdigest(),
+                    'native_scale': scale, 'perspective': False,
+                    **({'mapping': frame_mapping(transform, frame_cal['centre'], frame_cal['reference_px'],
+                                                 size, source if source[0] else None)}
+                       if transform and frame_cal['reference_px'] else {}),
+                    **({'section': cut} if cut else {}),
+                    **({'direction': spec['direction'], 'up': spec['up']} if 'direction' in spec else {}),
+                    **({'own_framing': spec['framing'],
+                        'frame_box_mm': {k: [round(v, 4) for v in box[k]] for k in ('min', 'max')}}
+                       if box is not None else {})}
+
+        meshes = None
+        for spec, box in zip(views, framed):
+            try:
+                frames.append(shoot(spec, box))
+            except ProgramError as exc:
+                if exc.code != 'CAMERA_CHANGED':
+                    raise
+                # One view is taken again, not the whole set lost.
+                frames.append(shoot(spec, box))
+                retaken.append(spec['name'])
+            if crop is not None:
+                crop(frames[-1])
+            if arranged is not None and arranged.texts:
+                meshes = arranged.meshes() if meshes is None else meshes
+                arranged.label(frames[-1], look_direction(spec), meshes)
+            _frame_ready(automation, frames, len(views), flat)
         if assembly:
             from .assembly_reading import assembly_revision
             if signature != assembly_signature(automation, doc):
@@ -768,6 +898,8 @@ def _observe_bound(automation, target, doc, record, revision, components,
     except Exception as exc:
         failed = exc
     finally:
+        if arranged is not None:
+            cleanup_errors += arranged.stop()
         # Restore the captured document's camera, never a newly active document.
         for label, action in [
                 ('orientation', lambda: setattr(view, 'Orientation3', original['orientation'])),
@@ -806,9 +938,12 @@ def _observe_bound(automation, target, doc, record, revision, components,
     return {'document': state['path'], 'revision': revision, 'configuration': state['configuration'],
             'update_stamp': state['update_stamp'], 'components': components,
             **({'assembly_components': facts} if assembly else {'bodies': facts}),
+            **({'components_without_bodies': bodiless} if bodiless else {}),
             'directory': str(target if flat else run_dir),
             'bbox_mm': bbox, 'bbox_method': bbox_method,
             'images': frames, 'sections': section_facts, 'camera_restored': True,
+            **({'arranged': arranged.summary()} if arranged is not None else {}),
+            **({'retried': {'count': len(retaken), 'reason': 'CAMERA_CHANGED', 'views': retaken}} if retaken else {}),
             'display': display_name(wanted_mode or original['display']),
             'timings_sec': {'target_and_facts': round(facts_done-started,3),
                             'camera_capture_restore': round(time.monotonic()-facts_done,3)},

@@ -70,7 +70,7 @@ model.offset_surface('ArchUp', arch, 2, toward=(165, 10, 0))
 """
 C2_EDIT = [{'old': "(15, 8, 0), (15, 0, 5), (15, -8, 0)", 'new': "(15, 9, 0), (15, 0, 5), (15, -9, 0)"}]
 SOLIDS = ['Capsule', 'Carved', 'Hull', 'Wall']
-SHEETS = ['ArchUp', 'Blade', 'Arch']
+SHEETS = ['ArchUp', 'Arch']            # the last cut that uses the blade removes it; the arch has an offset after its cut
 EDIT_REBUILT = ['C2', 'Skin', 'CapA', 'CapB', 'Pod', 'Hull']
 
 
@@ -92,7 +92,10 @@ async def python(code):
     result, _, text = await call('expert_tools', {'action': 'call', 'name': 'execute_python',
                                                   'arguments': {'code': code}})
     assert result.get('success'), text[:2000]
-    return json.loads((result.get('data') or {}).get('stdout', '').strip().splitlines()[-1])
+    data = result.get('data') or {}
+    # A long output comes clipped, the whole text is in the file the answer names.
+    printed = Path(data['stdout_path']).read_text(encoding='utf-8') if data.get('stdout_path') else data.get('stdout', '')
+    return json.loads(printed.strip().splitlines()[-1])
 
 
 RAYS = """import json
@@ -207,7 +210,8 @@ async def run(output, report, save):
     for key in ('Skin', 'CapA', 'CapB'):
         assert components[key]['consumed_by'] == 'Pod', (key, components[key])
     assert components['Pod']['consumed_by'] == 'Hull' and components['Hull']['bodies'] == ['Hull']
-    assert components['Blade']['sheets'] == ['Blade'] and components['Blade'].get('consumed_by') is None
+    assert components['Blade']['consumed_by'] == 'Hull' and not components['Blade']['sheets'], components['Blade']
+    assert components['Arch']['sheets'] == ['Arch'] and components['Arch'].get('consumed_by') is None, components['Arch']
     assert components['Shell']['consumed_by'] == 'Capsule' and components['Capsule']['bodies'] == ['Capsule']
     assert components['Tube']['consumed_by'] == 'Wall' and components['Block']['consumed_by'] == 'Carved'
     # The sheets left at the end are hidden once the part has solids (STEP and STL hold the solids).
@@ -284,7 +288,7 @@ async def run(output, report, save):
     assert exported.get('success'), text[:3000]
     assert files == [name + '.stl' for name in SOLIDS], files
     # A visible sheet (shown by hand and saved) is refused before the STEP turns every body into surfaces.
-    shown, _, text = await call('expert_tools', {'action': 'call', 'name': 'show_body', 'arguments': {'name': 'Blade'}})
+    shown, _, text = await call('expert_tools', {'action': 'call', 'name': 'show_body', 'arguments': {'name': 'Arch'}})
     assert shown.get('success'), text[:2000]
     saved, _, text = await call('expert_tools', {'action': 'call', 'name': 'save_document', 'arguments': {}})
     assert saved.get('success'), text[:2000]
@@ -297,8 +301,8 @@ async def run(output, report, save):
                                       'details': error.get('details')}
     save()
     assert not refused.get('success') and error.get('code') == 'VISIBLE_SURFACE_BODIES', text[:2000]
-    assert (error.get('details') or {}).get('surface_bodies') == ['Blade'], error
-    hidden, _, text = await call('expert_tools', {'action': 'call', 'name': 'hide_body', 'arguments': {'name': 'Blade'}})
+    assert (error.get('details') or {}).get('surface_bodies') == ['Arch'], error
+    hidden, _, text = await call('expert_tools', {'action': 'call', 'name': 'hide_body', 'arguments': {'name': 'Arch'}})
     assert hidden.get('success'), text[:2000]
     saved, _, text = await call('expert_tools', {'action': 'call', 'name': 'save_document', 'arguments': {}})
     assert saved.get('success'), text[:2000]

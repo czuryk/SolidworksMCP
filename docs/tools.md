@@ -1,6 +1,6 @@
 # Tool reference
 
-Generated from SolidworksMCP **6.46.0rc67**: **124 tools**, **17 in the default profile**, **107 expert operations**, including **7 deprecated compatibility calls**.
+Generated from SolidworksMCP **6.46.0rc68**: **140 tools**, **17 in the default profile**, **123 expert operations**, including **7 deprecated compatibility calls**.
 
 [Project overview](../README.md) · [Companion skill](../skills/solidworks-mcp/SKILL.md) · [Complete JSON schemas](tool-schemas.json)
 
@@ -24,12 +24,12 @@ A long call can return `RUNNING`. Collect it with `wait_operation`; do not submi
 | Tool | Purpose |
 |---|---|
 | [`get_model_context`](#get_model_context) | Start here: connect and read the active document, revision, parameters and bodies. Compact summary by default; components=[names] adds those component records, detail=full the whole map. include_source retrieves its editable program; check_edit_compatibility optionally checks unmanaged features. On a large multibody part a call after any change or save takes about a minute (exact extents of every body); a repeated call is fast. |
-| [`model_api_lookup`](#model_api_lookup) | Look up shape constructor signatures, topics and examples; COM-free. Read 'cheatsheet' (3 KB) and 'pitfalls' first, then single topics; topic='all' returns the whole reference (about 135 KB). 'index' lists constructors and topics; also 'workflow', 'examples' (one snippet per constructor), 'templates' (vetted joints: peg and socket, inlay, hinge, collar), 'template:&lt;name&gt;' as code and 'python' (the helpers and traps of expert execute_python). An unknown topic answers did_you_mean. The limits topic gives numerical component, execution and draft budgets. |
+| [`model_api_lookup`](#model_api_lookup) | Look up shape constructor signatures, topics and examples; COM-free. Read 'cheatsheet' (3 KB) and 'pitfalls' first, then single topics; topic='all' returns the whole reference (about 165 KB). 'index' lists constructors and topics; a constructor ('sweep' or 'model.sweep') answers its text with an example that builds; also 'workflow', 'examples' (one snippet per constructor), 'templates' (vetted joints: peg and socket, inlay, hinge, collar), 'template:&lt;name&gt;' as code and 'python' (the helpers and traps of expert execute_python). An unknown topic answers did_you_mean. The limits topic gives numerical component, execution and draft budgets. |
 | [`execute_model_code`](#execute_model_code) | Build or edit native solids from Python using the injected model. Analyze is COM-free: predicted extents of every body in milliseconds (draft_views adds silhouettes; component_count and remaining_components show the budget, topic limits), so check proportions before a native build that takes minutes; with document_path it previews the edit plan. Create saves a new part. Edit needs document_path and a fresh expected_revision plus patch (exact replacements, preferred), code or code_path, or only parameters; a failed edit restores the saved part. Revert undoes the last edit. Preview (components=[names]) builds only those components and their inputs in a temporary part: seconds instead of a full build. Create and edit return views. Read warnings in every answer (stable warning_id, new=true when the last revision lacked it; topic warnings): TUBE_BEND_TOO_TIGHT, SURFACE_PATCH_*, LOFT_STEEP_SECTIONS and COPLANAR_UNION_CONTACT predict a native failure; NATIVE_BODY_INVALID means export_model will refuse the body. |
-| [`observe_model`](#observe_model) | Capture revision-bound native views at shared scale (default front, right, isometric; with cameras and no views, the cameras alone); restores the working camera afterward. components gives a close-up with context; cameras adds custom views; fit="content" crops empty margins; color_by="body" paints every body its own colour; highlight=[components] tints their faces (colours are restored). flat=true writes &lt;directory&gt;/&lt;view&gt;.png. sections adds targeted radial samples. return_images="inline" sends every frame at full size (hundreds of KB each): keep the default thumbnails and read the files you need. |
+| [`observe_model`](#observe_model) | Capture revision-bound native views at shared scale (default front, right, isometric; with cameras and no views, the cameras alone); restores the working camera afterward. components gives a close-up with context; cameras adds custom views; fit="content" crops empty margins; color_by="body" paints every body (of an assembly: every component, a section filled by component) its own colour; highlight=[components] tints them. For the user: hide, explode, opaque, section, labels and pose arrange an assembly in the pictures only, compare_with puts another model or an earlier state beside it. flat=true writes &lt;directory&gt;/&lt;view&gt;.png. sections adds targeted radial samples. return_images="inline" sends every frame at full size (hundreds of KB each): keep the default thumbnails and read the files you need. |
 | [`measure_reference`](#measure_reference) | Measure visible image extents in explicit pixel ROIs; COM-free, no CAD entities. With calibration, expected_mm and tolerance_mm each query returns check {delta_mm, passed: true/false/null}: batch 5-10 landmarks per approved view before delivery. Mark occluded boundaries unknown. A query with color measures one coloured element inside the figure (eyes, teeth). Not needed to start the first volume; this is not semantic segmentation. |
 | [`compare_reference`](#compare_reference) | Compare the model silhouette with a reference image in seconds. The silhouette is drafted COM-free from code (before any native build) or from the saved part at document_path; source="native" uses the bodies as built and is the check before delivery. Returns IoU, size deltas, a level table of left/right extents in mm (worst first) and an overlay image; one call per approved orthographic view. image_path may also be a reference mesh (.stl/.obj/.ply) rendered in the view (transform places it). A silhouette misses everything inside it: compare_mesh checks details in 3D. |
-| [`inspect_model`](#inspect_model) | Measure native geometry without images or helper sketches. Only the requested checks come back; bodies=[names] (or no check at all) adds body facts. body_pairs checks fits (read each passed=true/false/null): zone limits a pair to a box, fit_check measures coaxial pin and hole faces (radial and end clearances), local_minima lists every separate near-contact place. interference={} checks every pair at once (overlaps, gaps below min_clearance_mm). precision=delivery adds exact bounds and kernel/feature health; precision=tessellation checks the STL of every body as export_model writes it. printability={} adds print checks: does the model stand on its base (centre of mass over the footprint), the thinnest wall and the overhangs that need support of every body. smoothness={} adds curvature, ripples and kinks of faces. On an assembly: interference and body_pairs of components, and motion={moving, axis, angles\|travel} turns or slides components without moving the model (margin, first contact and its pair). |
+| [`inspect_model`](#inspect_model) | Measure native geometry without images. Only the requested checks come back; bodies=[names] (or no check) adds body facts. body_pairs checks fits (each passed=true/false/null): zone limits a pair to a box, fit_check measures coaxial pins and holes, local_minima lists every near-contact place. interference={} checks every pair at once (overlaps, gaps below min_clearance_mm). precision=delivery adds exact bounds and kernel/feature health; precision=tessellation checks the STL of every body as export_model writes it. printability={}: does the model stand on its base, the thinnest wall and the overhangs that need support. smoothness={}: curvature, ripples and kinks of faces. On an assembly: interference and body_pairs of components, motion={moving, axis, angles\|travel} turns or slides components without moving the model (margin, first contact), and checks="asm.check..." runs the checks of an assembly program without an edit: insertion, tool access, path, seating, passage of a wire, a mechanism driven by its mate. |
 | [`export_model`](#export_model) | Publish checked SLDPRT, STEP, per-body STL (stl/&lt;BodyName&gt;.stl, stable across rebuilds), print files (print/stl in print orientation and, with Bambu Studio installed, a checked Bambu project with plates by colour; print=false turns them off) and manifest to a new directory from a saved clean part; replace=true republishes over its own earlier delivery. Preserves source; strict raw STL validation by default. Export success does not certify likeness, parameter cycling or print-process readiness. |
 | [`compare_mesh`](#compare_mesh) | Compare the built bodies with a reference 3D mesh (STL/OBJ/PLY) both ways in model mm: mean/p95/max distance and clusters beyond tolerance_mm (MODEL_OUTSIDE_REFERENCE, REFERENCE_NOT_COVERED), plus what distances hide: ORIENTATION (turned face), DETAIL_MISMATCH, SUBTOL_SYSTEMATIC, CREASE_SHIFT/MISSING/EXTRA with section profile rows; each names body and components. An assembly (or a part with documents) is compared as one model: bodies are labelled &lt;component&gt;:&lt;body&gt;. accept keeps intended differences out of max and clusters; baseline="last" says what improved or got worse. Everything in details_path; heat maps tint below tolerance. 15-40 s. |
 | [`section_reference`](#section_reference) | Cut the built bodies and a reference 3D mesh with one plane in model coordinates: segment counts, how far each section is from the other (mean, max and where) and an overlay image (blue reference, red model). |
@@ -50,8 +50,11 @@ A long call can return `RUNNING`. Collect it with `wait_operation`; do not submi
 | [`advanced_extrude`](#advanced_extrude) | Supported |
 | [`analyze_sketch_dof`](#analyze_sketch_dof) | Supported |
 | [`apply_colour_rules`](#apply_colour_rules) | Supported |
+| [`bind_mesh`](#bind_mesh) | Supported |
+| [`blueprint`](#blueprint) | Supported |
 | [`body_volume`](#body_volume) | Supported |
 | [`break_external_references`](#break_external_references) | Supported |
+| [`cancel_operation`](#cancel_operation) | Supported |
 | [`chamfer_edges`](#chamfer_edges) | Supported |
 | [`check_clearance`](#check_clearance) | Supported |
 | [`circular_pattern`](#circular_pattern) | Supported |
@@ -81,11 +84,13 @@ A long call can return `RUNNING`. Collect it with `wait_operation`; do not submi
 | [`draw_line`](#draw_line) | Supported |
 | [`draw_polygon`](#draw_polygon) | Supported |
 | [`draw_rectangle`](#draw_rectangle) | Supported |
+| [`drive_mate`](#drive_mate) | Supported |
 | [`execute_cad_plan`](#execute_cad_plan) | Supported |
 | [`execute_python`](#execute_python) | Supported |
 | [`execute_python_async`](#execute_python_async) | Deprecated; use `execute_python`, `wait_operation` |
 | [`export_bundle`](#export_bundle) | Supported |
 | [`export_file`](#export_file) | Supported |
+| [`export_print_set`](#export_print_set) | Supported |
 | [`export_sketch_geometry`](#export_sketch_geometry) | Supported |
 | [`extrude_sketch`](#extrude_sketch) | Deprecated; use `advanced_extrude` |
 | [`feature_health`](#feature_health) | Supported |
@@ -102,6 +107,8 @@ A long call can return `RUNNING`. Collect it with `wait_operation`; do not submi
 | [`get_solidworks_info`](#get_solidworks_info) | Supported |
 | [`group_features`](#group_features) | Supported |
 | [`hide_body`](#hide_body) | Supported |
+| [`history`](#history) | Supported |
+| [`identify_print`](#identify_print) | Supported |
 | [`image_to_sketch`](#image_to_sketch) | Supported |
 | [`import_file`](#import_file) | Supported |
 | [`linear_pattern`](#linear_pattern) | Supported |
@@ -112,13 +119,19 @@ A long call can return `RUNNING`. Collect it with `wait_operation`; do not submi
 | [`list_features`](#list_features) | Supported |
 | [`list_jobs`](#list_jobs) | Deprecated; use `get_executor_status`, `get_session_report` |
 | [`list_open_documents`](#list_open_documents) | Supported |
+| [`mesh_geometry`](#mesh_geometry) | Supported |
 | [`mirror_feature`](#mirror_feature) | Supported |
 | [`normal_to_sketch`](#normal_to_sketch) | Supported |
 | [`open_document`](#open_document) | Supported |
+| [`overlay_model`](#overlay_model) | Supported |
+| [`pack_and_go`](#pack_and_go) | Supported |
+| [`photo_to_model`](#photo_to_model) | Supported |
 | [`present_model`](#present_model) | Supported |
+| [`print_check`](#print_check) | Supported |
 | [`probe_ray`](#probe_ray) | Supported |
 | [`probe_rays`](#probe_rays) | Supported |
 | [`probe_section`](#probe_section) | Supported |
+| [`rebuild_references`](#rebuild_references) | Supported |
 | [`recover_environment`](#recover_environment) | Supported |
 | [`reference_axis`](#reference_axis) | Supported |
 | [`reference_plane`](#reference_plane) | Supported |
@@ -132,6 +145,7 @@ A long call can return `RUNNING`. Collect it with `wait_operation`; do not submi
 | [`restore_checkpoint`](#restore_checkpoint) | Supported |
 | [`revolve_boss`](#revolve_boss) | Supported |
 | [`rollback_to`](#rollback_to) | Supported |
+| [`route_hose`](#route_hose) | Supported |
 | [`run_transaction`](#run_transaction) | Supported |
 | [`save_document`](#save_document) | Supported |
 | [`section_screenshot`](#section_screenshot) | Supported |
@@ -141,12 +155,14 @@ A long call can return `RUNNING`. Collect it with `wait_operation`; do not submi
 | [`set_body_color`](#set_body_color) | Supported |
 | [`set_body_transparency`](#set_body_transparency) | Supported |
 | [`set_face_colors`](#set_face_colors) | Supported |
+| [`set_part_color`](#set_part_color) | Supported |
 | [`set_sketch_plane`](#set_sketch_plane) | Supported |
 | [`set_units`](#set_units) | Supported |
 | [`set_view_orientation`](#set_view_orientation) | Supported |
 | [`shell`](#shell) | Supported |
 | [`show_body`](#show_body) | Supported |
 | [`sketch_contour`](#sketch_contour) | Supported |
+| [`solve_camera`](#solve_camera) | Supported |
 | [`split_part_to_assembly`](#split_part_to_assembly) | Supported |
 | [`suppress_features`](#suppress_features) | Supported |
 | [`sync_model_graph`](#sync_model_graph) | Supported |
@@ -165,6 +181,8 @@ Start here: connect and read the active document, revision, parameters and bodie
 | `include_source` | boolean | No | `false` |  |
 | `source_path` | string | No | — | Absolute file for the embedded program; the answer then carries source_path and source_sha256 instead of the text. A file with other text is refused |
 | `detail` | string | No | `"summary"` | full adds the complete component map and static API fields; revision answers the document, its revision and counts only, without the extents of every body enum: `["summary", "full", "revision"]` |
+| `explain` | boolean | No | `false` | With detail=revision: what the revision is made of and what changed since the last commit |
+| `parts` | boolean | No | `false` | With detail=revision: the revision of every part of an assembly |
 | `components` | array | No | — | Component names whose records are added to the summary minItems: `1` maxItems: `32` uniqueItems: `true` Nested definition: see complete JSON schema. |
 | `verbose` | boolean | No | `false` | Return the complete answer instead of the compact one |
 | `check_edit_compatibility` | boolean | No | `false` | Native feature walk for unmanaged changes; does not certify every definition |
@@ -172,7 +190,7 @@ Start here: connect and read the active document, revision, parameters and bodie
 
 ### model_api_lookup
 
-Look up shape constructor signatures, topics and examples; COM-free. Read 'cheatsheet' (3 KB) and 'pitfalls' first, then single topics; topic='all' returns the whole reference (about 135 KB). 'index' lists constructors and topics; also 'workflow', 'examples' (one snippet per constructor), 'templates' (vetted joints: peg and socket, inlay, hinge, collar), 'template:&lt;name&gt;' as code and 'python' (the helpers and traps of expert execute_python). An unknown topic answers did_you_mean. The limits topic gives numerical component, execution and draft budgets.
+Look up shape constructor signatures, topics and examples; COM-free. Read 'cheatsheet' (3 KB) and 'pitfalls' first, then single topics; topic='all' returns the whole reference (about 165 KB). 'index' lists constructors and topics; a constructor ('sweep' or 'model.sweep') answers its text with an example that builds; also 'workflow', 'examples' (one snippet per constructor), 'templates' (vetted joints: peg and socket, inlay, hinge, collar), 'template:&lt;name&gt;' as code and 'python' (the helpers and traps of expert execute_python). An unknown topic answers did_you_mean. The limits topic gives numerical component, execution and draft budgets.
 
 | Input | Type | Required | Default | Description and constraints |
 |---|---|---|---|---|
@@ -189,13 +207,18 @@ Build or edit native solids from Python using the injected model. Analyze is COM
 | `patch` | array | No | — | Ordered exact replacements in the embedded program; each old occurs exactly once minItems: `1` maxItems: `64` Nested definition: see complete JSON schema. |
 | `mode` | string | No | `"analyze"` | revert restores the state before the last edit (up to three back, seconds); preview builds components and their inputs in a temporary unsaved part enum: `["analyze", "create", "edit", "revert", "preview"]` |
 | `components` | array | No | — | preview: components to build natively with their inputs minItems: `1` maxItems: `16` uniqueItems: `true` Nested definition: see complete JSON schema. |
+| `lease_token` | string | No | — | Token of session_lease while a lease holds |
 | `accept_warnings` | array | No | — | Known harmless warnings left out of the answer (listed in accepted_warnings): {warning_id} or {code, component, min_gap_mm, reason} maxItems: `256` Nested definition: see complete JSON schema. |
 | `output_path` | string | No | — | New absolute .SLDPRT path; required for create |
 | `parameters` | object | No | — |  |
 | `observe` | boolean | No | `true` | Views after create/edit: true (front, right, isometric) or false (none, saves 30-60 s on a large part) |
 | `observe_views` | array | No | — | Other standard views after create/edit, e.g. ["front"] minItems: `1` maxItems: `6` uniqueItems: `true` Nested definition: see complete JSON schema. |
 | `observe_cameras` | array | No | — | Custom cameras after create/edit, as in observe_model maxItems: `6` Nested definition: see complete JSON schema. |
-| `replace` | boolean | No | `false` | create over the output_path of a part a shape program made: the old part goes into its edit history (mode=revert puts it back), its open document is closed first |
+| `replace` | boolean | No | `false` | create over a part or an assembly a program made: the old one goes into its history (mode=revert puts it back); an open assembly that holds the part shows the new one |
+| `to` | string | No | — | revert: a kept state by its pin or id (expert tool history) maxLength: `80` |
+| `part_programs` | object | No | — | analyze with document_path of an assembly: {component: program file} of changed parts tried in it before they are built: overlaps (volume, place) and clearances against what they were |
+| `poses` | array | No | — | part_programs: measure in these positions of the joints too, [{joint: degrees or mm} or {"pose": name of asm.pose}] minItems: `1` maxItems: `16` Nested definition: see complete JSON schema. |
+| `resume` | boolean | No | `false` | create after a failed create of the same output_path: go on from its &lt;name&gt;.failed.SLDPRT, equal components stay |
 | `checks_budget_sec` | number | No | — | Assembly create/edit: seconds its checks may take (default 180); a check the limit does not reach is skipped and a motion sweep it cuts short is partial (checks_partial, not_checked) minimum: `1` maximum: `3600` |
 | `validation` | string | No | `"auto"` | edit: fast checks only the bodies this edit changed (kernel health, exact extents); full checks all, use it before delivery; auto (default) is fast when the edit changed fewer than half of the bodies (the answer says validation: fast (auto)); export_model checks every body enum: `["auto", "full", "fast"]` |
 | `draft_views` | array | No | — | analyze only: COM-free silhouette images of the program in these views minItems: `1` maxItems: `6` uniqueItems: `true` Nested definition: see complete JSON schema. |
@@ -210,13 +233,13 @@ Build or edit native solids from Python using the injected model. Analyze is COM
 
 ### observe_model
 
-Capture revision-bound native views at shared scale (default front, right, isometric; with cameras and no views, the cameras alone); restores the working camera afterward. components gives a close-up with context; cameras adds custom views; fit="content" crops empty margins; color_by="body" paints every body its own colour; highlight=[components] tints their faces (colours are restored). flat=true writes &lt;directory&gt;/&lt;view&gt;.png. sections adds targeted radial samples. return_images="inline" sends every frame at full size (hundreds of KB each): keep the default thumbnails and read the files you need.
+Capture revision-bound native views at shared scale (default front, right, isometric; with cameras and no views, the cameras alone); restores the working camera afterward. components gives a close-up with context; cameras adds custom views; fit="content" crops empty margins; color_by="body" paints every body (of an assembly: every component, a section filled by component) its own colour; highlight=[components] tints them. For the user: hide, explode, opaque, section, labels and pose arrange an assembly in the pictures only, compare_with puts another model or an earlier state beside it. flat=true writes &lt;directory&gt;/&lt;view&gt;.png. sections adds targeted radial samples. return_images="inline" sends every frame at full size (hundreds of KB each): keep the default thumbnails and read the files you need.
 
 | Input | Type | Required | Default | Description and constraints |
 |---|---|---|---|---|
 | `directory` | string | No | — | Optional absolute image directory; defaults beside the part |
 | `document_path` | string | Yes | — | Absolute saved part path; an open document is activated, a closed one is opened |
-| `expected_revision` | string | Yes | — | Fresh revision from get_model_context or the last answer; "current" takes the revision the part has now |
+| `expected_revision` | string | No | — | Fresh revision from get_model_context or the last answer; "current" (observe_model: the default) takes the revision the part has now |
 | `components` | array | No | — | Shape component names to frame; consumed components must be addressed through their result minItems: `1` maxItems: `32` uniqueItems: `true` Nested definition: see complete JSON schema. |
 | `bodies` | array | No | — | Body names to frame, any part minItems: `1` maxItems: `256` uniqueItems: `true` Nested definition: see complete JSON schema. |
 | `sections` | array | No | — | Native radial samples (first outward hits) around center in the plane of normal, inside the single-body component minItems: `1` maxItems: `4` Nested definition: see complete JSON schema. |
@@ -226,6 +249,13 @@ Capture revision-bound native views at shared scale (default front, right, isome
 | `fit` | string | No | `"model"` | enum: `["model", "content"]` |
 | `color_by` | string | No | `"none"` | enum: `["none", "body"]` |
 | `highlight` | array | No | — | maxItems: `16` Nested definition: see complete JSON schema. |
+| `hide` | array | No | — | Assembly: components left out of the pictures minItems: `1` maxItems: `64` Nested definition: see complete JSON schema. |
+| `opaque` | array | No | — | Assembly: transparent components shown solid minItems: `1` maxItems: `64` Nested definition: see complete JSON schema. |
+| `explode` | object | No | — | Assembly: {component: [dx, dy, dz]} mm |
+| `section` | object | No | — | Cut view: {axis or plane, offset_mm}; the half towards the eye goes unless remove names it Nested definition: see complete JSON schema. |
+| `labels` | object | No | — | Assembly: {component: text} beside the picture, a line to each; {"*": ""} names all |
+| `pose` | object | No | — | Assembly: {joint: degrees or mm} or {"name": an asm.pose} |
+| `compare_with` | string | No | — | Beside the views: a .SLDPRT, .SLDASM or program (.py) path, "previous", or a label of history |
 | `flat` | boolean | No | `false` | Write &lt;directory&gt;/&lt;view&gt;.png directly; existing files are refused unless overwrite=true |
 | `overwrite` | boolean | No | `false` | With flat=true, replace existing view files |
 | `width` | integer | No | `1000` | minimum: `256` maximum: `2000` |
@@ -259,6 +289,7 @@ Compare the model silhouette with a reference image in seconds. The silhouette i
 | `transform` | object | No | — | Mesh to model mm (Y up): matrix (4x4 rows) or translate, rotate_deg [x,y,z] (extrinsic X, Y, Z), scale (mm per unit); a Z-up mesh facing -Y: rotate_deg [-90,0,0] Nested definition: see complete JSON schema. |
 | `view` | string | No | `"front"` | Orthographic view the reference shows enum: `["front", "back", "right", "left", "top", "bottom"]` |
 | `code` | string | No | — | Shape program to draft instead of document_path maxLength: `150000` |
+| `code_path` | string | No | — | Its absolute file instead of code |
 | `document_path` | string | No | — | Saved part: its program is drafted, or with source=native its bodies measured; with source=native also an assembly (the visible bodies of its components) |
 | `documents` | array | No | — | source=native: more saved parts in the coordinates of document_path, one silhouette of them all maxItems: `31` Nested definition: see complete JSON schema. |
 | `source` | string | No | `"draft"` | native: tessellation of the built bodies enum: `["draft", "native"]` |
@@ -275,12 +306,12 @@ Compare the model silhouette with a reference image in seconds. The silhouette i
 
 ### inspect_model
 
-Measure native geometry without images or helper sketches. Only the requested checks come back; bodies=[names] (or no check at all) adds body facts. body_pairs checks fits (read each passed=true/false/null): zone limits a pair to a box, fit_check measures coaxial pin and hole faces (radial and end clearances), local_minima lists every separate near-contact place. interference={} checks every pair at once (overlaps, gaps below min_clearance_mm). precision=delivery adds exact bounds and kernel/feature health; precision=tessellation checks the STL of every body as export_model writes it. printability={} adds print checks: does the model stand on its base (centre of mass over the footprint), the thinnest wall and the overhangs that need support of every body. smoothness={} adds curvature, ripples and kinks of faces. On an assembly: interference and body_pairs of components, and motion={moving, axis, angles|travel} turns or slides components without moving the model (margin, first contact and its pair).
+Measure native geometry without images. Only the requested checks come back; bodies=[names] (or no check) adds body facts. body_pairs checks fits (each passed=true/false/null): zone limits a pair to a box, fit_check measures coaxial pins and holes, local_minima lists every near-contact place. interference={} checks every pair at once (overlaps, gaps below min_clearance_mm). precision=delivery adds exact bounds and kernel/feature health; precision=tessellation checks the STL of every body as export_model writes it. printability={}: does the model stand on its base, the thinnest wall and the overhangs that need support. smoothness={}: curvature, ripples and kinks of faces. On an assembly: interference and body_pairs of components, motion={moving, axis, angles|travel} turns or slides components without moving the model (margin, first contact), and checks="asm.check..." runs the checks of an assembly program without an edit: insertion, tool access, path, seating, passage of a wire, a mechanism driven by its mate.
 
 | Input | Type | Required | Default | Description and constraints |
 |---|---|---|---|---|
 | `document_path` | string | Yes | — | Absolute saved part path; an open document is activated, a closed one is opened |
-| `expected_revision` | string | Yes | — | Fresh revision from get_model_context or the last answer; "current" takes the revision the part has now |
+| `expected_revision` | string | Yes | — | Fresh revision from get_model_context or the last answer; "current" (observe_model: the default) takes the revision the part has now |
 | `components` | array | No | — | Shape component names minItems: `1` maxItems: `32` uniqueItems: `true` Nested definition: see complete JSON schema. |
 | `sections` | array | No | — | Radial samples as in observe_model minItems: `1` maxItems: `4` Nested definition: see complete JSON schema. |
 | `bodies` | array | No | — | Body facts (box, volume, area, surface types, components) for these bodies maxItems: `64` uniqueItems: `true` Nested definition: see complete JSON schema. |
@@ -288,9 +319,10 @@ Measure native geometry without images or helper sketches. Only the requested ch
 | `interference` | object | No | — | Every pair at once: {bodies (default all), min_clearance_mm (0.1), max_pairs (200), include_internal (an assembly: also the bodies inside each component)}; pairs with boxes farther apart are skipped; an overlap of an assembly names its pairs of bodies with their boxes Nested definition: see complete JSON schema. |
 | `insertion` | object | No | — | Does body slide into host along direction (its way in): blocked_share and blocked_at Nested definition: see complete JSON schema. |
 | `precision` | string | No | `"summary"` | tessellation: open, non-manifold, duplicate and degenerate facets with their places enum: `["summary", "delivery", "tessellation"]` |
-| `printability` | object | No | — | {} or {min_wall_mm (1.2), up (Y; -Y prints it upside down), up_direction ([x, y, z] instead of up), up_by_body ({body: axis or [x, y, z]}: each listed body printed its own way, support_by_body; the others with up), contact_tolerance_mm (0: gap to the plate that still supports), scale (print mm per model mm), accept: [{body \| component \| bbox, min_mm, label}] places meant to be thin, overhang_deg (45: steepest overhang from the vertical printed without support), bridge_max_mm (10: a flat ceiling held on both sides of a span up to this is a bridge, not an overhang; 0 none)} Nested definition: see complete JSON schema. |
+| `printability` | object | No | — | {} or {min_wall_mm (1.2), up (Y; -Y prints it upside down), up_direction ([x, y, z] instead of up), up_by_body ({body: axis or [x, y, z]}: each listed body printed its own way, support_by_body; the others with up), contact_tolerance_mm (0: gap to the plate that still supports), scale (print mm per model mm), accept: [{body \| component \| bbox, min_mm, label}] places meant to be thin, overhang_deg (45: steepest overhang from the vertical printed without support), bridge_max_mm (10: a flat ceiling held on both sides of a span up to this is a bridge, not an overhang; 0 none), min_slot_mm (0.4: narrow_slots below it)} Nested definition: see complete JSON schema. |
 | `smoothness` | object | No | — | {} or {bodies: [names] (default all), grid (12: samples per side of a face), edges (true)}: curvature range and ripples of every curved face, and how neighbouring faces meet (corner, kink, tangent, smooth) Nested definition: see complete JSON schema. |
 | `motion` | object | No | — | Assembly: {moving: [components], axis: {component, feature} (axis or port) or {point, direction} mm, angles: [deg] or travel: [mm], min_clearance_mm, ignore: [[a, b]]}. Part: {joints: [{name, bodies: [names], axis: {point, direction} \| {port} \| {feature}, angles or travel, parent (a joint it rides on)}], pose: {joint: position} (the others held there, default 0), documents: [parts in the same coordinates], min_clearance_mm, ignore: [[body, body]]}: each joint swept on copies, first_contact, contacts and margin_mm per joint Nested definition: see complete JSON schema. |
+| `checks` | string | No | — | Assembly: asm.check statements, components by name: asm.check.insertion('lid-1', direction=(0,0,-1), distance=40); access, path, seating(), passage(start, end, diameter=2), motion(mate=, values=); asm.joint and asm.pose may stand before them minLength: `1` maxLength: `20000` |
 | `verbose` | boolean | No | `false` | Return the complete answer instead of the compact one |
 | `execution_timeout_sec` | number | No | — | How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result. maximum: `1200.0` exclusiveMinimum: `0` |
 
@@ -306,6 +338,7 @@ Publish checked SLDPRT, STEP, per-body STL (stl/&lt;BodyName&gt;.stl, stable acr
 | `verbose` | boolean | No | `false` | Return the complete answer instead of the compact one |
 | `replace` | boolean | No | `false` | Atomically replace a directory holding only an earlier export_model delivery; any other is refused (OUTPUT_EXISTS) |
 | `expected_bodies` | array | No | — | minItems: `1` maxItems: `1000` uniqueItems: `true` Nested definition: see complete JSON schema. |
+| `step` | boolean | No | `true` | false: no STEP (a delivery for printing only) |
 | `print` | boolean | No | `true` | Print files: print/stl/&lt;body&gt;.stl in print orientation (bottom on z=0) and, with Bambu Studio installed, print/&lt;name&gt;.3mf with plates by colour, AMS plates for model.print_group, OPTION plates, the read check and plates.png; false writes none |
 | `print_settings` | object | No | — | {project (false: print STL only), printer, process, filament (Bambu system presets), gap_mm, template_3mf (a project saved by Bambu Studio), bambu_check (open and save it with the Bambu Studio command line in a 4 GB / 180 s job), title, colour_tolerance (12: shades closer than this RGB distance print with one filament, colours_merged names them; 0 keeps every shade apart)} Nested definition: see complete JSON schema. |
 | `max_bodies` | integer | No | `64` | Raise the body limit for a part of more than 64 bodies (every body is checked and written) minimum: `1` maximum: `1000` |
@@ -324,7 +357,10 @@ Compare the built bodies with a reference 3D mesh (STL/OBJ/PLY) both ways in mod
 | `document_path` | string | Yes | — | Absolute saved part or assembly path |
 | `documents` | array | No | — | More saved parts in the coordinates of document_path, compared as one model (bodies &lt;part file&gt;:&lt;body&gt;) maxItems: `31` Nested definition: see complete JSON schema. |
 | `expected_revision` | string | No | — |  |
-| `reference_mesh` | string | Yes | — | Absolute path of the reference mesh |
+| `reference_mesh` | string | No | — | Absolute path of the reference mesh (or reference_meshes) |
+| `reference_meshes` | array | No | — | Several meshes as one reference (the halves of a glued part; the parts of an assembly, each at the component it names, in part mm): references says what is not in the model minItems: `1` maxItems: `64` Nested definition: see complete JSON schema. |
+| `ignore_inside` | boolean | No | `false` | Leave out reference faces inside the model |
+| `clusters` | string | No | `"significant"` | all: no area threshold enum: `["significant", "all"]` |
 | `transform` | object | No | — | Mesh to model mm (Y up): matrix (4x4 rows) or translate, rotate_deg [x,y,z] (extrinsic X, Y, Z), scale (mm per unit); a Z-up mesh facing -Y: rotate_deg [-90,0,0] Nested definition: see complete JSON schema. |
 | `align` | string | No | `"none"` | translation fits the remaining shift (fitted_alignment) enum: `["none", "translation"]` |
 | `tolerance_mm` | number | No | `0.3` | maximum: `50` exclusiveMinimum: `0` |
@@ -416,6 +452,7 @@ Measure the built part read-only in a frame of your own (source="draft": the dra
 | `expected_revision` | string | No | — |  |
 | `source` | string | No | — | native (default): the built part; draft: the program (code, or the one of document_path). rays are native enum: `["native", "draft"]` |
 | `code` | string | No | — | draft: a program instead of document_path maxLength: `150000` |
+| `code_path` | string | No | — | its absolute file instead of code |
 | `parameters` | object | No | — |  |
 | `rays` | array | No | — | [{"origin": [x,y,z], "direction": [x,y,z]}] minItems: `1` maxItems: `1000` Nested definition: see complete JSON schema. |
 | `hits` | string | No | `"first"` | enum: `["first", "all"]` |
@@ -425,6 +462,7 @@ Measure the built part read-only in a frame of your own (source="draft": the dra
 | `points` | array | No | — | maxItems: `64` Nested definition: see complete JSON schema. |
 | `threshold_mm` | number | No | — | exclusiveMinimum: `0` |
 | `base` | string | No | `"plane"` | height_map: quadratic for a curved face enum: `["plane", "quadratic"]` |
+| `precision` | string | No | `"exact"` | maps: tessellation (0.01 mm chords) takes seconds, exact rays minutes enum: `["exact", "tessellation"]` |
 | `plane` | object | No | — | Nested definition: see complete JSON schema. |
 | `reference_mesh` | string | No | — |  |
 | `transform` | object | No | — | Mesh to model mm (Y up): matrix (4x4 rows) or translate, rotate_deg [x,y,z] (extrinsic X, Y, Z), scale (mm per unit); a Z-up mesh facing -Y: rotate_deg [-90,0,0] Nested definition: see complete JSON schema. |
@@ -450,7 +488,7 @@ Collect a long operation: COM-free bounded wait by operation_id. While it runs r
 | Input | Type | Required | Default | Description and constraints |
 |---|---|---|---|---|
 | `operation_id` | string | Yes | — | minLength: `1` |
-| `wait_sec` | number | No | — | Seconds this call waits: at most 45 for most clients, up to 1200 (default 600) for clients known to hold long calls (get_executor_status: client). Call again while RUNNING minimum: `0` maximum: `1200.0` |
+| `wait_sec` | number | No | — | Seconds this call waits: at most 45 for an unknown client, 170 (default 115) in the Claude desktop app, 1200 (default 600) in Claude Code (get_executor_status: client). Call again while RUNNING minimum: `0` maximum: `1200.0` |
 
 ### get_executor_status
 
@@ -481,6 +519,7 @@ Discover expert operations: list with optional query (a word or a category: sket
 | `name` | string | No | — |  |
 | `brief` | boolean | No | — | describe: argument names and types only |
 | `arguments` | object | No | — |  |
+| `lease_token` | string | No | — | call: the token of session_lease while a lease holds |
 
 
 ## Expert tool details
@@ -604,6 +643,45 @@ Colour the faces of a part again by the rules it keeps (set_face_colors keep=tru
 | `idempotency_key` | string | No | — | Durable request identity; shape mutations derive it from document, starting revision and payload (with the text of code_path) when omitted. An identical request is answered from its receipt (request_receipt.replayed) instead of running twice. It runs again when nothing would be duplicated: a create that left no file, or the same edit after mode=revert. An identical edit that FAILED is not run again: pass a new key to repeat it. minLength: `1` maxLength: `256` |
 | `expected_revision` | string | No | — | Starting revision from get_model_context; required with idempotency_key or plan_id |
 
+### bind_mesh
+
+Bind a mesh to a saved part that holds only graphics bodies (a bought part imported as STL), so that every assembly measures it: clearance, interference and motion. stl is the file it came from; its box must be that of the part (MESH_EXTENTS_DIFFER names the shift or the scale). Without stl the mesh is read from SolidWorks. Writes &lt;part&gt;.mesh.stl beside the part.
+
+| Input | Type | Required | Default | Description and constraints |
+|---|---|---|---|---|
+| `document_path` | string | Yes | — | Absolute path of the .SLDPRT |
+| `stl` | string | No | — | Absolute path of the STL, 3MF, OBJ or PLY file |
+| `units` | string | No | `"mm"` | enum: `["mm", "cm", "m", "inch"]` |
+| `allow_unsaved_document` | boolean | No | `false` | Explicitly allow first geometry in an unsaved document |
+| `save_path` | string | No | — | Save unsaved document before first geometry |
+| `budget` | object | No | — | Stop-loss limits |
+| `ui_guard` | object | No | — | Watchdog and known-dialog policy |
+| `recovery` | object | No | — | Finite recovery policy; auto retry is capped at one |
+| `execution_timeout_sec` | number | No | — | How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result. maximum: `1200.0` exclusiveMinimum: `0` |
+| `idempotency_key` | string | No | — | Durable request identity; shape mutations derive it from document, starting revision and payload (with the text of code_path) when omitted. An identical request is answered from its receipt (request_receipt.replayed) instead of running twice. It runs again when nothing would be duplicated: a create that left no file, or the same edit after mode=revert. An identical edit that FAILED is not run again: pass a new key to repeat it. minLength: `1` maxLength: `256` |
+| `expected_revision` | string | No | — | Starting revision from get_model_context; required with idempotency_key or plan_id |
+
+### blueprint
+
+A scanned drawing laid on a view of the model, without SolidWorks. The first call gives image, view and points {px, mm: [right, up]} (or model: [x, y, z]): the scan is straightened (turned, stretched, taken at a slant) with the error of every point, and kept under name. Later calls need the name only: window=[right0, up0, right1, up1] in mm shows what is drawn there with a mm grid; documents lists lines_without_edge (drawn, but the model has no edge within max_gap_mm) and edges_without_line, with their ends in mm and a picture; refine=true first moves the fit so that the edges of the model lie on the drawn lines (points clicked 2-3 pixels off are enough then).
+
+| Input | Type | Required | Default | Description and constraints |
+|---|---|---|---|---|
+| `name` | string | Yes | — | One name for one view of a sheet minLength: `1` maxLength: `64` |
+| `image` | string | No | — | Absolute path of the scan (first call) |
+| `view` | string | No | — | View of the model the drawing shows (default front) enum: `["front", "back", "right", "left", "top", "bottom"]` |
+| `points` | array | No | — | minItems: `2` maxItems: `200` Nested definition: see complete JSON schema. |
+| `fit` | string | No | `"auto"` | similarity: turned; affine: also stretched; homography: also seen at a slant enum: `["auto", "similarity", "affine", "homography"]` |
+| `window` | array | No | — | minItems: `4` maxItems: `4` Nested definition: see complete JSON schema. |
+| `documents` | array | No | — | minItems: `1` maxItems: `64` Nested definition: see complete JSON schema. |
+| `max_gap_mm` | number | No | `1` | exclusiveMinimum: `0` |
+| `min_length_mm` | number | No | `2` | Shorter lines and edges are not listed exclusiveMinimum: `0` |
+| `refine` | boolean | No | `false` |  |
+| `width` | integer | No | `1600` | minimum: `256` maximum: `4000` |
+| `directory` | string | No | — | Absolute folder of the pictures |
+| `execution_timeout_sec` | number | No | — | How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result. maximum: `1200.0` exclusiveMinimum: `0` |
+| `return_images` | string | No | — | thumbnails 256 px (default), inline full size, or paths enum: `["paths", "thumbnails", "inline"]` |
+
 ### body_volume
 
 Read native volume, surface area and centre of mass for one body, or all bodies if name is omitted.
@@ -632,6 +710,15 @@ Break the external references of the active (or named) part once (Insert Part an
 | `execution_timeout_sec` | number | No | — | How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result. maximum: `1200.0` exclusiveMinimum: `0` |
 | `idempotency_key` | string | No | — | Durable request identity; shape mutations derive it from document, starting revision and payload (with the text of code_path) when omitted. An identical request is answered from its receipt (request_receipt.replayed) instead of running twice. It runs again when nothing would be duplicated: a create that left no file, or the same edit after mode=revert. An identical edit that FAILED is not run again: pass a new key to repeat it. minLength: `1` maxLength: `256` |
 | `expected_revision` | string | No | — | Starting revision from get_model_context; required with idempotency_key or plan_id |
+
+### cancel_operation
+
+Ask a long operation to stop between two native SolidWorks calls (COM-free, answers at once): operation_id of a RUNNING answer, or none for the operation that runs now. The checks of an assembly stop with reason CANCELLED and keep what they measured; a create or edit that stops fails with OPERATION_CANCELLED and the document goes back; a motion sweep, an export and a script that calls progress() stop at their next step. A queued operation is withdrawn. The native call that runs now always ends first. Collect the answer with wait_operation.
+
+| Input | Type | Required | Default | Description and constraints |
+|---|---|---|---|---|
+| `operation_id` | string | No | — |  |
+| `execution_timeout_sec` | number | No | — | How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result. maximum: `1200.0` exclusiveMinimum: `0` |
 
 ### chamfer_edges
 
@@ -1231,6 +1318,33 @@ Draw a rectangle in the active sketch (sketch-local 2D coords, user units) with 
 | `document_path` | string | No | — | Absolute path of the saved document the call works on: the server opens or activates it first and refuses the call (DOCUMENT_MISMATCH, nothing done) when it does not become the active document. Omitted: the active document. Required with idempotency_key or plan_id |
 | `expected_revision` | string | No | — | Starting revision from get_model_context; required with idempotency_key or plan_id |
 
+### drive_mate
+
+Move an assembly by one of its distance or angle mates (a closed chain too: SolidWorks solves it) to each of values and back. positions says how far every component went at each value; branch_jump and not_solved say where the mechanism does not follow. With views, cameras or directory the positions are photographed in one frame: a sheet and single files. keep=true leaves the assembly at the last value, unsaved. Whether anything touches on the way is asked of asm.check.motion(mate=, values=) or inspect_model(checks=...).
+
+| Input | Type | Required | Default | Description and constraints |
+|---|---|---|---|---|
+| `document_path` | string | Yes | — | Absolute path of the .SLDASM |
+| `mate` | string | Yes | — | Name of the driving mate |
+| `values` | array | Yes | — | Values to stop at: degrees or mm, inside the range of the mate minItems: `1` maxItems: `24` Nested definition: see complete JSON schema. |
+| `step` | number | No | — | Between two solved positions (default 2) exclusiveMinimum: `0` |
+| `views` | array | No | — | maxItems: `6` uniqueItems: `true` Nested definition: see complete JSON schema. |
+| `cameras` | array | No | — | Cameras as in observe_model: {name, direction, up} maxItems: `6` Nested definition: see complete JSON schema. |
+| `directory` | string | No | — | Absolute folder of the pictures (default observations beside the assembly) |
+| `width` | integer | No | `900` | minimum: `256` maximum: `2000` |
+| `display` | string | No | `"current"` | enum: `["current", "shaded", "shaded_edges"]` |
+| `hide` | array | No | — | Components left out of the pictures Nested definition: see complete JSON schema. |
+| `keep` | boolean | No | `false` | Stay at the last value |
+| `expected_revision` | string | No | — | Default: the revision it has now |
+| `allow_unsaved_document` | boolean | No | `false` | Explicitly allow first geometry in an unsaved document |
+| `save_path` | string | No | — | Save unsaved document before first geometry |
+| `budget` | object | No | — | Stop-loss limits |
+| `ui_guard` | object | No | — | Watchdog and known-dialog policy |
+| `recovery` | object | No | — | Finite recovery policy; auto retry is capped at one |
+| `execution_timeout_sec` | number | No | — | How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result. maximum: `1200.0` exclusiveMinimum: `0` |
+| `return_images` | string | No | — | thumbnails 256 px (default), inline full size, or paths enum: `["paths", "thumbnails", "inline"]` |
+| `idempotency_key` | string | No | — | Durable request identity; shape mutations derive it from document, starting revision and payload (with the text of code_path) when omitted. An identical request is answered from its receipt (request_receipt.replayed) instead of running twice. It runs again when nothing would be duplicated: a create that left no file, or the same edit after mode=revert. An identical edit that FAILED is not run again: pass a new key to repeat it. minLength: `1` maxLength: `256` |
+
 ### execute_cad_plan
 
 Run a bounded expert operation plan with $steps.N result references and predefined conditions. Use execute_model_code for ordinary shape composition.
@@ -1350,6 +1464,32 @@ Export the active document, or the document of document_path, by extension: STEP
 | `document_path` | string | No | — | Absolute path of the saved document to export; the server opens or activates it first and gives the active document back afterwards. Omitted: the active document |
 | `expected_revision` | string | No | — | Starting revision from get_model_context; required with idempotency_key or plan_id |
 
+### export_print_set
+
+Keep one folder of print files for a set of parts: an STL per printed object, turned onto its print face (up, or model.print_settings, or the best face), standing on the table, checked (closed, as large as its solid; contact, overhang, size of the table). items names parts or single bodies, assembly takes all its parts (parts, exclude) with their number. print_set.json says of every file which part, revision and shape it is. A repeated call writes what changed since, moves the old versions to retire and never touches files it did not write. dry_run=true tells what changed since the last call. frame="part" keeps the coordinates of the part. Which version lies in a slicer project: identify_print.
+
+| Input | Type | Required | Default | Description and constraints |
+|---|---|---|---|---|
+| `directory` | string | Yes | — | Absolute path of the folder; made when missing |
+| `items` | array | No | — | minItems: `1` maxItems: `400` Nested definition: see complete JSON schema. |
+| `assembly` | string | No | — | Absolute .SLDASM path instead of items |
+| `parts` | array | No | — | Only these parts of the assembly (file, component or name in its program) minItems: `1` Nested definition: see complete JSON schema. |
+| `exclude` | array | No | — | Parts of the assembly to leave out Nested definition: see complete JSON schema. |
+| `frame` | string | No | `"print"` | enum: `["print", "part"]` |
+| `table` | array | No | — | [x, y, height] of the printer in mm (default: the one Bambu Studio has chosen) minItems: `2` maxItems: `3` Nested definition: see complete JSON schema. |
+| `deviation_mm` | number | No | `0.02` | minimum: `0.001` maximum: `0.5` |
+| `retire` | string | No | `"Obsolete"` | Subfolder of the replaced versions |
+| `retire_others` | boolean | No | `false` | Files of earlier calls this call does not name go there too |
+| `adopt` | boolean | No | `false` | STL of other programs under the names of this call go there instead of a refusal |
+| `skip_failed` | boolean | No | `false` | Write the good files when the mesh of another fails its checks |
+| `dry_run` | boolean | No | `false` |  |
+| `allow_unsaved_document` | boolean | No | `false` | Explicitly allow first geometry in an unsaved document |
+| `save_path` | string | No | — | Save unsaved document before first geometry |
+| `budget` | object | No | — | Stop-loss limits |
+| `ui_guard` | object | No | — | Watchdog and known-dialog policy |
+| `recovery` | object | No | — | Finite recovery policy; auto retry is capped at one |
+| `execution_timeout_sec` | number | No | — | How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result. maximum: `1200.0` exclusiveMinimum: `0` |
+
 ### export_sketch_geometry
 
 Export true CAD primitives, stable IDs, transforms, topology, relations and compact summary; full geometry goes to a file unless inline mode is explicitly requested.
@@ -1407,6 +1547,7 @@ Health of the feature tree of the active (or named) part in one call: every feat
 | `scope` | object | No | — | One of {"after": "&lt;feature&gt;"} (the features below it) or {"names": ["&lt;feature&gt;", ...]}; omitted: the whole tree Nested definition: see complete JSON schema. |
 | `rebuild` | boolean | No | `false` | ForceRebuild3 before reading (What's Wrong dialogs stay closed) |
 | `bodies` | boolean | No | `false` | IBody2.Check3 of every solid body: kernel_faults [{body, count, codes}] |
+| `parts` | boolean | No | `false` | Assembly: errors, bodies, faces and volume of every part file in one answer; with rebuild=true each part is rebuilt first and what changed is named |
 | `end_refs` | boolean | No | `false` | Check the references of extrudes up to a body, surface or vertex: each rolls back and rebuilds (10 s per extrude on an 860-feature part) |
 | `end_refs_limit` | integer | No | `8` | At most this many extrudes are read, the last of the scope first; the rest are listed in end_refs_not_checked minimum: `1` maximum: `1000` |
 | `sketch_relations` | boolean | No | `false` | Count dangling relations of every sketch |
@@ -1573,6 +1714,28 @@ Hide a body by name.
 | `document_path` | string | No | — | Absolute path of the saved document the call works on: the server opens or activates it first and refuses the call (DOCUMENT_MISMATCH, nothing done) when it does not become the active document. Omitted: the active document. Required with idempotency_key or plan_id |
 | `expected_revision` | string | No | — | Starting revision from get_model_context; required with idempotency_key or plan_id |
 
+### history
+
+The kept states of a part or an assembly made by a program, with dates: the last three edits and the pinned ones. pin="before RC" keeps the saved state under that label for good (an assembly with the parts its program builds); state=&lt;id&gt; pins an older one, unpin=&lt;label&gt; lets it go. execute_model_code(mode="revert", to=&lt;label or id&gt;) puts a state back and leaves it kept; what was there goes into the history. Works without SolidWorks.
+
+| Input | Type | Required | Default | Description and constraints |
+|---|---|---|---|---|
+| `document_path` | string | Yes | — | Absolute path of the .SLDPRT or .SLDASM |
+| `pin` | string | No | — | Label to keep the state under minLength: `1` maxLength: `80` |
+| `state` | string | No | — | With pin: the id of the kept state to pin (default: the saved document) |
+| `unpin` | string | No | — | Label of a pinned state to delete |
+| `execution_timeout_sec` | number | No | — | How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result. maximum: `1200.0` exclusiveMinimum: `0` |
+
+### identify_print
+
+Which parts, and which versions of them, lie in a slicer project, a 3MF or an STL, without SolidWorks: every mesh is compared by volume, surface and moments with the versions export_print_set wrote down (print_set.json, old ones too) and with the STL files in directories (default: the folder of the file, for an old version in Obsolete its print set). state: current, retired (with its date), file (an STL of no print set) or unknown with nearest and differs_by; a mirrored part is told from its twin. For a project print_sets names the parts of the set that are not in it and the counts that differ.
+
+| Input | Type | Required | Default | Description and constraints |
+|---|---|---|---|---|
+| `file` | string | Yes | — | Absolute path of the .3mf or .stl |
+| `directories` | array | No | — | Absolute folders to look in, with three levels of subfolders minItems: `1` maxItems: `12` Nested definition: see complete JSON schema. |
+| `execution_timeout_sec` | number | No | — | How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result. maximum: `1200.0` exclusiveMinimum: `0` |
+
 ### image_to_sketch
 
 Convert raster line art or silhouettes into validated native sketch geometry. Use for an actual tracing task; choose trace/output modes and calibration explicitly. Deep backends require optional model weights; MODEL_WEIGHTS_MISSING or MODEL_WEIGHTS_INVALID explains how to install or repair them. Ordinary CAD remains available without weights. Analysis is isolated; CAD commit is transactional. Ordinary 3D references do not require tracing.
@@ -1608,7 +1771,7 @@ Convert raster line art or silhouettes into validated native sketch geometry. Us
 
 ### import_file
 
-Open a STEP, IGES or Parasolid file as a new part and diagnose it: every solid body with volume, faces and kernel faults (IBody2.Check3), sheet bodies, the features the import made, and the repair of a faulty body (delete_face with a patch). A STEP holding an assembly comes in as that assembly with its components. 3D Interconnect is off unless interconnect=true; system options are restored; a modal dialog left open is closed and named (dialogs_closed). A mesh (.stl, .3mf, .obj, .ply) is cleaned first (vertices welded, degenerate and repeated facets dropped, normals from the winding: cleaning) and imported silently as a graphics body (default), a surface or a solid (closed, up to 40000 facets); with save_as the cleaned mesh is kept beside the part (&lt;part&gt;.mesh.stl) and assembly checks measure the part by it. save_as saves the part (.SLDPRT) or the assembly and its parts beside it (.SLDASM) in a folder made for it. A failure after the file opened names what stays open (IMPORT_FAILED, SAVE_FAILED, document).
+Open a STEP, IGES or Parasolid file as a new part and diagnose it: every solid body with volume, faces and kernel faults (IBody2.Check3), sheet bodies, the features the import made, and the repair of a faulty body (delete_face with a patch). A STEP holding an assembly comes in as that assembly with its components. 3D Interconnect is off unless interconnect=true; system options are restored; a modal dialog left open is closed and named (dialogs_closed). A mesh (.stl, .3mf, .obj, .ply) is cleaned first (vertices welded, degenerate and repeated facets dropped, normals from the winding: cleaning) and imported as a graphics body (default), a surface or a solid (closed, up to 40000 facets, checked too); with save_as the cleaned mesh is kept beside the part (&lt;part&gt;.mesh.stl) and assembly checks measure the part by it. save_as saves the part (.SLDPRT) or the assembly and its parts beside it (.SLDASM) in a folder made for it. A failure after the file opened names what stays open (IMPORT_FAILED, SAVE_FAILED, document).
 
 | Input | Type | Required | Default | Description and constraints |
 |---|---|---|---|---|
@@ -1729,6 +1892,31 @@ List all open documents.
 |---|---|---|---|---|
 | `execution_timeout_sec` | number | No | — | How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result. maximum: `1200.0` exclusiveMinimum: `0` |
 
+### mesh_geometry
+
+Exact numbers for a shape program from a CAD part that came as triangles (.stl, .3mf, .obj, .glb), without SolidWorks. cad_faces: planes with their true outline of lines and arcs, cylinders, cones, spheres and tori with axis and radius, the largest first; faces=[numbers] gives whole outlines. sketch: a section as closed loops, also of a mesh with a missing face. Segments go into model.outline as they are. stations: sections along axis at the offsets at with equal numbers of points for model.curve and loft_surface. features: holes (through or blind, steps), pins, pockets, bosses. mate_search: at and rotate of asm.part that put the pins of documents[0] into the holes of documents[1]. overlap: the overlap or gap of every pair of documents. save_path keeps all numbers as .json, or as .py constants.
+
+| Input | Type | Required | Default | Description and constraints |
+|---|---|---|---|---|
+| `mode` | string | Yes | — | enum: `["cad_faces", "sketch", "stations", "features", "mate_search", "overlap"]` |
+| `reference_mesh` | string | No | — | Absolute path of the mesh |
+| `transform` | object | No | — | Mesh to model mm (Y up): matrix (4x4 rows) or translate, rotate_deg [x,y,z] (extrinsic X, Y, Z), scale (mm per unit); a Z-up mesh facing -Y: rotate_deg [-90,0,0] Nested definition: see complete JSON schema. |
+| `documents` | array | No | — | Instead of reference_mesh: meshes and drafts of built parts, placed minItems: `1` maxItems: `32` Nested definition: see complete JSON schema. |
+| `zone` | array | No | — | [[min x, y, z], [max x, y, z]]: only the triangles that reach into it minItems: `2` maxItems: `2` Nested definition: see complete JSON schema. |
+| `plane` | object | No | — | sketch: {plane: 'Front' \| 'Top' \| 'Right', offset} or {origin, normal, x_dir}; the segments are in its coordinates Nested definition: see complete JSON schema. |
+| `axis` | string | No | `"Z"` | stations: square to it enum: `["X", "Y", "Z"]` |
+| `at` | array | No | — | stations: offsets along axis, mm minItems: `1` maxItems: `200` Nested definition: see complete JSON schema. |
+| `points` | integer | No | `24` | stations minimum: `3` maximum: `512` |
+| `near` | array | No | — | stations: which of several curves (default the longest) minItems: `3` maxItems: `3` Nested definition: see complete JSON schema. |
+| `types` | array | No | — | cad_faces: only these Nested definition: see complete JSON schema. |
+| `faces` | array | No | — | cad_faces: these numbers of the first answer, with all segments minItems: `1` maxItems: `60` Nested definition: see complete JSON schema. |
+| `limit` | integer | No | `40` | minimum: `1` maximum: `500` |
+| `min_area_mm2` | number | No | `1` | minimum: `0` |
+| `tolerance_mm` | number | No | — | How far corners lie beside one surface or curve (default 0.003) exclusiveMinimum: `0` |
+| `max_clearance_mm` | number | No | `1` | mate_search: hole over pin minimum: `0` |
+| `save_path` | string | No | — | Absolute .json or .py |
+| `execution_timeout_sec` | number | No | — | How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result. maximum: `1200.0` exclusiveMinimum: `0` |
+
 ### mirror_feature
 
 Mirror feature(s) or bodies about a plane/planar face (mirror_plane name or mirror_face_ray). Provide seed_features OR mirror_bodies. In a shape program use model.mirror.
@@ -1779,9 +1967,60 @@ Open an existing SolidWorks document, silently by default: a part with external 
 | `recovery` | object | No | — | Finite recovery policy; auto retry is capped at one |
 | `execution_timeout_sec` | number | No | — | How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result. maximum: `1200.0` exclusiveMinimum: `0` |
 
+### overlay_model
+
+The visible edges of parts and assemblies drawn over a photograph through a camera of solve_camera, one colour per component, without SolidWorks (from the drafts of their programs or meshes). Shows at once whether a part is where the photo has it. not_in_picture names what the camera does not see.
+
+| Input | Type | Required | Default | Description and constraints |
+|---|---|---|---|---|
+| `image` | string | Yes | — | Absolute path of the photo the camera was solved for |
+| `documents` | array | Yes | — | minItems: `1` maxItems: `64` Nested definition: see complete JSON schema. |
+| `camera` | object | No | — | The camera solve_camera answered with, or a picture of observe_model with its mapping |
+| `camera_path` | string | No | — | Instead of camera: the .json solve_camera saved |
+| `fill` | number | No | `0.18` | How strongly the faces are tinted; 0 draws the edges alone minimum: `0` maximum: `1` |
+| `width` | integer | No | `1600` | minimum: `256` maximum: `4000` |
+| `directory` | string | No | — | Absolute folder of the picture |
+| `execution_timeout_sec` | number | No | — | How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result. maximum: `1200.0` exclusiveMinimum: `0` |
+| `return_images` | string | No | — | thumbnails 256 px (default), inline full size, or paths enum: `["paths", "thumbnails", "inline"]` |
+
+### pack_and_go
+
+Copy an assembly, a part or a drawing with everything it refers to into a new folder (Pack and Go), the folders below root kept. The records of this server go along with their paths turned to the copy, so the copy can be edited by its programs. references says whether the copies refer to files of the new folder only; that cannot be read while documents of the same names are open (not_checked).
+
+| Input | Type | Required | Default | Description and constraints |
+|---|---|---|---|---|
+| `document_path` | string | Yes | — | Absolute path of the .SLDASM, .SLDPRT or .SLDDRW |
+| `directory` | string | Yes | — | Absolute path of a new or empty folder |
+| `keep_folders` | boolean | No | `true` | false: all files in one folder |
+| `root` | string | No | — | Folder whose structure is kept (default: the common one) |
+| `drawings` | boolean | No | `false` | Drawings of these parts too |
+| `also` | array | No | — | Files and folders below root to copy as they are, such as Programs Nested definition: see complete JSON schema. |
+| `dry_run` | boolean | No | `false` |  |
+| `allow_unsaved_document` | boolean | No | `false` | Explicitly allow first geometry in an unsaved document |
+| `save_path` | string | No | — | Save unsaved document before first geometry |
+| `budget` | object | No | — | Stop-loss limits |
+| `ui_guard` | object | No | — | Watchdog and known-dialog policy |
+| `recovery` | object | No | — | Finite recovery policy; auto retry is capped at one |
+| `execution_timeout_sec` | number | No | — | How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result. maximum: `1200.0` exclusiveMinimum: `0` |
+| `idempotency_key` | string | No | — | Durable request identity; shape mutations derive it from document, starting revision and payload (with the text of code_path) when omitted. An identical request is answered from its receipt (request_receipt.replayed) instead of running twice. It runs again when nothing would be duplicated: a create that left no file, or the same edit after mode=revert. An identical edit that FAILED is not run again: pass a new key to repeat it. minLength: `1` maxLength: `256` |
+| `expected_revision` | string | No | — | Starting revision from get_model_context; required with idempotency_key or plan_id |
+
+### photo_to_model
+
+Pixels of a photograph in model coordinates, without SolidWorks: the line of sight of each pixel meets plane {origin, normal} (with x_dir also on_plane [x, y], ready for model.outline on that plane), or the first surface of documents (component, point and normal). For a sketch drawn on a photo: where its corners lie on the model. Needs the camera of solve_camera.
+
+| Input | Type | Required | Default | Description and constraints |
+|---|---|---|---|---|
+| `px` | array | Yes | — | Pixels [u, v] of the photo minItems: `1` maxItems: `2000` Nested definition: see complete JSON schema. |
+| `camera` | object | No | — | The camera solve_camera answered with, or a picture of observe_model with its mapping |
+| `camera_path` | string | No | — | Instead of camera: the .json solve_camera saved |
+| `plane` | object | No | — | Nested definition: see complete JSON schema. |
+| `documents` | array | No | — | minItems: `1` maxItems: `64` Nested definition: see complete JSON schema. |
+| `execution_timeout_sec` | number | No | — | How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result. maximum: `1200.0` exclusiveMinimum: `0` |
+
 ### present_model
 
-Turntable presentation for screen recording: frames the model so it fills the viewport during the whole turn, gives it a 3D look (camera slightly above, SolidWorks perspective) and turns it about its vertical axis in small even steps. action=prepare shows the first frame only; start (default) frames and turns, reusing a prepared frame when nothing moved, so the recording does not jump; stop answers at once, also while a turn runs, and ends it after the current frame, as does Esc pressed in SolidWorks; restore returns the view saved before the first presentation of the document. The speed is step_deg per delay_ms: the default 0.5 degrees every 33 ms (30 frames per second, the rate of screen recorders) turns once in about 24 s. A turn longer than the call answers RUNNING: collect it with wait_operation; other CAD calls answer CAD_SESSION_BUSY meanwhile. Only the view changes: geometry, display mode and the file stay as they are; planes and sketches stay hidden until restore.
+Turntable presentation for screen recording: frames the model so it fills the viewport during the whole turn, gives it a 3D look (camera slightly above, SolidWorks perspective) and turns it about its vertical axis in small even steps. action=prepare shows the first frame only; start (default) frames and turns, reusing a prepared frame when nothing moved, so the recording does not jump; stop answers at once, also while a turn runs, and ends it after the current frame, as does Esc pressed in SolidWorks; restore returns the view saved before the first presentation of the document. The speed is step_deg per delay_ms: the default 0.5 degrees every 33 ms (30 frames per second, the rate of screen recorders) turns once in about 24 s. A turn longer than the call answers RUNNING: collect it with wait_operation; other CAD calls wait meanwhile (QUEUED). Only the view changes: geometry, display mode and the file stay as they are; planes and sketches stay hidden until restore.
 
 | Input | Type | Required | Default | Description and constraints |
 |---|---|---|---|---|
@@ -1802,6 +2041,29 @@ Turntable presentation for screen recording: frames the model so it fills the vi
 | `hold_before_sec` | number | No | `2` | Still first frame before the turn minimum: `0` maximum: `30` |
 | `hold_after_sec` | number | No | `2` | Still last frame after the turn minimum: `0` maximum: `30` |
 | `hide_helpers` | boolean | No | `true` | Hide planes, sketches, axes and origins; restore shows them again |
+| `execution_timeout_sec` | number | No | — | How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result. maximum: `1200.0` exclusiveMinimum: `0` |
+
+### print_check
+
+What a printer needs to know of a built part, of a draft before it is built (source="draft", code or code_path) or of an .stl/.3mf (mesh_path). thickness: walls thinner than min_mm (1.2) with place, area and component, in zone and bodies; two faces that run together to an edge are marked wedge_deg. narrow_slots: gaps narrower than min_mm (0.4), which a slicer closes. row: along path {from, to}, a line on the surface (mid makes it an arc), every stretch deeper than depth_mm with its length and the gap to the next. printability: support, walls, slots and overhangs with the options of inspect_model.
+
+| Input | Type | Required | Default | Description and constraints |
+|---|---|---|---|---|
+| `mode` | string | Yes | — | enum: `["thickness", "narrow_slots", "row", "printability"]` |
+| `document_path` | string | No | — | Absolute path of the part |
+| `source` | string | No | — | native: the built part (default with document_path); draft: its program enum: `["native", "draft"]` |
+| `code` | string | No | — | maxLength: `150000` |
+| `code_path` | string | No | — |  |
+| `parameters` | object | No | — |  |
+| `mesh_path` | string | No | — |  |
+| `units` | string | No | `"mm"` | enum: `["mm", "cm", "m", "inch"]` |
+| `bodies` | array | No | — | minItems: `1` Nested definition: see complete JSON schema. |
+| `zone` | array | No | — | [[min x, y, z], [max x, y, z]] minItems: `2` maxItems: `2` Nested definition: see complete JSON schema. |
+| `min_mm` | number | No | — | maximum: `50` exclusiveMinimum: `0` |
+| `path` | object | No | — | Nested definition: see complete JSON schema. |
+| `depth_mm` | number | No | `0.2` | maximum: `100` exclusiveMinimum: `0` |
+| `printability` | object | No | — | The options of inspect_model(printability) |
+| `expected_revision` | string | No | — |  |
 | `execution_timeout_sec` | number | No | — | How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result. maximum: `1200.0` exclusiveMinimum: `0` |
 
 ### probe_ray
@@ -1845,6 +2107,24 @@ Sample visible bodies with a radial ray fan in axis=value (x/y/z). Returns the f
 | `radius` | number | No | `0.01` |  |
 | `unit` | string | No | — |  |
 | `execution_timeout_sec` | number | No | — | How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result. maximum: `1200.0` exclusiveMinimum: `0` |
+
+### rebuild_references
+
+Rebuild and save the documents that use a changed part or assembly: mirrored and derived parts, assemblies and drawings under directory (default: its folder with the subfolders), found without opening them. A document open with unsaved changes is skipped; closed ones are opened and closed again. dry_run=true only lists them.
+
+| Input | Type | Required | Default | Description and constraints |
+|---|---|---|---|---|
+| `document_path` | string | Yes | — | Absolute path of the changed document |
+| `directory` | string | No | — | Absolute folder to search |
+| `dry_run` | boolean | No | `false` |  |
+| `allow_unsaved_document` | boolean | No | `false` | Explicitly allow first geometry in an unsaved document |
+| `save_path` | string | No | — | Save unsaved document before first geometry |
+| `budget` | object | No | — | Stop-loss limits |
+| `ui_guard` | object | No | — | Watchdog and known-dialog policy |
+| `recovery` | object | No | — | Finite recovery policy; auto retry is capped at one |
+| `execution_timeout_sec` | number | No | — | How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result. maximum: `1200.0` exclusiveMinimum: `0` |
+| `idempotency_key` | string | No | — | Durable request identity; shape mutations derive it from document, starting revision and payload (with the text of code_path) when omitted. An identical request is answered from its receipt (request_receipt.replayed) instead of running twice. It runs again when nothing would be duplicated: a create that left no file, or the same edit after mode=revert. An identical edit that FAILED is not run again: pass a new key to repeat it. minLength: `1` maxLength: `256` |
+| `expected_revision` | string | No | — | Starting revision from get_model_context; required with idempotency_key or plan_id |
 
 ### recover_environment
 
@@ -2070,6 +2350,22 @@ Move the rollback bar of a part before a feature, or back to the end ("end"). Fe
 | `idempotency_key` | string | No | — | Durable request identity; shape mutations derive it from document, starting revision and payload (with the text of code_path) when omitted. An identical request is answered from its receipt (request_receipt.replayed) instead of running twice. It runs again when nothing would be duplicated: a create that left no file, or the same edit after mode=revert. An identical edit that FAILED is not run again: pass a new key to repeat it. minLength: `1` maxLength: `256` |
 | `expected_revision` | string | No | — | Starting revision from get_model_context; required with idempotency_key or plan_id |
 
+### route_hose
+
+The shape a hose or a cable takes between two ports, without SolidWorks: an elastic rod held at both ends. Answers length_mm, min_bend_radius_mm and where, the gap to every obstacle near it and points for model.tube(name, points, radius) in the coordinates of the ports. Without length the most even bend is taken, and a longer one when that is tighter than min_bend_radius (lengthened). The rod bends around obstacles to keep clearance; 1.5 diameters at each port are left out of it. passed=false names the reason: BENDS_TOO_TIGHT, TOO_CLOSE or TOUCHES.
+
+| Input | Type | Required | Default | Description and constraints |
+|---|---|---|---|---|
+| `start` | object | Yes | — | Where the hose begins: point and the direction it runs there, or a port of a part or of a component of an assembly (it leaves along the port axis; reverse turns that) Nested definition: see complete JSON schema. |
+| `end` | object | Yes | — | Where it ends: point and the direction it still runs in, or a port (it comes in against the port axis) Nested definition: see complete JSON schema. |
+| `diameter` | number | Yes | — | Outer diameter in mm exclusiveMinimum: `0` |
+| `min_bend_radius` | number | No | — | Of the centre line, mm exclusiveMinimum: `0` |
+| `length` | number | No | — | Cut length in mm, with both grips exclusiveMinimum: `0` |
+| `obstacles` | array | No | — | maxItems: `64` Nested definition: see complete JSON schema. |
+| `clearance` | number | No | `0` | Gap to keep, mm minimum: `0` |
+| `grip` | number | No | `0` | Straight length inside each fitting, mm minimum: `0` |
+| `execution_timeout_sec` | number | No | — | How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result. maximum: `1200.0` exclusiveMinimum: `0` |
+
 ### run_transaction
 
 Execute a whitelisted operation sequence with checkpoint, invariants and rollback. For expert operations; execute_model_code already owns its transaction.
@@ -2149,7 +2445,7 @@ Select a face by ray with a given Mark, for reference end/start-conditions (more
 
 ### server_memory
 
-Memory of the MCP server process itself (not SolidWorks): private MB, object types, and with tracemalloc the lines that allocated most. start_tracing=true starts tracemalloc (it sees only later allocations; SOLIDWORKS_MCP_TRACEMALLOC=1 starts it with the server).
+Memory of the MCP server process itself (not SolidWorks): private MB, every cache with its entries and MB, object types, and with tracemalloc the lines that allocated most. clear_caches=true empties the draft caches (limited to SOLIDWORKS_MCP_DRAFT_CACHE_MB, 512). start_tracing=true starts tracemalloc (it sees only later allocations; SOLIDWORKS_MCP_TRACEMALLOC=1 starts it with the server).
 
 | Input | Type | Required | Default | Description and constraints |
 |---|---|---|---|---|
@@ -2157,11 +2453,12 @@ Memory of the MCP server process itself (not SolidWorks): private MB, object typ
 | `stop_tracing` | boolean | No | `false` |  |
 | `top` | integer | No | `12` | minimum: `1` maximum: `50` |
 | `object_types` | boolean | No | `true` |  |
+| `clear_caches` | boolean | No | `false` |  |
 | `execution_timeout_sec` | number | No | — | How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result. maximum: `1200.0` exclusiveMinimum: `0` |
 
 ### session_lease
 
-A lease of the SolidWorks session for one session of the client (voluntary): acquire with a label gives a token; while another token holds it restart_solidworks and the automatic restart before a build refuse (SESSION_LEASED) and get_executor_status shows session_owner. renew keeps it (ttl_sec, default 3600), release ends it; it also ends when its server process is gone.
+A lease of SolidWorks for one session: acquire with a label gives a token. While it holds, every call that changes documents needs it as lease_token (expert_tools: beside name) and is refused with SESSION_LEASED without; reading needs none, and no restart happens. acquire with wait_sec waits for the end of another lease and of the operation that runs. renew keeps it (ttl_sec, default 3600). release ends it and lists the documents opened under it; close_opened=true closes the unchanged ones. It also ends when its server process is gone. Take it in a message of its own and build after the answer.
 
 | Input | Type | Required | Default | Description and constraints |
 |---|---|---|---|---|
@@ -2169,6 +2466,8 @@ A lease of the SolidWorks session for one session of the client (voluntary): acq
 | `label` | string | No | — | maxLength: `80` |
 | `ttl_sec` | number | No | `3600` | minimum: `60` maximum: `14400` |
 | `token` | string | No | — |  |
+| `wait_sec` | number | No | `0` | acquire: wait this long for another session (a client with a shorter call limit repeats the call) minimum: `0` maximum: `3600` |
+| `close_opened` | boolean | No | `false` | release: close the documents opened under the lease; one with unsaved changes stays open |
 | `force` | boolean | No | `false` | Take or end a lease another session holds (ask the user first) |
 | `execution_timeout_sec` | number | No | — | How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result. maximum: `1200.0` exclusiveMinimum: `0` |
 
@@ -2229,6 +2528,28 @@ Appearance / colour / paint faces of the active part by rules, one call for the 
 | `execution_timeout_sec` | number | No | — | How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result. maximum: `1200.0` exclusiveMinimum: `0` |
 | `idempotency_key` | string | No | — | Durable request identity; shape mutations derive it from document, starting revision and payload (with the text of code_path) when omitted. An identical request is answered from its receipt (request_receipt.replayed) instead of running twice. It runs again when nothing would be duplicated: a create that left no file, or the same edit after mode=revert. An identical edit that FAILED is not run again: pass a new key to repeat it. minLength: `1` maxLength: `256` |
 | `expected_revision` | string | No | — | Starting revision from get_model_context; required with idempotency_key or plan_id |
+
+### set_part_color
+
+Colour whole parts with one value each (no face is touched, an edit keeps it): parts by path, or every part of an assembly except those that show colours of their own (kept). A component the assembly shows in the colour its part had gets the new one and keeps its transparency (components). Shape and revision stay, the parts are saved with their records; closed ones are opened and closed again. dry_run=true reads the colours. In a program: model.part_color.
+
+| Input | Type | Required | Default | Description and constraints |
+|---|---|---|---|---|
+| `rgb` | See schema | No | — | [r,g,b] 0-255 or "#rrggbb" |
+| `transparency` | number | No | — | 0 opaque; as it is by default minimum: `0` maximum: `1` |
+| `look` | string | No | — | Shine; matte is a filament enum: `["matte", "satin", "gloss"]` |
+| `parts` | array | No | — | Absolute .SLDPRT paths minItems: `1` maxItems: `400` Nested definition: see complete JSON schema. |
+| `assembly` | string | No | — | Absolute .SLDASM path: all its parts |
+| `exclude` | array | No | — | Parts or components of the assembly to leave as they are Nested definition: see complete JSON schema. |
+| `components` | string | No | `"same"` | Components with an appearance in the assembly: those in the colour of their part, all, or none enum: `["same", "all", "keep"]` |
+| `save` | boolean | No | `true` |  |
+| `dry_run` | boolean | No | `false` |  |
+| `allow_unsaved_document` | boolean | No | `false` | Explicitly allow first geometry in an unsaved document |
+| `save_path` | string | No | — | Save unsaved document before first geometry |
+| `budget` | object | No | — | Stop-loss limits |
+| `ui_guard` | object | No | — | Watchdog and known-dialog policy |
+| `recovery` | object | No | — | Finite recovery policy; auto retry is capped at one |
+| `execution_timeout_sec` | number | No | — | How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result. maximum: `1200.0` exclusiveMinimum: `0` |
 
 ### set_sketch_plane
 
@@ -2339,6 +2660,23 @@ Draw model-space line/arc/centerline segments in a sketch; coordinates use user 
 | `idempotency_key` | string | No | — | Durable request identity; shape mutations derive it from document, starting revision and payload (with the text of code_path) when omitted. An identical request is answered from its receipt (request_receipt.replayed) instead of running twice. It runs again when nothing would be duplicated: a create that left no file, or the same edit after mode=revert. An identical edit that FAILED is not run again: pass a new key to repeat it. minLength: `1` maxLength: `256` |
 | `document_path` | string | No | — | Absolute path of the saved document the call works on: the server opens or activates it first and refuses the call (DOCUMENT_MISMATCH, nothing done) when it does not become the active document. Omitted: the active document. Required with idempotency_key or plan_id |
 | `expected_revision` | string | No | — | Starting revision from get_model_context; required with idempotency_key or plan_id |
+
+### solve_camera
+
+The camera of a photograph (or a parallel view) from points known on the model, without SolidWorks: answers camera, the error of every point in pixels, rms_px, suspect (one point named or clicked wrongly) and the photo with the points marked. Six or more points, spread over the depth, make a safe camera; four on one face still answer. overlay_model draws the model over the photo with it, photo_to_model turns pixels into model coordinates, observe_with goes into cameras of observe_model.
+
+| Input | Type | Required | Default | Description and constraints |
+|---|---|---|---|---|
+| `points` | array | Yes | — | minItems: `4` maxItems: `256` Nested definition: see complete JSON schema. |
+| `image` | string | No | — | Absolute path of the photo |
+| `size_px` | array | No | — | [width, height] when there is no file minItems: `2` maxItems: `2` Nested definition: see complete JSON schema. |
+| `kind` | string | No | `"auto"` | enum: `["auto", "perspective", "orthographic"]` |
+| `cropped` | boolean | No | `false` | The photo was cut out of a larger one: its middle is not the middle of the lens |
+| `lens` | boolean | No | `false` | Also solve the bend of a wide lens (k1) |
+| `save_path` | string | No | — | Absolute .json to keep the camera in |
+| `directory` | string | No | — | Absolute folder of the picture |
+| `execution_timeout_sec` | number | No | — | How long this call waits, including queue time. The operation keeps running after that: the call returns status RUNNING and wait_operation collects the result. maximum: `1200.0` exclusiveMinimum: `0` |
+| `return_images` | string | No | — | thumbnails 256 px (default), inline full size, or paths enum: `["paths", "thumbnails", "inline"]` |
 
 ### split_part_to_assembly
 

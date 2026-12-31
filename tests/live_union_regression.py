@@ -87,7 +87,7 @@ async def acceptance(run,args):
             for side in ('min','max'):
                 assert max(abs(a-b) for a,b in zip(facts['bbox'][side],baseline['bbox'][side]))<.001, facts['bbox']
             await run.expert('open_document', filepath=str(baseline['path']))
-            await run.expert('close_document', save=False)
+            await run.expert('close_document', document_path=str(baseline['path']), save=False)
             context=await run.context(path)
         else:
             baseline={'volume':volume,'bbox':facts['bbox'],'path':path}
@@ -110,7 +110,7 @@ async def acceptance(run,args):
         await run.call('execute_model_code',{'mode':'revert','document_path':str(path),
             'expected_revision':context['revision'],'observe':False})
         assert hashlib.sha256(path.read_bytes()).hexdigest()==original
-        await run.expert('close_document',save=False)
+        await run.expert('close_document',document_path=str(path),save=False)
 
 
 if __name__=='__main__':

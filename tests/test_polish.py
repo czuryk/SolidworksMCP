@@ -74,6 +74,14 @@ class CleanupTests(unittest.TestCase):
             actual=HighLevelOperations._load_stl_triangles(str(path),100)
             self.assertTrue(inspect_mesh(actual,1/6,BOX,.02)['passed'])
 
+    def test_a_facet_without_area_is_written_with_a_zero_normal(self):
+        flat=np.concatenate([TETRA,np.array([[[0,0,0],[1,0,0],[2,0,0]]],float)])
+        with tempfile.TemporaryDirectory() as directory,np.errstate(all='raise'):
+            path=Path(directory)/'flat.stl';write_binary_stl(path,flat)
+            normals=np.frombuffer(path.read_bytes()[84:],np.dtype([('n','<f4',3),('v','<f4',(3,3)),('a','<u2')]))['n']
+        self.assertEqual(normals[-1].tolist(),[0,0,0])
+        self.assertTrue(np.allclose(np.linalg.norm(normals[:-1],axis=1),1,atol=1e-6))
+
     def test_local_seam_and_one_collapsed_facet(self):
         tri=TETRA.copy();tri[0,0,0]=1e-8
         tri=np.concatenate([tri, np.array([[[0,0,0],[1e-8,0,0],[0,1,0]]])])

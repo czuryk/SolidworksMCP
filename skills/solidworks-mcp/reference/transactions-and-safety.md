@@ -350,10 +350,11 @@ open nothing is clicked. `SOLIDWORKS_MCP_REBUILD_DIALOGS=1` keeps both the setti
 for the automatic closing. Every CAD call that closed one lists it in `closed_dialogs` (6.37: the
 shape tools too).
 
-**Long operations (6.25.0, 6.32.0, 6.34.0).** A call waits at most `SOLIDWORKS_MCP_SYNC_WAIT_SEC`
-(default 45 s) through the desktop app bridge and up to `SOLIDWORKS_MCP_LONG_WAIT_SEC`
+**Long operations (6.25.0, 6.32.0, 6.34.0).** A call waits up to `SOLIDWORKS_MCP_LONG_WAIT_SEC`
 (600 s) with Claude Code or Kiro as the client, which may ask for up to `SOLIDWORKS_MCP_MAX_WAIT_SEC`
-(1200 s); for other clients `execution_timeout_sec` only shortens the wait. A longer
+(1200 s), 115 s (170 s when asked; `SOLIDWORKS_MCP_APP_WAIT_SEC` sets both) in the Claude desktop app since its
+version 19.39161, and `SOLIDWORKS_MCP_SYNC_WAIT_SEC` (45 s) with any other client, where
+`execution_timeout_sec` only shortens the wait. A longer
 operation returns `status: RUNNING` with `operation_id`; `wait_operation`
 collects the original result. Expiry or client cancellation of the wait no
 longer records `OUTCOME_UNKNOWN`, and a finished operation never needs
@@ -362,9 +363,9 @@ outcome: dead owner process, killed native client, watchdog abandonment, or a
 failed mutation with an unconfirmed rollback (`ROLLBACK_UNCONFIRMED`).
 
 `execution_timeout_sec` only shortens the wait of one call; it is not native
-cancellation or a rollback guarantee. A request that never left the queue is
-answered `CAD_SESSION_BUSY` with the running `operation_id` and was not
-executed. Use COM-free `get_executor_status`: `busy: true` is ordinary running
+cancellation or a rollback guarantee. A request that still stands in the queue
+answers `QUEUED` with its own `operation_id`: it runs by itself, `wait_operation`
+collects it, `cancel_operation` withdraws it. Use COM-free `get_executor_status`: `busy: true` is ordinary running
 work, `quarantined: true` an unknown outcome that blocks CAD reads too.
 
 For a quarantined session pass the journal operation_id to `reconcile_session`.

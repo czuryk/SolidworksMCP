@@ -70,6 +70,12 @@ def call(sw, journal, arguments):
     return result, round(time.perf_counter() - started, 3)
 
 
+def medians(runs):
+    """The median of every stage of the edits; a stage told in words (the slowest components) has none."""
+    stages = sorted({key for run in runs for key, value in run['timings_ms'].items() if isinstance(value, (int, float))})
+    return {key: statistics.median(run['timings_ms'].get(key, 0) for run in runs) for key in stages}
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('--output', required=True, help='New folder for the part; must not exist')
@@ -144,11 +150,9 @@ def main():
                     assert difference < 1e-6, difference
                     assert sw.save_document(str(part))['success']
                     revision = dispatch_new_tool(sw, 'get_model_context', {})['data']['revision']
-            phases = sorted({key for run in runs for key in run['timings_ms']})
             report['scenarios'][name] = {
                 'median_wall_sec': statistics.median(run['wall_sec'] for run in runs),
-                'median_timings_ms': {key: statistics.median(run['timings_ms'].get(key, 0) for run in runs)
-                                      for key in phases},
+                'median_timings_ms': medians(runs),
                 'runs': runs}
         if not options.keep_open:
             sw.app.CloseDoc(sw._get_doc_title(sw.app.ActiveDoc))

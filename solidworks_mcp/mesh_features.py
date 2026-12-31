@@ -351,7 +351,10 @@ CURVE_WINDOWS = 3.
 HYSTERESIS = .6
 
 
-def polyline_corners(points, closed, *, min_turn_deg=25., window_mm=2., step_mm=None, min_length_mm=None):
+SIDES = (-1., -.5, 0., .5, 1.)      # of half a window: where the line is looked at on both sides of a corner
+
+
+def polyline_corners(points, closed, *, min_turn_deg=25., window_mm=2., step_mm=None, min_length_mm=None, sides=False):
     """Creases of one polyline.
 
     The tangent turn over a window (window_mm, centred) marks crease intervals; each crease is
@@ -361,7 +364,8 @@ def polyline_corners(points, closed, *, min_turn_deg=25., window_mm=2., step_mm=
     keeps turning for more than CURVE_WINDOWS windows, the end of a slot) is no crease; only
     turns that stand out of its steady turning (a corner where the arc meets a flat) count.
     Returns [{'at': (u, v), 's': arc length, 'turn_deg': signed (left positive),
-              'before': unit direction, 'after': unit direction}].
+              'before': unit direction, 'after': unit direction}]; with sides also 'around': the
+    points of the line at SIDES of half a window from the corner.
     """
     total = polyline_length(points, closed)
     if min_length_mm is None:
@@ -398,6 +402,11 @@ def polyline_corners(points, closed, *, min_turn_deg=25., window_mm=2., step_mm=
     if not (np.abs(turn) >= threshold).any():
         return []
     flagged = np.abs(turn) >= HYSTERESIS * threshold
+    reach = np.round(np.asarray(SIDES) * half).astype(int)
+
+    def around(at):
+        ids = (at + reach) % n if closed else np.clip(at + reach, 0, n - 1)
+        return {'around': sampled[ids]} if sides else {}
     # Intervals of consecutive flagged steps with one turning sign.
     sign = np.sign(turn)
     corners = []
@@ -447,7 +456,8 @@ def polyline_corners(points, closed, *, min_turn_deg=25., window_mm=2., step_mm=
                 position = sampled[at % n]
                 corners.append({'at': (float(position[0]), float(position[1])), 's': float(s[at % n]),
                                 'turn_deg': float(math.degrees(b - a)),
-                                'before': (math.cos(a), math.sin(a)), 'after': (math.cos(b), math.sin(b))})
+                                'before': (math.cos(a), math.sin(a)), 'after': (math.cos(b), math.sin(b)),
+                                **around(at)})
             continue
         members = members.tolist()
         # Half-turn point: the step where the cumulative turn of the interval reaches half.
@@ -476,7 +486,7 @@ def polyline_corners(points, closed, *, min_turn_deg=25., window_mm=2., step_mm=
         corners.append({'at': (float(position[0]), float(position[1])), 's': float(s[at_step % n]),
                         'turn_deg': float(math.degrees(after - before)),
                         'before': (math.cos(before), math.sin(before)),
-                        'after': (math.cos(after), math.sin(after))})
+                        'after': (math.cos(after), math.sin(after)), **around(int(at_step))})
     corners.sort(key=lambda item: item['s'])
     return corners
 
@@ -512,7 +522,7 @@ def straight_runs(points, closed, corners, min_length_mm=1.):
         if len(chosen) < 3:
             continue
         centre = chosen.mean(axis=0)
-        _, _, vt = np.linalg.svd(chosen - centre)
+        _, _, vt = np.linalg.svd(chosen - centre, full_matrices=False)
         direction = vt[0]
         residual = float(np.abs((chosen - centre) @ vt[1]).max())
         start = chosen[0]
@@ -556,7 +566,8 @@ def slice_offsets(low, high, step, limit=240):
 
 def _empty_creases():
     return {'point': np.zeros((0, 3)), 'axis': np.zeros(0), 'offset': np.zeros(0), 'uv': np.zeros((0, 2)),
-            'turn_deg': np.zeros(0), 'before': np.zeros((0, 2)), 'after': np.zeros((0, 2))}
+            'turn_deg': np.zeros(0), 'before': np.zeros((0, 2)), 'after': np.zeros((0, 2)),
+            'around': np.zeros((0, len(SIDES), 3))}
 
 
 def crease_points(triangles, low, high, *, axes=AXES, step_mm=1.0, min_turn_deg=25., window_mm=2.,
@@ -564,12 +575,13 @@ def crease_points(triangles, low, high, *, axes=AXES, step_mm=1.0, min_turn_deg=
     """Crease points of a mesh inside a box, found on sections along each axis.
 
     Returns a dict of arrays: point (N, 3), axis (N,), offset (N,), uv (N, 2) in the section
-    plane, turn_deg (N,) signed (positive convex for an outward-wound closed mesh), and the
-    unit in-plane directions before/after (N, 2).
+    plane, turn_deg (N,) signed (positive convex for an outward-wound closed mesh), the
+    unit in-plane directions before/after (N, 2) and around (N, 5, 3), the section line on both
+    sides of the crease.
     """
     low, high = np.asarray(low, float), np.asarray(high, float)
     triangles, kept = crop_triangles(np.asarray(triangles, float), low, high, margin=window_mm)
-    out = {'point': [], 'axis': [], 'offset': [], 'uv': [], 'turn_deg': [], 'before': [], 'after': []}
+    out = {'point': [], 'axis': [], 'offset': [], 'uv': [], 'turn_deg': [], 'before': [], 'after': [], 'around': []}
     if not len(triangles):
         return _empty_creases()
     normals = triangle_normals(triangles)[0] if normals is None else np.asarray(normals)[kept]
@@ -586,7 +598,7 @@ def crease_points(triangles, low, high, *, axes=AXES, step_mm=1.0, min_turn_deg=
             loops = section_loops(triangles[near], axis, offset, normals[near],
                                   None if bodies is None else bodies[near])
             for points, closed in loops:
-                for corner in polyline_corners(points, closed, min_turn_deg=min_turn_deg, window_mm=window_mm):
+                for corner in polyline_corners(points, closed, min_turn_deg=min_turn_deg, window_mm=window_mm, sides=True):
                     u, v = corner['at']
                     point = np.zeros(3)
                     point[index], point[a], point[b] = offset, u, v
@@ -599,6 +611,9 @@ def crease_points(triangles, low, high, *, axes=AXES, step_mm=1.0, min_turn_deg=
                     out['turn_deg'].append(corner['turn_deg'])
                     out['before'].append(corner['before'])
                     out['after'].append(corner['after'])
+                    line = np.full((len(SIDES), 3), offset)
+                    line[:, [a, b]] = corner['around']
+                    out['around'].append(line)
     if not out['point']:
         return _empty_creases()
     return {key: np.asarray(value, float) for key, value in out.items()}
@@ -731,8 +746,20 @@ def chain_creases(creases, step_mm, subset=None, *, reach_mm=None, min_points=3)
     return kept
 
 
-def crease_lines(reference, model, shift, matched, *, step_mm, threshold_mm, max_lines=12):
-    """Reference crease points grouped into lines with their shift; model creases nobody matched."""
+def on_both(creases, members, surface, within_mm, least_deg=25.):
+    """Which of these crease points the other mesh has as well, whether or not a corner was found on it there (the turns of
+    a thread are alike, so a corner found on one mesh only is matched with the next turn). An edge that moved by s leaves
+    its faces s times the sine of the turn apart: the section line of the crease must lie closer to the surface than an
+    edge moved by within_mm would. A crest narrower than the window turns there and back: at least least_deg, the turn of
+    a crease, counts. surface: mesh_compare.Surface."""
+    line = creases['around'][members]
+    off = np.abs(surface.signed_distance(line.reshape(-1, 3))[0]).reshape(len(members), -1).max(axis=1)
+    return off <= within_mm * np.sin(np.radians(np.clip(np.abs(creases['turn_deg'][members]), min(least_deg, 90.), 90.)))
+
+
+def crease_lines(reference, model, shift, matched, *, step_mm, threshold_mm, max_lines=12, known=None):
+    """Reference crease points grouped into lines with their shift; model creases nobody matched, without the known ones
+    (a flag per model crease). A shift of 0 without a match: on_both."""
     lines = []
     if len(reference['turn_deg']):
         for members in chain_creases(reference, step_mm):
@@ -751,7 +778,8 @@ def crease_lines(reference, model, shift, matched, *, step_mm, threshold_mm, max
                 record.update(mean_shift_mm=round(float(values.mean()), 3), max_shift_mm=round(float(values.max()), 3))
                 worst = members[found][int(np.argmax(values))]
                 record['worst_at_mm'] = [round(float(v), 2) for v in reference['point'][worst]]
-                record['worst_model_at_mm'] = [round(float(v), 2) for v in model['point'][matched[worst]]]
+                place = model['point'][matched[worst]] if matched[worst] >= 0 else reference['point'][worst]
+                record['worst_model_at_mm'] = [round(float(v), 2) for v in place]
             record['_members'] = members
             long_enough = len(members) * step_mm >= max(4 * step_mm, 4.)
             record['status'] = ('MISSING' if found.mean() < .5 and long_enough else
@@ -769,7 +797,8 @@ def crease_lines(reference, model, shift, matched, *, step_mm, threshold_mm, max
                     continue
                 i = at[0]
                 item = [round(float(station), 2), [round(float(v), 2) for v in reference['uv'][i]]]
-                item.append([round(float(v), 2) for v in model['uv'][matched[i]]] if matched[i] >= 0 else None)
+                item.append([round(float(v), 2) for v in model['uv'][matched[i]]] if matched[i] >= 0 else
+                            list(item[1]) if shift[i] == 0 else None)
                 profile.append(item)
             record['profile'] = {'axes': [AXES[axis].lower()] + [AXIS_NAMES[k] for k in PLANE_AXES[AXES[axis]]],
                                  'rows': profile}
@@ -780,7 +809,7 @@ def crease_lines(reference, model, shift, matched, *, step_mm, threshold_mm, max
     if len(model['turn_deg']):
         used = np.zeros(len(model['turn_deg']), bool)
         used[matched[matched >= 0]] = True
-        loose = np.flatnonzero(~used)
+        loose = np.flatnonzero(~used if known is None else ~used & ~known)
         if len(loose):
             for members in chain_creases(model, step_mm, loose):
                 pts = model['point'][members]

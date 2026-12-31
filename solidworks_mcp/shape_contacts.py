@@ -235,6 +235,21 @@ def pair_contacts(first, second, solids=None):
     return found
 
 
+def face_contact(first, second, step=1e-3, smallest=.05):
+    """Whether two solids that do not overlap lie face to face with a rounding between the faces (a knitted foot 1.3e-7
+    mm under its stem was called an edge contact). Moved by step the faces overlap by their area times step; bodies that
+    meet along an edge only by a hair of it."""
+    box = _box(second)
+    limit = max(smallest, 2 * step * float(np.linalg.norm(box[1] - box[0])))
+    for axis in range(3):
+        for sign in (1., -1.):
+            move = [0., 0., 0.]
+            move[axis] = sign * step
+            if float((first ^ second.translate(move)).volume()) / step > limit:
+                return True
+    return False
+
+
 def edge_contacts(node, solids, owners=None):
     """Inputs of a union that touch only along an edge or at a vertex.
     The native union keeps a non-manifold edge there and the STL of the body fails its check (a flipper whose two
@@ -259,6 +274,8 @@ def edge_contacts(node, solids, owners=None):
                 continue
             if len((first + second).decompose()) < len(first.decompose()) + len(second.decompose()):
                 continue                    # a shared face merged them: a sound union
+            if face_contact(first, second):
+                continue
             low, high = np.maximum(la, lb), np.minimum(ha, hb)
             found.append({'combine': node['id'], 'operation': 'union', 'inputs': [a, b], 'components': [a, b],
                           'kind': 'edge_only', 'at_mm': [round(float(v), 4) for v in (low + high) / 2.]})

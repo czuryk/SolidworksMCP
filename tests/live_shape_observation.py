@@ -1,6 +1,7 @@
 """Opt-in fresh stdio acceptance for scoped native observation and raster estimates."""
 import argparse
 import asyncio
+import os
 import base64
 import hashlib
 import io
@@ -11,12 +12,14 @@ import math
 from pathlib import Path
 
 from PIL import Image
-from mcp import ClientSession, StdioServerParameters
+from mcp import StdioServerParameters
 from mcp.client.stdio import stdio_client
 from fixtures.reference_image import write_reference
+from stdio_session import ClientSession
 
 ROOT=Path(__file__).resolve().parents[1]
 sys.path.insert(0,str(ROOT))
+from solidworks_mcp import __version__ as VERSION
 from solidworks_mcp.automation.session_lease import SessionLease
 
 PROGRAM="""
@@ -26,19 +29,29 @@ model.rounded_prism('Flat',10,H,2,1,center=(15,H/2,0))
 """
 
 
+def about_the_part(result):
+    """The warnings of an answer but those about the memory of SolidWorks and Windows."""
+    return [w for w in result.structuredContent['data']['warnings'] if 'MEMORY' not in w['code']]
+
+
 async def acceptance(output, reuse=False):
     reference = write_reference(output.with_suffix('.reference.png'))
-    params=StdioServerParameters(command=sys.executable,args=['-X','utf8',str(ROOT/'solidworks_mcp_server.py')],cwd=str(ROOT))
+    # The MCP client hands only PATH and the like on: SOLIDWORKS_MCP_AUTO_RESTART_ABOVE_GB=off never reached the server.
+    params=StdioServerParameters(command=sys.executable,args=['-X','utf8',str(ROOT/'solidworks_mcp_server.py')],cwd=str(ROOT),env=dict(os.environ))
     report={'status':'IN_PROGRESS','timings_sec':{}}
     async with stdio_client(params) as (read,write):
         async with ClientSession(read,write) as session:
             initialized=await session.initialize()
-            assert initialized.serverInfo.version=='6.11.0'
+            assert initialized.serverInfo.version==VERSION
             async def call(name,args):
+                # The whole answer: the brief one lists no bodies and leaves out what a client rarely reads.
+                if name in ('execute_model_code','observe_model','inspect_model','export_model','get_model_context'):args={'verbose':True,**args}
                 start=time.monotonic();r=await session.call_tool(name,args)
                 report['timings_sec'].setdefault(name,[]).append(round(time.monotonic()-start,3))
                 assert not r.isError, r
                 return r
+            async def expert(name,args):
+                return await call('expert_tools',{'action':'call','name':name,'arguments':args})
             with SessionLease():
                 r=await call('measure_reference',{'image_path':str(reference),
                     'projection':'front','calibration':{'pixel_distance':200,'length_mm':100},
@@ -50,17 +63,17 @@ async def acceptance(output, reuse=False):
                 assert r.structuredContent['data']['measurements'][1]['status']=='UNKNOWN'
                 assert any(c.type=='image' for c in r.content)
             if reuse:
-                await call('open_document',{'filepath':str(output)})
+                await expert('open_document',{'filepath':str(output)})
             else:
                 created=await call('execute_model_code',{'code':PROGRAM,'mode':'create','output_path':str(output),'observe':True})
                 assert len([c for c in created.content if c.type=='image'])==3,created
-                assert created.structuredContent['data']['warnings']==[],created
+                assert about_the_part(created)==[],created
             context=await call('get_model_context',{})
             revision=context.structuredContent['data']['revision']
             args={'directory':str(output.parent/'observations'),'document_path':str(output),
-                  'expected_revision':revision,'width':850}
+                  'expected_revision':revision,'width':850,'return_images':'inline'}
             wrong=await session.call_tool('observe_model',{**args,'document_path':str(output.parent/'other.SLDPRT')})
-            assert wrong.isError and 'DOCUMENT_MISMATCH' in str(wrong.structuredContent)
+            assert wrong.isError and 'DOCUMENT_NOT_FOUND' in str(wrong.structuredContent)
             stale=await session.call_tool('observe_model',{**args,'expected_revision':'stale'})
             assert stale.isError and 'STALE_REVISION' in str(stale.structuredContent)
             sections=[{'component':name,'center':[x,20,0],'normal':[0,1,0],
@@ -85,7 +98,7 @@ async def acceptance(output, reuse=False):
             assert (await call('get_model_context',{})).structuredContent['data']['revision']==revision
             edited=await call('execute_model_code',{'mode':'edit','document_path':str(output),
                 'expected_revision':revision,'parameters':{'H':44},'observe':True})
-            assert edited.structuredContent['data']['warnings']==[],edited
+            assert about_the_part(edited)==[],edited
             assert len([c for c in edited.content if c.type=='image'])==3
             stale=await session.call_tool('observe_model',args)
             assert stale.isError and 'STALE_REVISION' in str(stale.structuredContent)
@@ -93,8 +106,8 @@ async def acceptance(output, reuse=False):
             returned=await call('execute_model_code',{'mode':'edit','document_path':str(output),
                 'expected_revision':context.structuredContent['data']['revision'],'parameters':{'H':40},'observe':False})
             assert returned.structuredContent['data']['native_feature_ids_preserved']
-            await call('close_document',{'save':False})
-            await call('open_document',{'filepath':str(output)})
+            await expert('close_document',{'save':False})
+            await expert('open_document',{'filepath':str(output)})
             context=await call('get_model_context',{})
             assert context.structuredContent['data']['parameters']['H']==40
             reopened=await call('observe_model',{**args,'expected_revision':context.structuredContent['data']['revision'],

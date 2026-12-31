@@ -36,7 +36,7 @@ def acceptance(path):
     edit(REPLACED+APPEND,['Witness','Sleeve','Pair'])
     edit(REPLACED,['Witness','Outer','Tool'])
     assert sw.save_document(str(path))['success']
-    sw.app.CloseDoc(sw._get_doc_title(doc));assert sw.open_document(str(path))['success']
+    sw.app.CloseDoc(str(path));assert sw.open_document(str(path))['success']
     edit(BASE+APPEND,['Witness','Sleeve','Pair'])
     before=path.read_bytes()
     broken=(BASE+APPEND).replace("model.mirror('Pair',[sleeve])","model.combine('Pair',[sleeve,'Witness'])")

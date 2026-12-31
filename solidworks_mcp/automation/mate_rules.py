@@ -20,12 +20,12 @@ from __future__ import annotations
 
 import math
 
-KINDS = ('coincident', 'concentric', 'parallel', 'perpendicular', 'distance', 'angle', 'lock', 'width')
+KINDS = ('coincident', 'concentric', 'parallel', 'perpendicular', 'distance', 'angle', 'lock', 'width', 'gear')
 NATIVE_TYPES = {'coincident': 0, 'concentric': 0, 'perpendicular': 2, 'parallel': 3, 'distance': 5, 'angle': 6,
-                'lock': 16, 'width': 11}                      # swMateType_e; concentric of axes is coincident
+                'lock': 16, 'width': 11, 'gear': 10}          # swMateType_e; concentric of axes is coincident
 INTERFACES = {0: 'ICoincidentMateFeatureData', 2: 'IPerpendicularMateFeatureData', 3: 'IParallelMateFeatureData',
               5: 'IDistanceMateFeatureData', 6: 'IAngleMateFeatureData', 16: 'ILockMateFeatureData',
-              11: 'IWidthMateFeatureData'}
+              11: 'IWidthMateFeatureData', 10: 'IGearMateFeatureData'}
 LIMITED = ('distance', 'angle')                               # kinds that take min and max (limit mates)
 ALIGNMENTS = {'aligned': 0, 'anti_aligned': 1, None: 2}       # swMateAlign_e; None: SolidWorks' closest
 ALIGNED_TYPES = (0, 3, 5, 6)                                  # the data that takes MateAlignment
@@ -105,6 +105,7 @@ def roles(kind, a, b):
         'perpendicular': ({'plane'}, {'axis'}, {'plane', 'axis'}),
         'distance': ({'plane'}, {'axis'}, {'plane', 'axis'}, {'point', 'plane'}),
         'angle': ({'plane'}, {'axis'}),
+        'gear': ({'axis'},),
     }[kind]
     if set(pair) not in [set(item) for item in allowed]:
         raise MateError('INVALID_MATE', f'{kind} does not take a {first} and a {second}: '
@@ -115,7 +116,13 @@ def roles(kind, a, b):
 def check_value(kind, value, roles_=None):
     """The value of a distance (mm; with a plane signed: positive puts b on the side the normal of a points to, of
     the plane for a plane and an axis) or an angle (degrees, 0 to 180 exclusive); None for the other kinds.
-    MateError INVALID_MATE otherwise."""
+    MateError INVALID_MATE otherwise. A gear takes its ratio: the turns of b in one turn of a."""
+    if kind == 'gear':
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or \
+                not 1e-4 <= value <= 1e4:
+            raise MateError('INVALID_MATE', 'gear takes ratio: the turns of b in one turn of a, a number above 0 (or the '
+                            'teeth of a and of b)')
+        return float(value)
     if kind not in ('distance', 'angle'):
         if value is not None:
             raise MateError('INVALID_MATE', f'{kind} takes no value')
@@ -171,7 +178,7 @@ def check_limits(kind, value, low=None, high=None):
 def check_align(kind, align):
     if align not in ALIGNMENTS:
         raise MateError('INVALID_MATE', "align is None (SolidWorks' closest), 'aligned' or 'anti_aligned'")
-    if align is not None and kind in ('perpendicular', 'lock', 'width'):
+    if align is not None and kind in ('perpendicular', 'lock', 'width', 'gear'):
         raise MateError('INVALID_MATE', f'{kind} takes no align')
     return align
 
@@ -275,8 +282,8 @@ def measure(kind, a, b, value=None):
         result['distance_mm'] = math.dist(a['origin'], b['origin'])
         result['measured'] = result['distance_mm']
         return result
-    if kind == 'lock':
-        return result
+    if kind in ('lock', 'gear'):
+        return result                   # a gear couples two turns: any placement meets it
     same = ka == kb
     cosine = _dot(da, db)
     if same:

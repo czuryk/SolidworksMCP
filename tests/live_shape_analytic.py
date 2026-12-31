@@ -4,13 +4,15 @@ The input is an engineering oracle, never input to the short-prompt benchmark.
 Run with a new disposable directory containing shape_a.py.
 """
 import asyncio
+import os
 import json
 import math
 import sys
 import time
 from pathlib import Path
-from mcp import ClientSession, StdioServerParameters
+from mcp import StdioServerParameters
 from mcp.client.stdio import stdio_client
+from stdio_session import ClientSession
 
 ROOT=Path(__file__).resolve().parents[1]
 OUT=Path(sys.argv[1]).resolve()
@@ -36,7 +38,8 @@ async def main():
             'Torso central taper, smooth ungrooved leg axis, upper ellipsoid foot; trim lips and segmentation excluded. H is character normalization, not fixture height.'}
     def save():
         (OUT/'analytic_verification.json').write_text(json.dumps(report,indent=2),encoding='utf-8')
-    params=StdioServerParameters(command=sys.executable,args=['-X','utf8',str(ROOT/'solidworks_mcp_server.py')],cwd=str(ROOT))
+    # The MCP client hands only PATH and the like on: SOLIDWORKS_MCP_AUTO_RESTART_ABOVE_GB=off never reached the server.
+    params=StdioServerParameters(command=sys.executable,args=['-X','utf8',str(ROOT/'solidworks_mcp_server.py')],cwd=str(ROOT),env=dict(os.environ))
     async with stdio_client(params) as (r,w):
         async with ClientSession(r,w) as client:
             await client.initialize()

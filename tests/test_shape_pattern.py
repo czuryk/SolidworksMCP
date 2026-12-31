@@ -41,7 +41,9 @@ class PatternTests(unittest.TestCase):
     def test_a_row_costs_one_spacing_dimension_and_a_circle_none(self):
         row = plan(ROW)[-1]
         self.assertEqual(row['variant'], 'row:4')
+        step = row['pattern'].pop('step')
         self.assertEqual(row['pattern'], {'mode': 'row', 'count': 4, 'spacing': 45 ** .5})
+        self.assertAlmostEqual(sum(v * v for v in step), 45)
         self.assertEqual(list(row['dimensions']), ['spacing'])
         self.assertIn('sqr(', row['dimensions']['spacing'])
         self.assertTrue(row['sketches'][0]['chord'])

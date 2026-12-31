@@ -20,7 +20,7 @@ freeze bar, modal dialog, typed module).
 
 ### PROGRAM_LIMIT with numerical component details
 
-The interpreter maximum is **512** nodes, including consumed inputs. The error
+The interpreter maximum is **1024** nodes, including consumed inputs. The error
 reports existing_components, attempted_components, max_components, component,
 component_kind and limit_kind. It does not claim to know the full source total
 after execution stops at the first excess. Read `model_api_lookup(topic="limits")`,
@@ -321,19 +321,36 @@ scoped watchdog only as recovery evidence, not as the normal dimensioning path.
 with an `operation_id`. Call `wait_operation(operation_id)` until it returns the
 original result. Do not retry and do not reconcile. Kiro (`kiro`) and Claude Code
 (`claude-code`) wait up to 600 s per call (1200 s when asked), so most builds and
-exports return in one call. Through the Claude desktop app bridge
-(`local-agent-mode-*`) a call waits at most 45 s: do not raise `wait_sec` or
-`execution_timeout_sec` there, the bridge cuts a call at 60 s ("Request timed out")
-whatever the progress and restarts the MCP server, so there long builds and exports
-are always collected with `wait_operation`.
+exports return in one call. In the Claude desktop app (`local-agent-mode-*`) a call
+waits 115 s, up to 170 s when asked. A version of the app before 19.39161 cut every call
+at 60 s and restarted the MCP server, so there it is 45 s.
 
-### `CAD_SESSION_BUSY` right after a script printed its last line
-The script is done but its operation is not: the server still reads the tree, its health
-and paints the kept colour rules (a minute or more with dozens of rules on a large part),
-while RUNNING answers show stage `execute_python` and may warn `NO_PROGRESS_OBSERVED`. →
-Keep calling `wait_operation` until it returns the result; the message of
-`CAD_SESSION_BUSY` names the operation in the way, how long it runs and since when it
-shows no progress.
+### "Request timed out" from the client
+→ The client gave up the call; the operation went on. `get_executor_status` names it
+(`journal`), `wait_operation` collects it while the same server process lives; after a restart of
+the server follow its `recovery`. The server remembers the time (`client.transport.gave_up`) and
+lets the calls of that client and version wait three quarters of it. After a change of the client's
+limit delete `client-limits.json`, which `client.transport.note` names, or set the wait with
+`SOLIDWORKS_MCP_APP_WAIT_SEC` (Claude desktop app only).
+
+### `QUEUED` instead of an answer
+Another operation runs, in this session, another one or another server process. The call
+keeps its place (`queue_position`, `running_now`) and runs by itself → collect it with
+`wait_operation(operation_id)`; do not send it again. `cancel_operation` withdraws it, and
+after 30 minutes without a wait it is withdrawn as `NOT_COLLECTED`. `CAD_SESSION_BUSY` comes
+only for a full queue, for a restart or a reconciliation during an operation, and when
+another process keeps SolidWorks longer than `SOLIDWORKS_MCP_QUEUE_WAIT_SEC` (3600).
+
+A script that has printed its last line may still run: the server reads the tree, its
+health and paints the kept colour rules (a minute or more with dozens of rules on a large
+part), while RUNNING answers show stage `execute_python` and may warn
+`NO_PROGRESS_OBSERVED`. → Keep calling `wait_operation` until it returns the result.
+
+### `SESSION_LEASED`
+A session holds SolidWorks for its work, perhaps this one: its own changing calls need the
+token too. → Pass `lease_token` (beside `name` of `expert_tools`), or wait for the end of the
+other lease with `session_lease(action="acquire", label=..., wait_sec=600)`. Reading needs no
+lease.
 
 ### A call runs for many minutes without progress (`stuck_suspected`)
 → The RUNNING answer has `solidworks.responding` (does the main window answer) and
@@ -354,8 +371,14 @@ session is quarantined. Save or close user documents, then `expert_tools` →
 `restart_solidworks` and `reconcile_session(operation_id)`. Read the current state
 before the next edit; the orphaned operation is never replayed.
 
+### `SYSTEM_MEMORY_LOW`
+→ Windows is short of memory and SolidWorks is not the largest holder: `held_by` names the
+program. For the MCP server itself run `expert_tools` → `server_memory(clear_caches=true)` or
+restart the client; a restart of SolidWorks frees nothing here.
+
 ### `SOLIDWORKS_MEMORY_HIGH` warning, or a "critically low on committed memory" dialog
-→ SolidWorks keeps memory from every rebuild of a long session. Run
+→ SolidWorks keeps memory over a long session: about 55 MB for every document opened in a window, about 90 MB
+for every created one, about 3 MB for an edit of a part that stays open (SW2026). Run
 `expert_tools` → `restart_solidworks(save_unsaved=true)`: it saves the open
 documents that have a file, restarts and opens them again (a document never saved
 needs `save_document` with a filepath first). Open documents hold memory as well
@@ -430,7 +453,9 @@ failed; `details.program_warnings` holds all of them.
 ### A failed call answers "Not executed again: this identical request already failed"
 → An edit that failed is answered from its request receipt when it is repeated
 unchanged. Change the program, or pass a new `idempotency_key` to run the same
-edit once more. A **create** that failed left no file and simply runs again.
+edit once more. A **create** that failed left no file and simply runs again, and so
+does a request that was refused before SolidWorks changed anything (`DOCUMENT_NAME_TAKEN`,
+`PART_DIRTY`, `REPLACE_REFUSED`): close or save what the refusal named and send it again.
 
 ### `NATIVE_REBUILD_STALE`, or `rebuild_mode: forced_twice` in an edit answer
 → SolidWorks answered a forced rebuild without regenerating the equation curves

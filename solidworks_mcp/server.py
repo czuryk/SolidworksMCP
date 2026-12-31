@@ -419,6 +419,7 @@ from mcp.types import Tool, TextContent, ImageContent, CallToolResult, JSONRPCMe
 # Local imports
 from .automation import SolidWorksAutomation
 from . import __version__
+from . import client_wait
 from .automation.jobs import JobManager
 from .automation.rebuild_dialogs import (suppress as suppress_rebuild_dialogs,
                                          restore as restore_rebuild_dialogs)
@@ -499,8 +500,8 @@ LONG_WAIT_SEC = min(MAX_WAIT_SEC, long_wait_default())
 # registered in Claude Code's own MCP config) holds a call up to MCP_TOOL_TIMEOUT or the per-server
 # "timeout" (default 1e8 ms) and aborts a silent stdio call after 30 min; progress notifications,
 # sent here every 10 s, reset that idle timer (checked in Claude Code 2.1.321). The desktop app's
-# MCP bridge (clientInfo local-agent-mode-<server>) cuts every call at 60 s whatever the progress
-# and restarts the server (measured): it keeps SYNC_WAIT_SEC. Kiro (clientInfo kiro, checked in the
+# MCP bridge (clientInfo local-agent-mode-<server>) has waits of its own by the version of the app:
+# client_wait. Kiro (clientInfo kiro, checked in the
 # kiro-agent extension of Kiro IDE 1.5.49, MCP client 0.66.123) calls every MCP tool with a request
 # timeout of 86 400 000 ms (24 h) and sends no progress token, so a whole build or export fits one
 # call. SOLIDWORKS_MCP_LONG_WAIT_CLIENTS adds names; SOLIDWORKS_MCP_LONG_WAIT=0 turns long waits
@@ -515,8 +516,6 @@ LONG_WAIT_CLIENT_FACTS = {
 LONG_WAIT_CLIENTS = DEFAULT_LONG_WAIT_CLIENTS | {
     name.strip().lower() for name in os.environ.get('SOLIDWORKS_MCP_LONG_WAIT_CLIENTS', '').split(',')
     if name.strip()}
-# Clients known to cut a call at about a minute, whatever the progress.
-SHORT_CALL_CLIENT_PREFIXES = ('local-agent-mode',)
 # Long operations publish their phase for RUNNING answers; resolved late for test patching.
 sw_automation._runtime.progress_sink = lambda stage: cad_executor.report_stage(stage)
 cad_executor.before_running = sw_automation._runtime.heartbeat
@@ -585,6 +584,62 @@ def _leased_failure(token):
     owner = _leased_by_other(token)
     return failure('SESSION_LEASED', f"SolidWorks is leased by {owner['label']!r} for {owner['expires_in_sec']} s "
                    'more: restart_solidworks waits for its release (or pass its lease_token)', owner=owner)
+
+
+def _lease_refusal(name, arguments, token):
+    """The refusal of a call that changes documents while another session holds the
+    lease, or None. A create went through during a lease of a parallel session and its answer said nothing of it."""
+    from .automation.lease_work import needs_lease, refusal_text
+    if not needs_lease(name, _is_effectively_mutating(name, arguments)):
+        return None
+    owner = _leased_by_other(token)
+    if owner is None:
+        return None
+    return failure('SESSION_LEASED', refusal_text(name, owner), owner=owner, tool=name, request_executed=False)
+
+
+LEASE_POLL_SEC = .5
+
+
+async def _wait_for_lease(arguments):
+    """session_lease(action='acquire', wait_sec=...) waits for the end of another lease and of the operation
+    that runs, outside the CAD queue; the client hears from it every HEARTBEAT_SEC."""
+    from .automation.lease_work import acquire_step, forget_opened
+    wanted = float(arguments.get('wait_sec') or 0)
+    limit = min(wanted, _wait_limit())
+    started, sent, last_sent, taken = time.monotonic(), 0, 0., None
+    while True:
+        finished, answer = await asyncio.to_thread(acquire_step, arguments, taken)
+        if answer.get('ok') and taken is None:
+            taken = {key: value for key, value in answer.items() if key != 'running_now'}
+            await asyncio.to_thread(forget_opened)
+        waited = time.monotonic() - started
+        if finished or waited >= limit:
+            break
+        if waited - last_sent >= HEARTBEAT_SEC:
+            sent, last_sent = sent + 1, waited
+            await _tell_waiting(sent, answer, waited)
+        await asyncio.sleep(min(LEASE_POLL_SEC, max(.01, limit - waited)))
+    answer = {**answer, 'waited_sec': round(waited, 1)}
+    if not answer.get('ok') and wanted > limit:
+        answer['repeat'] = (f'This client ends a call after about {limit:g} s: call session_lease again with the same '
+                            'arguments to go on waiting')
+    return sw_automation.lease_answer(answer)
+
+
+async def _tell_waiting(sent, answer, waited):
+    """A progress notification of a waiting acquire; without a request context (a direct call) nothing."""
+    try:
+        context = server.request_context
+        token = getattr(context.meta, 'progressToken', None) if context.meta else None
+        if token is not None:
+            owner = answer.get('owner') or {}
+            await context.session.send_progress_notification(token, sent, None, message=json.dumps(
+                {'stage': 'waiting_for_the_lease' if not answer.get('ok') else 'waiting_for_the_operation',
+                 'owner': owner.get('label'), 'expires_in_sec': owner.get('expires_in_sec'),
+                 'waited_sec': round(waited, 1)}))
+    except Exception:
+        return
 
 
 def _stuck_signs(min_stuck_sec, samples=2):
@@ -684,7 +739,8 @@ DEFAULT_IMAGE_MODE = 'thumbnails'
 THUMBNAIL_PX = 256
 INLINE_PX = 1400
 IMAGE_TOOLS = {'execute_model_code', 'observe_model', 'compare_reference', 'compare_mesh', 'section_reference',
-               'probe_reference', 'probe_model', 'measure_reference', 'take_screenshot', 'section_screenshot'}
+               'probe_reference', 'probe_model', 'measure_reference', 'take_screenshot', 'section_screenshot',
+               'drive_mate', 'solve_camera', 'overlay_model', 'blueprint'}
 # No "default" key on purpose: a client that fills declared defaults in would override SOLIDWORKS_MCP_RETURN_IMAGES.
 RETURN_IMAGES = {"type": "string", "enum": list(IMAGE_MODES),
                  "description": "thumbnails 256 px (default), inline full size, or paths"}
@@ -706,7 +762,9 @@ PYTHON_CHECKPOINT = {"type": "boolean", "default": False,
 # closes the document of that path without activating it.
 # Tools that make, open or restart documents name no existing target: they take no document_path.
 DOCUMENT_TARGETLESS_TOOLS = {"open_document", "create_new_part", "create_new_assembly", "import_file",
-                             "restart_solidworks", "recover_environment", "restore_checkpoint"}
+                             "restart_solidworks", "recover_environment", "restore_checkpoint",
+                             # They name their documents themselves, several of them.
+                             "set_part_color", "export_print_set"}
 # Read-only document tools that take document_path from the server too (they are not in MUTATING_TOOLS).
 SERVER_TARGETED_READS = {"get_document_info"}
 # A receipt of close_document would read the closed document again (and so open it): no idempotency_key.
@@ -1741,7 +1799,7 @@ def _all_tools() -> list[Tool]:
              inputSchema={"type":"object", "properties":{
                  "operation_id":{"type":"string", "minLength":1},
                  "wait_sec":{"type":"number", "minimum":0, "maximum":MAX_WAIT_SEC,
-                             "description":f"Seconds this call waits: at most {SYNC_WAIT_SEC:g} for most clients, up to {MAX_WAIT_SEC:g} (default {LONG_WAIT_SEC:g}) for clients known to hold long calls (get_executor_status: client). Call again while RUNNING"}},
+                             "description":f"Seconds this call waits: at most {SYNC_WAIT_SEC:g} for an unknown client, {client_wait.APP_MOST_SEC:g} (default {client_wait.APP_WAIT_SEC:g}) in the Claude desktop app, {MAX_WAIT_SEC:g} (default {LONG_WAIT_SEC:g}) in Claude Code (get_executor_status: client). Call again while RUNNING"}},
                  "required":["operation_id"], "additionalProperties":False}),
         Tool(name="get_session_report", description="COM-free counters of this MCP session from its local call trace: calls and seconds by tool, mutations and how many answered RUNNING, recovery calls, errors by code, answer and input sizes, slowest operations. Program text is never stored. Use it to review a modeling run.",
              inputSchema={"type":"object", "properties":{}, "additionalProperties":False}),
@@ -1790,7 +1848,8 @@ def _expert_tool():
             'action':{'type':'string','enum':['list','describe','call'],'default':'list'},
             'query':{'type':'string','description':'Case-insensitive literal substring of the tool name or description. Use one keyword or a tool name.'},'name':{'type':'string'},
             'brief':{'type':'boolean','description':'describe: argument names and types only'},
-            'arguments':{'type':'object','additionalProperties':True}},'additionalProperties':False})
+            'arguments':{'type':'object','additionalProperties':True},
+            'lease_token':{'type':'string','description':'call: the token of session_lease while a lease holds'}},'additionalProperties':False})
 
 
 @server.list_tools()
@@ -1835,16 +1894,22 @@ def _inline_images():
 
 
 EXPERT_CATEGORIES = {
-    'export': {'export_file', 'export_bundle', 'save_document', 'render_sketch_svg', 'export_sketch_geometry'},
-    'appearance': {'set_body_color', 'set_face_colors', 'set_body_transparency', 'show_body', 'hide_body',
+    'export': {'export_file', 'export_bundle', 'save_document', 'render_sketch_svg', 'export_sketch_geometry',
+               'export_print_set', 'pack_and_go'},
+    'appearance': {'set_part_color', 'set_body_color', 'set_face_colors', 'set_body_transparency', 'show_body',
+                   'hide_body',
                    'apply_colour_rules', 'list_colour_rules', 'clear_colour_rules'},
     'session': {'restart_solidworks', 'get_session_report', 'get_session_metrics', 'recover_environment',
                 'get_environment_status', 'connect_solidworks', 'get_capabilities', 'list_jobs', 'get_job_result',
-                'get_solidworks_info', 'set_units', 'server_memory', 'session_lease'},
+                'get_solidworks_info', 'set_units', 'server_memory', 'session_lease', 'cancel_operation'},
     'document': {'open_document', 'close_document', 'create_new_part', 'create_new_assembly', 'save_document',
                  'import_file',
                  'get_document_info', 'list_open_documents', 'list_external_references',
-                 'break_external_references', 'split_part_to_assembly'},
+                 'break_external_references', 'split_part_to_assembly', 'rebuild_references', 'history'},
+    'mechanism': {'drive_mate', 'route_hose'},
+    'photo': {'solve_camera', 'overlay_model', 'photo_to_model', 'blueprint'},
+    'mesh': {'mesh_geometry', 'bind_mesh'},
+    'print': {'print_check', 'export_print_set', 'identify_print'},
     'raw_api': {'execute_python', 'execute_python_async', 'register_helpers', 'reset_namespace'},
     'measure': {'body_volume', 'check_clearance', 'probe_section', 'list_bodies', 'list_features', 'probe_ray',
                 'probe_rays', 'compare_body_silhouette_to_image', 'compare_sketches', 'compare_sketch_to_reference',
@@ -2038,12 +2103,19 @@ def _is_com_free(name: str, arguments: dict) -> bool:
         # source 'draft' and no code are native rays on document_path).
         arguments = arguments or {}
         return arguments.get('source', 'native') == 'draft' and not (
-            arguments.get('mode') == 'rays' and arguments.get('code') is None)
+            arguments.get('mode') == 'rays' and arguments.get('code') is None and arguments.get('code_path') is None)
+    if name == 'print_check':
+        arguments = arguments or {}
+        return arguments.get('source') == 'draft' or any(arguments.get(key) is not None for key in ('code', 'code_path', 'mesh_path'))
     if name == 'present_model':
         # stop only flags the running turn, which holds the STA until it sees the flag.
         return (arguments or {}).get('action') == 'stop'
     return (name in {'model_api_lookup', 'measure_reference', 'get_session_metrics', 'register_helpers',
-                     'reset_namespace', 'session_lease', 'server_memory'} or
+                     'reset_namespace', 'server_memory', 'cancel_operation', 'history', 'route_hose', 'solve_camera',
+                     'overlay_model', 'photo_to_model', 'blueprint', 'mesh_geometry', 'identify_print'} or
+            # Only the release that closes documents needs SolidWorks.
+            (name == 'session_lease' and not ((arguments or {}).get('action') == 'release' and
+                                              (arguments or {}).get('close_opened'))) or
             (name == 'execute_model_code' and not _is_effectively_mutating(name, arguments)))
 
 
@@ -2880,12 +2952,11 @@ def _client_name():
 def _long_waits():
     """Whether the current client keeps a tool call open for minutes.
 
-    Measured on the Claude desktop app: its MCP bridge (local-agent-mode-*) ends a call held past
-    about 60 s with 'Request timed out', progress or not, and restarts the MCP server, orphaning
-    the running CAD operation. Claude Code as the direct MCP client (claude-code) holds calls for
-    hours and resets its 30-minute idle timer on every progress notification. Long waits are for
-    the clients in LONG_WAIT_CLIENTS, or for every client with SOLIDWORKS_MCP_LONG_WAIT=1;
-    SOLIDWORKS_MCP_LONG_WAIT=0 turns them off.
+    Claude Code as the direct MCP client (claude-code) holds calls for hours and resets its
+    30-minute idle timer on every progress notification. Long waits are for the clients in
+    LONG_WAIT_CLIENTS, or for every client with SOLIDWORKS_MCP_LONG_WAIT=1;
+    SOLIDWORKS_MCP_LONG_WAIT=0 turns them off. The Claude desktop app waits by its version
+    (client_wait.app_waits): under two minutes, and 45 s in a version that cut calls at 60 s.
     """
     switch = os.environ.get('SOLIDWORKS_MCP_LONG_WAIT')
     if switch == '0':
@@ -2893,41 +2964,71 @@ def _long_waits():
     return switch == '1' or _client_name() in LONG_WAIT_CLIENTS
 
 
+def _client_key():
+    info = _client_info()
+    return client_wait.client_key(info.get('name'), info.get('version'))
+
+
+def _client_waits():
+    """(seconds a call of the current client waits when it does not say, the most it may ask for)."""
+    if _long_waits():
+        waits = LONG_WAIT_SEC, MAX_WAIT_SEC
+    elif client_wait.is_app(_client_name()) and os.environ.get('SOLIDWORKS_MCP_LONG_WAIT') != '0':
+        waits = tuple(min(MAX_WAIT_SEC, value) for value in client_wait.app_waits(SYNC_WAIT_SEC))
+    else:
+        waits = SYNC_WAIT_SEC, SYNC_WAIT_SEC
+    return client_wait.within(_client_key(), waits)
+
+
 def _client_transport():
     """What the current client allows for one call and how to get longer waits."""
     name = _client_name()
+    gave_up = client_wait.gave_up(_client_key())
+    if gave_up:
+        return {'call_limit_sec': gave_up['after_sec'], 'gave_up': gave_up,
+                'note': ('this client gave up a call after %g s ("Request timed out"), so its calls wait at most %g s; '
+                         'after a change of its limit delete %s' % (gave_up['after_sec'], _wait_limit(),
+                                                                    client_wait.limits_file()))}
     if _long_waits():
         facts = LONG_WAIT_CLIENT_FACTS.get(name, {'call_limit': 'minutes', 'progress_extends_idle_timeout': True})
         return {**facts, 'note': 'long operations are collected in one call (default wait %g s)' % _default_wait()}
-    if name.startswith(SHORT_CALL_CLIENT_PREFIXES):
-        return {'call_limit_sec': 60, 'progress_extends_call': False,
+    if client_wait.is_app(name):
+        version, holds = client_wait.app_version(), _wait_limit() > SYNC_WAIT_SEC
+        return {'app_version': client_wait.version_text(version),
+                **({'call_limit': 'minutes', 'progress_extends_idle_timeout': True} if holds else
+                   {'call_limit_sec': 60, 'progress_extends_call': False}),
                 # Measured 30.11.2026 (6.42.0rc2): probe_model(zone=...) arrived without zone, plane {origin, normal}
                 # arrived with offset_mm 0, every call with tolerance_mm 0.1.
                 'arguments': ('the bridge drops undeclared top-level arguments before they reach the server (no '
                               'INVALID_ARGUMENT: check names against the schema) and fills in declared defaults, '
                               'nested ones too'),
-                'note': ('the Claude desktop app MCP bridge cuts every call at 60 s, so long operations are collected '
-                         'with several wait_operation calls. Registering this server in Claude Code itself '
-                         '(user scope in ~/.claude.json, or "claude mcp add") makes the client claude-code, which '
-                         'waits for a whole build or export in one call; remove the desktop-app entry to avoid two '
-                         'servers.')}
+                'note': (('this version of the Claude desktop app holds a call for minutes: a call waits %g s, up to '
+                          '%g s when it asks, and wait_operation collects a longer operation. '
+                          % (_default_wait(), _wait_limit())
+                          if holds else
+                          'the MCP bridge of the Claude desktop app cut every call at 60 s before version 19.39161, so '
+                          'a call waits at most %g s and wait_operation collects a longer operation. ' % _wait_limit())
+                         + 'Registering this server in Claude Code itself (user scope in ~/.claude.json, or "claude '
+                           'mcp add") makes the client claude-code, which waits for a whole build or export in one '
+                           'call; remove the desktop-app entry to avoid two servers.')}
     return {'call_limit_sec': None, 'note': 'unknown client: calls wait at most %g s; set '
                                             'SOLIDWORKS_MCP_LONG_WAIT_CLIENTS after checking its timeout' % SYNC_WAIT_SEC}
 
 
 def _wait_limit():
-    """The longest wait this client may get: MAX_WAIT_SEC for long-wait clients, else SYNC_WAIT_SEC."""
-    return MAX_WAIT_SEC if _long_waits() else SYNC_WAIT_SEC
+    """The longest wait this client may get: MAX_WAIT_SEC for long-wait clients, under three minutes in the Claude
+    desktop app, else SYNC_WAIT_SEC."""
+    return _client_waits()[1]
 
 
 def _default_wait():
     """How long a call waits when it does not say: minutes for clients that keep calls open.
 
     Every RUNNING answer costs the caller a round trip and context; a client that holds a call
-    open for minutes collects a long export in one call. Other clients keep
-    SOLIDWORKS_MCP_SYNC_WAIT_SEC, below their request limit.
+    open for minutes collects a long export in one call. The Claude desktop app waits under two
+    minutes, an unknown client SOLIDWORKS_MCP_SYNC_WAIT_SEC, below the usual request limit.
     """
-    return LONG_WAIT_SEC if _long_waits() else SYNC_WAIT_SEC
+    return _client_waits()[0]
 
 
 def _sync_wait(requested):
@@ -2976,6 +3077,9 @@ def _cached_context(arguments):
     if not active or stored is None:
         return None
     op = cad_executor.find(active.get('operation_id'))
+    if op is not None and op.response.done():
+        # It has answered already and only leaves the STA: nobody waits, and the context may have changed with it.
+        return None
     # Exports and observations write files or images, never the part itself.
     mutating = bool(op is not None and op.name not in {'export_model', 'observe_model'}
                     and _is_effectively_mutating(op.name, op.arguments))
@@ -3078,7 +3182,7 @@ async def _wait_operation(operation_id, wait_sec):
     wait_sec = float(_default_wait() if wait_sec is None else wait_sec)
     if not 0 <= wait_sec <= MAX_WAIT_SEC:
         raise ValueError(f'wait_sec must be in [0, {MAX_WAIT_SEC:g}]')
-    # A client that cuts calls at about a minute restarts the server when it does: never wait longer.
+    # A client that cuts a call may restart the server when it does: never wait longer than it holds one.
     wait_sec = min(wait_sec, _wait_limit())
     op = cad_executor.find(operation_id)
     if op is not None:
@@ -3112,13 +3216,36 @@ async def _wait_operation(operation_id, wait_sec):
     if state == 'RUNNING':
         return 'wait_operation', failure('OUTCOME_UNKNOWN', 'The MCP process that owned this operation exited before it returned',
                                          cause='MCP_OWNER_PROCESS_EXITED', **known)
-    finished = bool((record.get('result_summary') or {}).get('success')) and state in {'COMPLETED', 'RECONCILED'}
+    finished = (bool((record.get('result_summary') or {}).get('success')) and
+                state in {'COMPLETED', 'RECONCILED', 'CANCELLED'})
     return 'wait_operation', {'success': finished, 'error_code': 0 if finished else -1,
         'error_name': 'swSuccess' if finished else (
             (record.get('result_summary') or {}).get('error_name') or
             ('OPERATION_RESULT_UNAVAILABLE' if state in {'COMPLETED', 'RECONCILED'} else str(state))),
         'message': 'The operation ended in an earlier MCP process; only its journal summary remains',
         'data': known}
+
+
+def _cancel_operation(arguments):
+    """Ask the running operation (or a queued one) to stop between two native calls. COM-free."""
+    operation_id = arguments.get('operation_id')
+    if operation_id is not None and (not isinstance(operation_id, str) or not operation_id):
+        raise ValueError('operation_id is the id of a RUNNING answer')
+    answer = cad_executor.cancel(operation_id)
+    if answer is None:
+        return failure('OPERATION_NOT_FOUND', 'No running operation in this MCP process' if operation_id is None else
+                       'No such operation in this MCP process', operation_id=operation_id)
+    if answer.get('cancel_requested'):
+        message = ('Asked to stop: checks, builds, motion sweeps, exports and scripts that call progress() stop '
+                   'before their next native call; the native call that runs now ends first. Collect the answer with '
+                   'wait_operation')
+        answer['next'] = 'wait_operation'
+    elif answer.get('finished'):
+        message = f"The operation had already ended ({answer['status']}): collect it with wait_operation"
+        answer['next'] = 'wait_operation'
+    else:
+        message = 'The queued operation was withdrawn; nothing reached SolidWorks'
+    return {'success': True, 'message': message, 'error_code': 0, 'error_name': 'swSuccess', 'data': answer}
 
 
 def _schema_types(spec):
@@ -3145,6 +3272,22 @@ def _legacy_shapes(name, arguments):
             if arguments['views'] is None:
                 del arguments['views']
             arguments['cameras'] = list(arguments.get('cameras') or []) + cameras
+    if name == 'observe_model':
+        # The short shapes of the picture options.
+        for key in ('hide', 'opaque', 'highlight', 'components', 'bodies'):
+            if isinstance(arguments.get(key), str) and not arguments[key].lstrip().startswith('['):
+                arguments[key] = [arguments[key]]
+        if isinstance(arguments.get('pose'), str) and not arguments['pose'].lstrip().startswith('{'):
+            arguments['pose'] = {'name': arguments['pose']}
+        if isinstance(arguments.get('section'), str) and arguments['section'].upper() in ('X', 'Y', 'Z'):
+            arguments['section'] = {'axis': arguments['section'].upper()}
+        labels = arguments.get('labels')
+        if labels is True or labels in ('all', '*'):
+            arguments['labels'] = {'*': ''}
+        elif isinstance(labels, list) and all(isinstance(item, str) for item in labels):
+            arguments['labels'] = {item: '' for item in labels}
+        elif labels is False:
+            del arguments['labels']
     if name == 'inspect_model' and arguments.get('printability') is True:
         arguments['printability'] = {}
     if name == 'inspect_model' and arguments.get('printability') is False:
@@ -3157,6 +3300,12 @@ def _legacy_shapes(name, arguments):
         arguments['accept_warnings'] = [{'warning_id': item} if isinstance(item, str) else item
                                         for item in arguments['accept_warnings']]
     if name == 'compare_mesh':
+        if isinstance(arguments.get('reference_mesh'), (list, dict)):
+            # reference_mesh=[paths] or {component: path} is reference_meshes.
+            arguments.setdefault('reference_meshes', arguments.pop('reference_mesh'))
+        if isinstance(arguments.get('reference_meshes'), (list, dict)):
+            from .reference_set import as_items
+            arguments['reference_meshes'] = as_items(arguments['reference_meshes'])
         for key in ('include', 'exclude', 'accept'):
             if isinstance(arguments.get(key), list):
                 arguments[key] = [{'bbox': item} if isinstance(item, list) else item for item in arguments[key]]
@@ -3217,7 +3366,10 @@ async def _mcp_call_tool(name: str, arguments: dict):
     notes_token = ARGUMENT_NOTES.set(None)
     try:
         tool = _full_tool(name) or await server._get_cached_tool_definition(name)
-        arguments = arguments or {}
+        arguments = dict(arguments or {})
+        # Every tool takes the token of the lease, also where its schema does not repeat it.
+        lease_token = (arguments.pop('lease_token') if 'lease_token' in arguments and tool is not None and
+                       'lease_token' not in ((tool.inputSchema or {}).get('properties') or {}) else None)
         if tool is not None:
             # Loose legacy schemas accept any key and their handlers read only the ones they know:
             # an unknown key is refused here for every tool, before it can be dropped silently.
@@ -3229,11 +3381,14 @@ async def _mcp_call_tool(name: str, arguments: dict):
             try:
                 jsonschema.validate(instance=arguments, schema=tool.inputSchema)
             except jsonschema.ValidationError as exc:
+                from .program_limits import schema_problem
                 where = '.'.join(str(p) for p in exc.absolute_path) or '(arguments)'
                 return _executor_content(name, failure(
-                    'INVALID_ARGUMENT', f'Input validation error at {where}: {exc.message}',
+                    'INVALID_ARGUMENT', f'Input validation error at {where}: {schema_problem(exc)}',
                     parameter=where, **({'coerced_from_text': coerced} if coerced else {}),
                     hint='expert_tools(action="describe", name=...) or the tool schema shows the expected shape'))
+        if isinstance(lease_token, str) and lease_token:
+            arguments['lease_token'] = lease_token
         return await call_tool(name, arguments)
     finally:
         ARGUMENT_NOTES.reset(notes_token)
@@ -3266,25 +3421,48 @@ async def call_tool(name: str, arguments: dict):
     return rendered
 
 
+def _dispatch_com_free(name, arguments):
+    """A tool that needs no SolidWorks. An exception no handler expected is answered as that of a CAD call (E4)."""
+    try:
+        return dispatch_new_tool(sw_automation, name, arguments)
+    except (ValueError, SessionBusy, RequestConflict):
+        raise                                   # worded by _dispatch_tool
+    except Exception as exc:
+        logger.error('Tool error: %s\n%s', exc, traceback.format_exc())
+        return sw_automation._error(
+            'INTERNAL_ERROR', f'Unhandled tool error ({type(exc).__name__}): {exc}',
+            details={'exception_type': type(exc).__name__, 'log_file': str(LOG_FILE)})
+
+
 async def _dispatch_tool(name: str, arguments: dict):
     """Keep transport and COM-free analysis responsive while the STA is busy."""
     arguments = dict(arguments or {})
     timeout = arguments.pop('execution_timeout_sec', None)
     # How the views travel shapes the answer only: never part of the request identity or the handler arguments.
     images = arguments.pop('return_images', None)
+    # The token of the session lease belongs to the caller, not to the request.
+    lease_token = arguments.pop('lease_token', None) if name != 'restart_solidworks' else None
     try:
         if name == 'expert_tools':
             try:
+                nested = arguments.get('arguments')
+                if isinstance(nested, dict) and 'lease_token' in nested and arguments.get('name') != 'restart_solidworks':
+                    nested = dict(nested)
+                    lease_token = nested.pop('lease_token') or lease_token
+                    arguments['arguments'] = nested
                 resolved = _resolve_expert(arguments)
             except Exception as exc:
                 # A schema error names the argument instead of printing the whole schema.
                 where = '.'.join(str(part) for part in getattr(exc, 'absolute_path', None) or [])
-                text = getattr(exc, 'message', None) or str(exc)
+                from .program_limits import schema_problem
+                text = schema_problem(exc) if hasattr(exc, 'validator') else getattr(exc, 'message', None) or str(exc)
                 return _executor_content(name,failure('INVALID_ARGUMENT', f'{where}: {text}' if where else text,
                     **({'hint': 'expert_tools(action="describe", name=...) shows the expected arguments'}
                        if hasattr(exc, 'absolute_path') else {}),
                     **(getattr(exc, 'details', None) or {})))
             if isinstance(resolved,tuple):
+                if lease_token and 'lease_token' not in resolved[1]:
+                    resolved = (resolved[0], {**resolved[1], 'lease_token': lease_token})
                 return await _dispatch_tool(*resolved)
             return _executor_content(name,resolved)
         if name == 'image_to_sketch':
@@ -3340,6 +3518,8 @@ async def _dispatch_tool(name: str, arguments: dict):
             # The views of a finished operation travel as its own call asked (return_images).
             return await asyncio.to_thread(_executor_content, rendered_as, result,
                                            getattr(original, 'image_mode', None) or None)
+        elif name == 'cancel_operation':
+            result = _cancel_operation(arguments)
         elif name in {'list_jobs', 'get_job_result'}:
             if name == 'list_jobs':
                 data = {'jobs': cad_executor.list_jobs()}
@@ -3369,23 +3549,30 @@ async def _dispatch_tool(name: str, arguments: dict):
             receipt = await asyncio.to_thread(RequestJournal().get, key)
             result = {'success': True, 'message': 'Durable request receipt; no CAD execution',
                       'error_code': 0, 'error_name': 'swSuccess', 'data': {'receipt': receipt}}
+        elif name == 'session_lease' and arguments.get('action') == 'acquire' and arguments.get('wait_sec'):
+            result = await _wait_for_lease(arguments)
         elif _is_com_free(name, arguments):
-            result = await asyncio.to_thread(dispatch_new_tool, sw_automation, name, arguments)
-        elif name == 'get_model_context' and _cached_context(arguments) is not None:
-            result = _cached_context(arguments)
+            result = await asyncio.to_thread(_dispatch_com_free, name, arguments)
+        elif name == 'get_model_context' and (cached := _cached_context(arguments)) is not None:
+            # Asked once: the operation may end between two looks (28.12.2026: RESULT_SERIALIZATION_ERROR of no answer).
+            result = cached
         elif name == 'image_to_sketch' and not _is_effectively_mutating(name, arguments):
             result = await asyncio.to_thread(_dispatch_offline_worker, sw_automation, name, arguments)
         else:
             request_spec(name, arguments)  # Validate durable identity before queuing.
             wait_sec = _sync_wait(timeout)
-            if name == 'execute_python_async':
+            leased = _lease_refusal(name, arguments, lease_token) if name != 'restart_solidworks' else None
+            held = {'lease_token': lease_token} if lease_token else {}
+            if leased is not None:
+                result = leased
+            elif name == 'execute_python_async':
                 code = arguments.get('code')
                 if not code:
                     raise ValueError('code is required')
                 # The budget feeds the UI watchdog; it does not cancel the job.
                 runtime_hint = min(1800., float((arguments.get('budget') or {}).get('max_elapsed_sec', 1800)))
                 op = cad_executor.submit(name, arguments,
-                    lambda: _execute_cad_request('execute_python', arguments), runtime_hint, detached=True)
+                    lambda: _execute_cad_request('execute_python', arguments, **held), runtime_hint, detached=True)
                 result = {'success': True, 'message': 'Queued on the shared STA owner; collect with wait_operation',
                           'error_code': 0, 'error_name': 'swSuccess',
                           'data': {'job_id': op.id, 'operation_id': op.id, 'status': 'QUEUED',
@@ -3432,7 +3619,7 @@ async def _dispatch_tool(name: str, arguments: dict):
                 result = await _await_operation(op, wait_sec)
             else:
                 op = cad_executor.submit(name, arguments,
-                                         lambda: _execute_cad_request(name, arguments))
+                                         lambda: _execute_cad_request(name, arguments, **held))
                 op.image_mode = images or ''
                 result = await _await_operation(op, wait_sec)
         if isinstance(result, dict) and result.get('error_name') == 'SESSION_QUARANTINED':
@@ -3523,13 +3710,15 @@ def _solidworks_state():
     if app is None:
         return None
     try:
-        from .automation.com_utils import com_get
+        from .automation.com_utils import app_scope, com_get
         from .automation.session_identity import solidworks_processes
         pids = sorted(int(item['pid']) for item in solidworks_processes())
         names = []
-        for doc in list(com_get(app, 'GetDocuments', default=None) or [])[:FOREIGN_DOCUMENTS_LIMIT]:
-            path = str(com_get(doc, 'GetPathName', default='') or '')
-            names.append(path or 'unsaved: ' + str(com_get(doc, 'GetTitle', default='') or ''))
+        # Read before and after every call: one by one the paths of 25 documents took 2.2 s each time (30.12.2026).
+        with app_scope(app):
+            for doc in list(com_get(app, 'GetDocuments', default=None) or [])[:FOREIGN_DOCUMENTS_LIMIT]:
+                path = str(com_get(doc, 'GetPathName', default='') or '')
+                names.append(path or 'unsaved: ' + str(com_get(doc, 'GetTitle', default='') or ''))
         stamps = {}
         for path in names:
             if not path.startswith('unsaved: '):
@@ -3568,7 +3757,7 @@ def foreign_activity(before, now):
     return found
 
 
-def _execute_cad_request(name, arguments):
+def _execute_cad_request(name, arguments, lease_token=None):
     native_args = dict(arguments)
     native_args.pop('idempotency_key', None)
     sw_automation._target_activated = None
@@ -3577,26 +3766,58 @@ def _execute_cad_request(name, arguments):
     # keyed mutations) runs before _call_tool_direct: what it closes is reported with this answer.
     _take_closed_dialogs()
     _note_open_documents()
+    # What this call opens belongs to the lease its token names.
+    from .automation.session_owner import live_owner
+    sw_automation._lease_token = lease_token
+    under_lease = live_owner() is not None
     # H-25: changes made in SolidWorks by someone else since the last call of this server.
-    foreign = foreign_activity(_LAST_SEEN['state'], _solidworks_state()) if _LAST_SEEN['state'] else None
+    now = _solidworks_state() if _LAST_SEEN['state'] or under_lease else None
+    foreign = foreign_activity(_LAST_SEEN['state'], now) if _LAST_SEEN['state'] else None
     result = execute_request(sw_automation, name, arguments,
                              lambda: _call_tool_direct(name, native_args))
     running = isinstance(result, dict) and isinstance(result.get('data'), dict) and \
         result['data'].get('status') == 'RUNNING'
     # A call still running changes SolidWorks on its own: the next call compares nothing.
     _LAST_SEEN['state'] = None if running else _solidworks_state()
+    if under_lease and now and _LAST_SEEN['state']:
+        from .automation.lease_work import note_opened
+        note_opened(now['documents'], _LAST_SEEN['state']['documents'], name, lease_token)
     if foreign and isinstance(result, dict) and isinstance(result.get('data'), dict):
         result['data']['foreign_activity'] = foreign
     activated = getattr(sw_automation, '_target_activated', None)
     if activated is not None and isinstance(result, dict) and isinstance(result.get('data'), dict):
         # Tools addressed by document_path report whether they switched the active document.
         result['data']['activated'] = activated
+    _note_other_documents(name, arguments, result)
     if _restores_active_after_mutation(name, arguments, result):
         # An edit or revert of another part by document_path gives the document the
         # call found active back (after the receipt has read the edited part), so the next call without
         # document_path works on what the user had active (PREV-05: the next script ran on the edited wheel).
         _restore_previous_active(result)
     return _attach_closed_dialogs(result)
+
+
+def _note_other_documents(name, arguments, result):
+    """An assembly the call saved by itself because only its parts were rebuilt (auto_saved), and the
+    open assemblies that use the part an edit changed, each with its revision now (affected_assemblies)."""
+    data = result.get('data') if isinstance(result, dict) else None
+    if not isinstance(data, dict) or data.get('native_outcome_unknown'):
+        return
+    from .automation.document_refresh import affected_assemblies, take_note
+    for key, value in take_note(sw_automation).items():
+        data.setdefault(key, value)
+    changed = (data.get('document') if name == 'execute_model_code' and result.get('success') and
+               data.get('status') in {'NATIVE_GEOMETRY_UPDATED', 'NATIVE_GEOMETRY_REVERTED', 'NATIVE_GEOMETRY_CREATED'}
+               else None)
+    if isinstance(changed, str) and changed.lower().endswith('.sldprt') and getattr(sw_automation, '_sw_app', None):
+        try:
+            from .automation.com_utils import app_scope
+            with app_scope(sw_automation._sw_app):
+                found = affected_assemblies(sw_automation, changed)
+        except Exception:
+            return
+        if found:
+            data['affected_assemblies'] = found
 
 
 def _note_open_documents():
@@ -3610,8 +3831,10 @@ def _note_open_documents():
     if app is None:
         return
     try:
+        from .automation.com_utils import app_scope
         from .automation.session_identity import note_documents
-        note_documents(app)
+        with app_scope(app):
+            note_documents(app)
     except Exception:
         pass
 
@@ -4530,9 +4753,13 @@ def _tree_state():
             bodies, sheets, assembly = {}, {}, None
             kind = int(com_get(doc, 'GetType', default=0) or 0)
             if kind == 1:
-                bodies = _body_facts(sw_automation._get_solid_bodies(doc) or [])
+                # Bodies in their typed interface: wrapped one by one 401 of them took 2.2 s, twice a script.
+                from .automation.com_lists import SHEET, solid_bodies
+                found = solid_bodies(doc)
+                bodies = _body_facts(found if found is not None else sw_automation._get_solid_bodies(doc) or [])
                 try:
-                    sheets = _body_facts(sw_automation._get_sheet_bodies(doc) or [])
+                    found = solid_bodies(doc, SHEET)
+                    sheets = _body_facts(found if found is not None else sw_automation._get_sheet_bodies(doc) or [])
                 except Exception as exc:
                     if is_rpc_disconnect(exc):
                         raise
@@ -5377,6 +5604,11 @@ def _execute_python_fixed(code: str = None, ui_guard=None, checkpoint=False, scr
             revision = _script_revision()
             timed('revision', mark)
         memory = _memory_brief()
+        from .automation.script_tips import tips
+        better = tips(source)
+        if better:
+            message_parts.append('=== Tip ===\n' + '\n'.join(f"{tip['call']} (line {tip['line']}): {tip['use']}"
+                                                            for tip in better))
         timings['total'] = round((time.perf_counter() - started_at) * 1000)
         if memory and memory.get('warning'):
             message_parts.append(f"=== Memory ===\nSolidWorks holds {memory['solidworks_private_gb']} GB "
@@ -5424,6 +5656,7 @@ def _execute_python_fixed(code: str = None, ui_guard=None, checkpoint=False, scr
                      **({"post": sorted(post_steps)} if post is not None else {}),
                      **({"document": document_info} if document_info else {}),
                      **({"revision": revision} if revision else {}),
+                     **({"tips": better} if better else {}),
                      "timings_ms": timings}
         }, checkpoint_record)
 
@@ -5441,6 +5674,10 @@ def _execute_python_fixed(code: str = None, ui_guard=None, checkpoint=False, scr
                                    watchdog_result, location=location)
         if script_info:
             failed.setdefault('data', {})['script'] = script_info
+        from .automation.script_tips import tips
+        better = tips(source)
+        if better:
+            failed.setdefault('data', {})['tips'] = better
         _post_after_failure(failed, e, stage, post_steps, tree_before)
         return _with_checkpoint(failed, checkpoint_record)
 
@@ -5672,7 +5909,8 @@ async def main():
     """Main entry point for MCP server"""
     # Load native image-verification extensions before any worker/COM dispatch.
     # On Windows, first scipy.special initialization on the STA stalled inside
-    # DLL loading while the transport was starting its response worker thread.
+    # DLL loading while the transport was starting its response worker thread
+    # (the read of the client's pipe: output_router.protocol_input).
     import importlib
     for dependency in ("numpy", "cv2", "scipy.ndimage"):
         importlib.import_module(dependency)
@@ -5688,8 +5926,11 @@ async def main():
     # 6.46.0rc53: stdout carries the protocol; whatever the process prints outside a script's capture goes to stderr.
     from .automation import output_router
     output_router.install(protocol=True)
-    async with stdio_server() as (read_stream, write_stream):
-        await server.run(read_stream, write_stream,
+    import anyio
+    messages = output_router.protocol_input()
+    async with stdio_server(stdin=anyio.wrap_file(messages) if messages is not None else None) as (read_stream, write_stream):
+        # A client that gives up a call says why; from then on its calls wait less.
+        await server.run(client_wait.Watched(read_stream, client_wait.OpenCalls()), write_stream,
                          server.create_initialization_options())
 
 

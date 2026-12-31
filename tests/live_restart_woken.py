@@ -21,7 +21,7 @@ import json
 import sys
 import time
 
-from live_common import call, expert, run, same_path, server  # noqa: E402
+from live_common import call, expert, once, run, same_path  # noqa: E402
 from live_left_behind_thread import Recorder, option_outside  # noqa: E402
 from solidworks_mcp.automation import abandoned  # noqa: E402
 from solidworks_mcp.automation.export_options import journal_directory  # noqa: E402
@@ -50,7 +50,7 @@ async def main(output, report, save):
     status, _, _ = await call('get_executor_status', {}, True)
     report['pid_before'] = pids(status)
     started = time.monotonic()
-    rendered = await server._dispatch_tool('expert_tools', {'action': 'call', 'name': 'execute_python', 'arguments': {
+    rendered = await once('expert_tools', {'action': 'call', 'name': 'execute_python', 'arguments': {
         'code': A, 'args': {'wake_file': str(wake_file)}, 'execution_timeout_sec': 3}})
     held = getattr(rendered, 'structuredContent', None) or {}
     operation = (held.get('data') or {}).get('operation_id')

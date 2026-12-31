@@ -1,27 +1,32 @@
 """Opt-in durable retry and shared-owner watchdog acceptance on a new fixture."""
 import argparse
 import asyncio
+import os
 import json
 import sys
 import time
 from pathlib import Path
 
-from mcp import ClientSession, StdioServerParameters
+from mcp import StdioServerParameters
 from mcp.client.stdio import stdio_client
+from stdio_session import ClientSession
 
 ROOT=Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+from solidworks_mcp import __version__ as VERSION
 PROGRAM="""H=model.parameter('H',40)
 model.tube('Round',[(-15,0,0),(-15,H,0)],5)
 model.rounded_prism('Flat',10,H,2,1,center=(15,H/2,0))
 """
 
 
-async def acceptance(output, report_path, other_document):
-    if not other_document.is_file() or other_document == output:
-        raise ValueError('Supply a separate existing part with --other-document.')
-    params=StdioServerParameters(command=sys.executable,args=['-X','utf8',str(ROOT/'solidworks_mcp_server.py')],cwd=str(ROOT))
+async def acceptance(output, report_path):
+    # The MCP client hands only PATH and the like on: SOLIDWORKS_MCP_AUTO_RESTART_ABOVE_GB=off never reached the server.
+    params=StdioServerParameters(command=sys.executable,args=['-X','utf8',str(ROOT/'solidworks_mcp_server.py')],cwd=str(ROOT),env=dict(os.environ))
     report={'status':'IN_PROGRESS','calls':[]}
     async def call(session,name,args,success=True):
+        # The whole answer: the brief one leaves out what a client rarely reads.
+        if name in ('execute_model_code','observe_model','inspect_model','export_model','get_model_context'):args={'verbose':True,**args}
         start=time.monotonic()
         result=await session.call_tool(name,args)
         value=result.structuredContent
@@ -30,11 +35,14 @@ async def acceptance(output, report_path, other_document):
         assert bool(result.isError) is (not success),value
         return value
     create={'mode':'create','code':PROGRAM,'output_path':str(output),'observe':False}
+    other=output.with_name(output.stem+'_other.SLDPRT')
+    run=f'{output.parent.name}/{output.stem}'       # a key stays bound to its document: every run needs its own
     try:
         async with stdio_client(params) as (r,w):
             async with ClientSession(r,w) as session:
-                init=await session.initialize();assert init.serverInfo.version=='6.13.0'
+                init=await session.initialize();assert init.serverInfo.version==VERSION
                 await call(session,'get_environment_status',{})
+                await call(session,'execute_model_code',{**create,'output_path':str(other)})
                 original=await call(session,'execute_model_code',create)
                 report['create']=original
                 retry=await call(session,'execute_model_code',create)
@@ -42,7 +50,7 @@ async def acceptance(output, report_path, other_document):
                 ctx=(await call(session,'get_model_context',{}))['data']
                 assert ctx['parameters']['H']==40 and ctx['body_state']['count']==2
                 edit={'mode':'edit','document_path':str(output),'expected_revision':ctx['revision'],
-                    'parameters':{'H':44},'observe':False,'idempotency_key':output.stem+'-edit44'}
+                    'parameters':{'H':44},'observe':False,'idempotency_key':run+'-edit44'}
                 first=await call(session,'execute_model_code',edit)
                 assert first['data']['native_feature_ids_preserved']
                 assert first['data']['request_receipt']['post_state_verified']
@@ -68,9 +76,10 @@ async def acceptance(output, report_path, other_document):
                 report['mcp_restart_replay']=retry
                 state=await call(session,'get_request_status',{'idempotency_key':edit['idempotency_key']})
                 assert state['data']['receipt']['status']=='COMPLETED'
-                await call(session,'open_document',{'filepath':str(other_document)})
-                switched=await call(session,'execute_model_code',edit,False)
-                assert switched['error_name']=='DOCUMENT_MISMATCH'
+                # Another part is active: the request names its document, so its receipt answers all the same.
+                await call(session,'open_document',{'filepath':str(other)})
+                switched=await call(session,'execute_model_code',edit)
+                assert switched['data']['request_receipt']['replayed']
                 await call(session,'open_document',{'filepath':str(output)})
                 ctx=(await call(session,'get_model_context',{}))['data']
                 back=await call(session,'execute_model_code',{'mode':'edit','document_path':str(output),
@@ -80,7 +89,7 @@ async def acceptance(output, report_path, other_document):
                 assert changed['error_name']=='IDEMPOTENCY_STATE_CHANGED'
                 ctx=(await call(session,'get_model_context',{}))['data']
                 tx={'name':'ReceiptSave','operations':[],'document_path':str(output),
-                    'expected_revision':ctx['revision'],'idempotency_key':output.stem+'-transaction'}
+                    'expected_revision':ctx['revision'],'idempotency_key':run+'-transaction'}
                 committed=await call(session,'run_transaction',tx)
                 replay=await call(session,'run_transaction',tx)
                 assert replay['data']['request_receipt']['replayed']
@@ -89,6 +98,7 @@ async def acceptance(output, report_path, other_document):
                 assert conflict['error_name']=='IDEMPOTENCY_CONFLICT'
                 print('DURABLE_RESTART_AND_LEGACY_PASS',flush=True)
                 ctx=(await call(session,'get_model_context',{}))['data']
+                owner=(await call(session,'get_executor_status',{}))['data']['sta_thread_id']
                 background=await call(session,'execute_python_async',{'code':
                     "import time; time.sleep(.5); result = com_get(doc, 'GetTitle')",
                     'ui_guard':{'process_isolated':True,'interval_sec':.1,'max_runtime_sec':10,
@@ -100,7 +110,7 @@ async def acceptance(output, report_path, other_document):
                 assert native['success'] and output.stem in native['data']['result']
                 assert native['data']['watchdog']['native_execution_owner']=='shared_STA'
                 assert native['data']['watchdog']['event'] is None
-                assert native['data']['executor']['sta_thread_id']==ctx['executor']['sta_thread_id']
+                assert owner and (await call(session,'get_executor_status',{}))['data']['sta_thread_id']==owner
                 report['watchdog']=native
                 after=(await call(session,'get_model_context',{}))['data']
                 assert after['revision']==ctx['revision']
@@ -116,5 +126,4 @@ async def acceptance(output, report_path, other_document):
 
 if __name__=='__main__':
     parser=argparse.ArgumentParser();parser.add_argument('--output',required=True);parser.add_argument('--report',required=True)
-    parser.add_argument('--other-document', required=True, help='Existing separate part for the document-switch check')
-    args=parser.parse_args();asyncio.run(acceptance(Path(args.output).resolve(),Path(args.report).resolve(),Path(args.other_document).resolve()))
+    args=parser.parse_args();asyncio.run(acceptance(Path(args.output).resolve(),Path(args.report).resolve()))

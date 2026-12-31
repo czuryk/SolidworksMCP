@@ -59,7 +59,8 @@ def acceptance(path):
     geometry_edit=sw.execute_model_code(code,mode='edit',document_path=str(path),
         expected_revision=current,parameters={'H':150},observe=False)
     assert geometry_edit['success'],geometry_edit
-    assert geometry_edit['data']['updated_curve_count']==4,geometry_edit
+    # An ellipse is four curves: the changed section of the torso, and the two views of the path of the leg.
+    assert geometry_edit['data']['updated_curve_count']==6,geometry_edit
     assert masses(sw,doc)['Torso']>initial['Torso']
     assert not math.isclose(masses(sw,doc)['Leg_Left'],initial['Leg_Left'],rel_tol=.001)
     assert read_record(doc)['native']['feature_refs']==references

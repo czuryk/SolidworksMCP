@@ -13,11 +13,11 @@ from __future__ import annotations
 import hashlib
 import json
 import math
-from collections import OrderedDict
 from pathlib import Path
 
 import numpy as np
 
+from .cache_budget import VERSIONS, WeighedCache
 from .shape_program import AXES, CROSS_AXES, ProgramError, from_axis_frame
 from .shape_limits import MAX_DRAFT_POINTS
 
@@ -27,7 +27,6 @@ VIEWS = {          # Screen (right, up) as (model axis, sign), matching the nati
     'right': (('Z', -1), ('Y', 1)), 'left': (('Z', 1), ('Y', 1)),
     'top': (('X', 1), ('Z', -1)), 'bottom': (('X', 1), ('Z', 1)),
 }
-MIRROR_AXIS = {'Right': 0, 'Top': 1, 'Front': 2}
 COLORS = [(126, 166, 214), (236, 171, 119), (144, 198, 149), (214, 139, 150), (176, 155, 209),
           (203, 189, 120), (124, 197, 196), (190, 190, 190)]
 
@@ -178,6 +177,14 @@ def _primitive(node):
         if g.get('closed'):
             rings.append(rings[0])      # The outline returns to its first point.
         return [np.vstack(pair) for pair in zip(rings, rings[1:])]
+    if kind == 'tube' and g.get('helix'):
+        # The points of a coil are its ends alone: the box around its turns, no wire.
+        from .shape_pipe import helix_sample
+        path = np.asarray(helix_sample(g['helix'], 15.)[0], dtype=float)
+        reach = max([g['radius']] + [math.hypot(*point) for point in g.get('section') or []])
+        low, high = path.min(axis=0) - 1.02 * reach, path.max(axis=0) + 1.02 * reach
+        return [np.array([[x, y, z] for x in (low[0], high[0]) for y in (low[1], high[1])
+                          for z in (low[2], high[2])])]
     if kind == 'tube':
         return _tube(g['points'], [g['radius']])
     if kind == 'variable_tube':
@@ -316,13 +323,14 @@ def _plane_cut(target, cut):
     return None
 
 
+# Every cache of drafts is limited by its bytes (cache_budget), not only by its entries.
 DRAFT_CACHE_SIZE = 2          # complete drafts kept per process
-_draft_cache = {}
+_draft_cache = WeighedCache('complete drafts', .15, DRAFT_CACHE_SIZE)
 # The draft solid of every component, by the hash of the program up to it (R-04 p. 3, the per-node part): an edit that
 # changes component k drafts only k and what follows; the components before it come from here with what their solid
 # added to the draft (skins, contacts, errors, estimates). The prefix makes the builder state before k the same.
 NODE_CACHE_SIZE = 4096
-_node_cache = OrderedDict()
+_node_cache = WeighedCache('draft bodies', .5, NODE_CACHE_SIZE, VERSIONS)
 
 
 def _node_key(prefix, node):
@@ -375,15 +383,22 @@ def draft_components(program, solids=True, time_budget=None):
         if isinstance(program, dict) and program.get('program_hash') else None
     cached = _draft_cache.get(key) if key else None
     if cached is not None:
-        _draft_cache[key] = _draft_cache.pop(key)          # most recent last
+        _draft_cache.touch(key)          # most recent last
         return DraftResult({name: dict(item) for name, item in cached.items()}, {**cached.meta, 'cached': True})
     result = _draft_components(program, solids, time_budget)
     if key and not result.meta.get('timed_out'):
-        _draft_cache[key] = result
-        while len(_draft_cache) > DRAFT_CACHE_SIZE:
-            _draft_cache.pop(next(iter(_draft_cache)))
+        _draft_cache.put(key, result)
         return DraftResult({name: dict(item) for name, item in result.items()}, dict(result.meta))
     return result
+
+
+def _too_many_points(program, name, attempted, **details):
+    line = (program.get('component_lines') or {}).get(name)
+    error = ProgramError('DRAFT_COMPLEXITY_LIMIT', 'Expanded draft exceeds the point budget', component=name,
+                         limit_kind='draft_points', max_draft_points=MAX_DRAFT_POINTS, attempted_points=attempted,
+                         **details, **({'line': line} if line else {}))
+    error.fix = 'code'          # resolved by changing the program
+    return error
 
 
 def _draft_components(program, solids=True, time_budget=None):
@@ -395,9 +410,12 @@ def _draft_components(program, solids=True, time_budget=None):
     time_budget (s) limits the exact solids; later components keep their convex pieces.
     """
     from .shape_solids import DraftSolids, available, extrude_pieces
-    from .shape_freeform import (FREEFORM_KINDS, HELPER_KINDS, SHEET_KINDS, freeform_consumes, node_outputs,
+    from .shape_freeform import (FREEFORM_KINDS, HELPER_KINDS, SHEET_KINDS, SWEPT_KINDS, freeform_consumes, node_outputs,
                                  plan_freeform)
+    from .shape_motions import mirror_motion, pattern_motions, points as moved_points
     builder = DraftSolids(time_budget) if solids and available() else None
+    if builder is not None:
+        builder.nodes = {node['id']: node for node in program['nodes']}
     prefix, caching, reused = 'draft-nodes-v1', builder is not None, 0
     result, consumed = {}, {}
     retained_points = 0
@@ -405,6 +423,9 @@ def _draft_components(program, solids=True, time_budget=None):
     point_counts = {}
     plans = builder.plans if builder is not None else {}
     outputs = node_outputs(program['nodes'])
+    # Components whose exact solid rests on an estimate. Only the component itself was marked before: a body joined
+    # from an estimated one counted as exact, and the answer accused SolidWorks of 35 mm.
+    rough = {}
     for node in program['nodes']:
         name, kind, g = node['id'], node['kind'], node['geometry']
         seeds = g.get('seeds') or []
@@ -426,9 +447,7 @@ def _draft_components(program, solids=True, time_budget=None):
             # refers to its end body, face host and the bodies before an up_to_next; its own rings are few.
             predicted = 0
         if retained_points + predicted > MAX_DRAFT_POINTS:
-            raise ProgramError('DRAFT_COMPLEXITY_LIMIT', 'Expanded draft exceeds the point budget',
-                               component=name, limit_kind='draft_points', max_draft_points=MAX_DRAFT_POINTS,
-                               retained_points=retained_points, attempted_points=retained_points + predicted)
+            raise _too_many_points(program, name, retained_points + predicted, retained_points=retained_points)
         estimated = any(result[s]['estimated'] for s in seeds)
         pieces = _primitive(node)
         if pieces is not None:
@@ -438,28 +457,17 @@ def _draft_components(program, solids=True, time_budget=None):
             rotation, origin = _rotation(g['rotation']), np.asarray(g['origin'], float)
             pieces = [piece @ rotation.T + origin for s in seeds for piece in result[s]['pieces']]
         elif kind == 'mirror':
-            flip = np.ones(3)
-            flip[MIRROR_AXIS[g['plane']]] = -1
-            pieces = [piece * flip for s in seeds for piece in result[s]['pieces']]
+            motion = mirror_motion(g)
+            pieces = [moved_points(motion, piece) for s in seeds for piece in result[s]['pieces']]
         elif kind == 'pattern':
-            pieces = []
-            for index in range(1, g['count']):
-                if 'step' in g:
-                    shift = index * np.asarray(g['step'], float)
-                    pieces += [piece + shift for s in seeds for piece in result[s]['pieces']]
-                else:
-                    # Right-handed turn about the axis through center, as the native feature does.
-                    e = np.eye(3)[AXES.index(g['axis'])]
-                    angle = 2 * math.pi * index / g['count']
-                    cross = np.array([[0, -e[2], e[1]], [e[2], 0, -e[0]], [-e[1], e[0], 0]])
-                    turn = math.cos(angle)*np.eye(3) + math.sin(angle)*cross + (1 - math.cos(angle))*np.outer(e, e)
-                    center = np.asarray(g['center'], float)
-                    pieces += [(piece - center) @ turn.T + center for s in seeds for piece in result[s]['pieces']]
+            pieces = [moved_points(motion, piece) for motion in pattern_motions(g) for s in seeds
+                      for piece in result[s]['pieces']]
         elif kind == 'combine' and g['operation'] == 'union':
             pieces = [piece for s in seeds for piece in result[s]['pieces']]
         elif kind == 'combine' and g['operation'] == 'difference':
-            pieces = list(result[seeds[0]]['pieces'])
-            for tool in seeds[1:]:
+            count = int(g.get('targets') or 1)
+            pieces = [piece for s in seeds[:count] for piece in result[s]['pieces']]
+            for tool in seeds[count:]:
                 target, cut = _bounds(pieces), _bounds(result[tool]['pieces'])
                 if not (target and cut):
                     continue
@@ -487,6 +495,9 @@ def _draft_components(program, solids=True, time_budget=None):
                     pieces = _clip_box(base['pieces'], low, high) or [_box(low, high)]
         elif kind in {'fillet', 'chamfer'}:
             pieces = list(result[seeds[0]]['pieces'])
+        elif kind in SWEPT_KINDS:
+            from .shape_sweeps import pieces as swept_pieces
+            pieces = swept_pieces(kind, name, plans, result)
         elif kind == 'groove':
             # A tube of the groove width along the projected line: far below the draft resolution, the host stands
             # for it.
@@ -523,7 +534,7 @@ def _draft_components(program, solids=True, time_budget=None):
             delta = _node_cache.get(prefix) if caching else None
             if delta is not None:
                 solid = _restore_node(builder, name, delta)
-                _node_cache.move_to_end(prefix)
+                _node_cache.touch(prefix)
                 reused += 1
             else:
                 marks = _builder_marks(builder)
@@ -531,14 +542,20 @@ def _draft_components(program, solids=True, time_budget=None):
                 if caching and builder.timed_out:
                     caching = False           # a solid the budget left out is no draft of this component
                 elif caching:
-                    _node_cache[prefix] = _node_delta(builder, name, marks, solid)
-                    while len(_node_cache) > NODE_CACHE_SIZE:
-                        _node_cache.popitem(last=False)
+                    _node_cache.put(prefix, _node_delta(builder, name, marks, solid), name)
         if solid is not None:
             # Booleans evaluated on meshes: the extents are those of the built part, not a bound.
             # An extrude that stops at native geometry stays an estimate (rays against the draft); so does a
             # thickened sheet or a cut with a surface (the side is picked natively).
-            estimated = (kind in ('extrude', 'groove') or kind in SHEET_KINDS) and name in builder.estimated
+            if kind in SHEET_KINDS or kind == 'extrude' or kind in SWEPT_KINDS:
+                rests_on = plans[name]['scope'] if kind == 'extrude' else seeds if kind == 'scale' else ()
+                rough[name] = name in builder.estimated or any(rough.get(s) for s in rests_on)
+            else:
+                rough[name] = _primitive(node) is None and any(rough.get(s) for s in seeds)
+            if rough[name]:
+                builder.estimated.add(name)
+            # A groove is far below the draft resolution: its host stands for it, and for what is made of it.
+            estimated = rough[name] or kind == 'groove'
         sheet = None
         if kind in SHEET_KINDS or outputs[name] == 'sheet':
             # A sheet is no body: no pieces, so silhouettes and solid extents skip it; its open mesh travels as
@@ -558,14 +575,12 @@ def _draft_components(program, solids=True, time_budget=None):
                 retained_piece_ids.add(id(piece))
                 retained_points += len(piece)
         if retained_points > MAX_DRAFT_POINTS:
-            raise ProgramError('DRAFT_COMPLEXITY_LIMIT', 'Expanded draft exceeds the point budget',
-                               component=name, limit_kind='draft_points', max_draft_points=MAX_DRAFT_POINTS,
-                               attempted_points=retained_points)
+            raise _too_many_points(program, name, retained_points)
         if kind in {'combine', 'place', 'fillet', 'chamfer'}:
             consumed.update(dict.fromkeys(seeds, name))
         elif kind == 'surface_patch':
             consumed.update(dict.fromkeys(seeds[1:], name))
-        elif kind in ('extrude', 'groove') or kind in SHEET_KINDS:
+        elif kind in ('extrude', 'groove') or kind in SHEET_KINDS or kind in SWEPT_KINDS:
             consumed.update(dict.fromkeys(freeform_consumes(kind, plans[name]), name))
     for name, item in result.items():
         item['consumed_by'] = consumed.get(name)
@@ -573,6 +588,7 @@ def _draft_components(program, solids=True, time_budget=None):
         # Draft-wide facts travel with the components without being one of them.
         meta = {'skins': builder.skins, 'contacts': builder.contacts, 'failed': builder.failed,
                 'errors': builder.errors, 'timed_out': builder.timed_out, 'engine': 'manifold3d',
+                'owners': builder.owners, 'primitives': builder.primitives,
                 'reused_components': reused,
                 **({'contact_errors': builder.contact_errors} if getattr(builder, 'contact_errors', None) else {})}
     else:

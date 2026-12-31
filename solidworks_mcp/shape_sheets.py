@@ -21,7 +21,7 @@ import math
 
 import numpy as np
 
-from .shape_freeform import _error, extrude_contours, norm, rounded, spline_samples, to_model
+from .shape_freeform import _error, extrude_contours, norm, rounded, spline_array, to_model
 
 SHEET_OUTPUT_KINDS = frozenset({'boundary_surface', 'loft_surface', 'planar_surface', 'offset_surface', 'trim_sheet'})
 ON_CURVE_MM = 0.005          # dir2 and guide curves meet the dir1 curves and profiles within this
@@ -31,6 +31,18 @@ ACROSS_STEPS = 12            # draft steps between neighbouring curves
 KNIT_TOLERANCE_MM = 0.05
 KNIT_GAP_MM = 0.1
 JUNCTION_MM = 0.01           # a corner within this of another sheet's edge is on it
+# Closed sections with corners. SolidWorks chooses which corner of a section it joins
+# with which of the next one: through 21 hexagons it went one corner off between two of them, at another place in every
+# build, 0.001 % of the volume away and without an error. Sections of straight sides with the same number of corners are
+# therefore built as strips (a curve along every corner, a surface between neighbouring curves, one knit); where
+# SolidWorks matches the sections itself, the edges of its surface are checked against the corners.
+MATCHES = ('corners', 'auto')
+MAX_RAILS = 64               # strips of one surface
+STRIP_TOLERANCE_MM = 0.004   # knit of the strips: they share their curves
+CORNER_DEG = 3.              # two sides meet at a corner when the outline turns more than this
+MATCH_MM = 0.05              # an edge of the surface runs through a corner within this
+SIDE_SHARE = 10.             # a side this many times shorter than every other side of its section
+SIDE_SHRINKS = 4.            # ... or losing this much of its share of the perimeter along the surface
 
 
 def sheet_output(kind, geometry):
@@ -62,7 +74,7 @@ def curve_polyline(plan, dense=False):
     steps = min(2000, max(4, math.ceil(longest * 1.3 / DENSE_SPACING_MM))) if dense else 24
     if spans * steps > 200000:
         steps = max(4, 200000 // spans)
-    return np.asarray(spline_samples(points, closed, steps), float), closed
+    return np.array(spline_array(points, closed, steps)), closed
 
 
 def resample(points, count, closed):
@@ -153,6 +165,80 @@ def _curves(name, g, role, planned, what):
     return keys, result
 
 
+def _end_tangents(item):
+    """(direction at the first point, direction at the last point) of a segment of an outline plan, along its run."""
+    points = [np.asarray(p, float) for p in item['points']]
+    if item['kind'] == 'arc':
+        # The tangent of the circle through three points, by inversion at its end.
+        a, m, b = points
+
+        def at(p, q, r):
+            return (q - p) / float((q - p) @ (q - p)) - (r - p) / float((r - p) @ (r - p))
+        return at(a, m, b), -at(b, m, a)
+    if item['kind'] == 'spline' and len(points) > 2:
+        samples = spline_array(item['points'], False, 64)
+        return samples[1] - samples[0], samples[-1] - samples[-2]
+    return points[1] - points[0], points[-1] - points[-2]
+
+
+def section_corners(plan):
+    """(corners, straight) of a closed section in the order of its segments: the points where two of them meet at an
+    angle; straight: all of them are lines (then every segment end is a corner). No corners in a circle, a closed
+    spline or a curve."""
+    loops = plan.get('loops') or []
+    if len(loops) != 1 or any(item['kind'] == 'circle' or item.get('closed') for item in loops[0]):
+        return [], False
+    items = loops[0]
+    if all(item['kind'] == 'line' for item in items):
+        return [tuple(float(v) for v in item['points'][0]) for item in items], True
+    tangents = [_end_tangents(item) for item in items]
+    corners = []
+    for k, item in enumerate(items):
+        before, after = tangents[k - 1][1], tangents[k][0]
+        cosine = float(before @ after) / (float(np.linalg.norm(before)) * float(np.linalg.norm(after)))
+        if math.degrees(math.acos(max(-1., min(1., cosine)))) > CORNER_DEG:
+            corners.append(tuple(float(v) for v in item['points'][0]))
+    return corners, False
+
+
+def corner_rails(sections):
+    """The lines along the corners of closed sections, rails[k] through corner k of every section; None when the
+    sections have different numbers of corners, none at all, or a corner stands still between two of them."""
+    counts = {len(corners) for corners in sections}
+    if len(counts) != 1 or not 3 <= counts.copy().pop() <= MAX_RAILS:
+        return None
+    rails = [[tuple(corners[k]) for corners in sections] for k in range(counts.pop())]
+    if any(math.dist(a, b) < 1e-5 for rail in rails for a, b in zip(rail, rail[1:])):
+        return None
+    return rails
+
+
+def match_shifts(edges, sections, tolerance=MATCH_MM):
+    """Where edges of a surface leave one corner of its sections for another:
+    [{'edge', 'sections': [i, j], 'corners': [a, b], 'at'}], numbers from 1; none for a surface that joins corner k of
+    every section with corner k of the next.
+
+    edges: polylines (k, 3) of the edges of the surface; sections: the corners of every section in their order. An
+    edge that meets fewer than two sections (a side of the first or the last one) says nothing, and neither does a
+    section where two corners lie together."""
+    shifts = []
+    for number, edge in enumerate(edges, start=1):
+        edge = np.asarray(edge, float)
+        previous = None
+        for index, corners in enumerate(sections, start=1):
+            distances = [point_polyline_distance(np.asarray(corner, float), edge) for corner in corners]
+            order = np.argsort(distances)
+            if distances[order[0]] > tolerance or \
+                    (len(order) > 1 and distances[order[1]] - distances[order[0]] < 1e-3):
+                continue
+            corner = int(order[0]) + 1
+            if previous is not None and corner != previous[1]:
+                shifts.append({'edge': number, 'sections': [previous[0], index], 'corners': [previous[1], corner],
+                               'at': [round(float(v), 4) for v in corners[corner - 1]]})
+            previous = index, corner
+    return shifts
+
+
 def _check_directions(name, curves, role, what):
     """Neighbouring curves run the same way: a reversed one twists the surface."""
     for k, (a, b) in enumerate(zip(curves, curves[1:]), start=2):
@@ -228,7 +314,44 @@ def plan_through_curves(kind, name, g, planned):
     places = _crossings(name, rows, crosses, cross_role, what,
                         None if loft else 'BOUNDARY_ENDS_OFF_CURVE',
                         'LOFT_GUIDE_APART' if loft else 'BOUNDARY_CURVES_APART')
-    return {row_role: row_keys, cross_role: cross_keys, 'closed': closed, 'crossings': places}
+    return {row_role: row_keys, cross_role: cross_keys, 'closed': closed, 'crossings': places,
+            **section_match(what, name, g, [planned[key] for key in row_keys], closed, bool(crosses))}
+
+
+def section_match(what, name, g, plans, closed, guided):
+    """How closed sections with corners are joined: {'rails'} (strips along the corners), {'corners'} (left to
+    SolidWorks and checked after the build), with 'match' when the program names it."""
+    match = g.get('match')
+    asked = {} if match is None else {'match': match}
+    found = [section_corners(plan) for plan in plans] if closed else []
+    sections = [corners for corners, _ in found]
+    if closed and not guided and match != 'auto' and all(straight for _, straight in found):
+        rails = corner_rails(sections)
+        if rails:
+            return {**asked, 'rails': rails, 'corners': sections}
+    if match == 'corners':
+        counts = [len(corners) for corners in sections]
+        why = ('the curves are open' if not closed else 'guides already say how the sections are joined' if guided else
+               'a section has a curved side' if not all(straight for _, straight in found) else
+               f'the sections have {min(counts)} to {max(counts)} corners' if len(set(counts)) > 1 else
+               'a corner lies at the same point in two neighbouring sections, or there are more than '
+               f'{MAX_RAILS} corners')
+        raise _error('INVALID_SURFACE', f"{what} '{name}': match='corners' joins closed outlines of straight sides "
+                     f'with the same number of corners by strips along the corners; here {why}', component=name)
+    if len({len(corners) for corners in sections}) == 1 and sections[0]:
+        return {**asked, 'corners': sections}
+    return asked
+
+
+def outline_levels(outline):
+    """The loops of an outline with islands, level by level: outer loops with their holes, then the islands in those with
+    theirs; [] for an outline without islands. SolidWorks makes no planar surface of a sketch with an island inside a hole
+    (measured 28.12.2026), so every level gets a sketch and a feature of its own."""
+    depths = [polygon['depth'] for polygon in outline['polygons']]
+    if max(depths) < 2:
+        return []
+    return [[loop for loop, depth in zip(outline['loops'], depths) if depth // 2 == level]
+            for level in range(max(depths) // 2 + 1)]
 
 
 def plan_sheet(kind, name, g, planned):
@@ -238,7 +361,9 @@ def plan_sheet(kind, name, g, planned):
         return plan_through_curves(kind, name, g, planned)
     if kind == 'planar_surface':
         if 'outline' in roles:
-            return {'outline': seeds[roles['outline']]}
+            outline = planned.get(seeds[roles['outline']]) or {}
+            levels = outline_levels(outline) if outline.get('polygons') else []
+            return {'outline': seeds[roles['outline']], **({'plane': outline['plane'], 'levels': levels} if levels else {})}
         return {'sheet': seeds[roles['sheet']], 'at': tuple(float(v) for v in g['at'])}
     if kind == 'offset_surface':
         distance = float(g['distance'])
@@ -268,7 +393,7 @@ def plan_sheet(kind, name, g, planned):
                 'toward': None if both else tuple(float(v) for v in g['toward'])}
     if kind == 'cut_with_surface':
         return {'target': seeds[roles['target']], 'sheet': seeds[roles['sheet']],
-                'keep': tuple(float(v) for v in g['keep'])}
+                'keep': tuple(float(v) for v in g['keep']), **({'removes_sheet': True} if g.get('removes_sheet') else {})}
     raise _error('UNSUPPORTED_SHAPE', kind)
 
 
@@ -282,7 +407,7 @@ def sheet_consumes(kind, plan):
     if kind == 'thicken':
         return [plan['sheet']]
     if kind == 'cut_with_surface':
-        return [plan['target']]
+        return [plan['target']] + ([plan['sheet']] if plan.get('removes_sheet') else [])
     return []
 
 
@@ -305,7 +430,8 @@ def sheet_hosts(kind, plan):
 
 def sheet_key(kind, plan):
     if kind in ('boundary_surface', 'loft_surface'):
-        return rounded({key: value for key, value in plan.items() if key != 'crossings'})
+        # The corners and rails follow from the sections, whose own keys hold the numbers.
+        return rounded({key: value for key, value in plan.items() if key not in ('crossings', 'rails', 'corners')})
     return rounded(plan)
 
 
@@ -348,7 +474,13 @@ def _edge_rows(curve, rows_count, steps):
 def skin_mesh(plan, planned, kind):
     """(vertices, faces, estimated) of a boundary or loft surface: every row curve resampled by arc length from its
     start, a natural cubic through the matching points across them; dir2 curves or guides that run through the
-    starts or the ends of the row curves pull the side edges onto themselves (a Coons blend)."""
+    starts or the ends of the row curves pull the side edges onto themselves (a Coons blend). Strips along the
+    corners of closed sections keep the corners as they are, so the caps of the ends close them exactly."""
+    if plan.get('rails'):
+        grid = np.stack([spline_array(rail, False, ACROSS_STEPS, min_chord=1e-9)
+                         for rail in plan['rails']], axis=1)
+        vertices, faces = grid_mesh(grid, True)
+        return vertices, faces, False
     loft = kind == 'loft_surface'
     row_keys = plan['profiles' if loft else 'dir1']
     cross_keys = plan['guides' if loft else 'dir2']
@@ -361,7 +493,7 @@ def skin_mesh(plan, planned, kind):
     for j in range(ALONG):
         # Neighbouring curves that meet (a patch narrowing to a point) leave a span of no length there.
         column = [tuple(p) for p in (row[j] for row in rows)]
-        columns.append(np.asarray(spline_samples(column, False, ACROSS_STEPS, min_chord=1e-9), float))
+        columns.append(spline_array(column, False, ACROSS_STEPS, min_chord=1e-9))
     grid = np.stack(columns, axis=1)
     # A cross curve between the ends is followed natively, not by this draft.
     estimated = 'middle' in plan['crossings']
@@ -414,17 +546,34 @@ def boundary_loops(vertices, faces):
     return loops
 
 
+CAP_MM = .05                 # a loop farther off its plane than this gets no flat cap in the draft
+CAP_NATIVE_MM = .008         # ... and SolidWorks makes none (SW2026 SP2.1: a loop 0.0057 mm off its plane is capped, one
+                             # 0.0113 mm off is not; outputs of tests/live_drafts.py, 27.12.2026)
+
+
+def off_plane(points):
+    """(largest distance of the points from their best plane in mm, the farthest point)."""
+    pts = np.asarray(points, float)
+    center = pts.mean(axis=0)
+    _, _, axes = np.linalg.svd(pts - center, full_matrices=False)
+    off = np.abs((pts - center) @ axes[2])
+    k = int(np.argmax(off))
+    return float(off[k]), [round(float(v), 3) for v in pts[k]]
+
+
 def cap_mesh(points, name='planar_surface'):
     """A planar loop of points triangulated in its own plane; the cap keeps the points as they are."""
     from manifold3d import triangulate
     pts = np.asarray(points, float)
     center = pts.mean(axis=0)
-    _, _, vectors = np.linalg.svd(pts - center)
+    _, _, vectors = np.linalg.svd(pts - center, full_matrices=False)
     normal = vectors[2]
-    deviation = float(np.max(np.abs((pts - center) @ normal)))
-    if deviation > 0.05:
+    off = np.abs((pts - center) @ normal)
+    deviation = float(np.max(off))
+    if deviation > CAP_MM:
         raise _error('PLANAR_SURFACE_NOT_PLANAR', f"planar_surface '{name}': the loop is not planar (its points lie "
-                     f'up to {deviation:.3g} mm off their plane)', component=name, deviation_mm=round(deviation, 4))
+                     f'up to {deviation:.3g} mm off their plane)', component=name, deviation_mm=round(deviation, 4),
+                     at_mm=[round(float(v), 3) for v in pts[int(np.argmax(off))]])
     flat = np.column_stack([(pts - center) @ vectors[0], (pts - center) @ vectors[1]])
     area = np.sum(flat[:, 0] * np.roll(flat[:, 1], -1) - np.roll(flat[:, 0], -1) * flat[:, 1])
     order = np.arange(len(pts)) if area > 0 else np.arange(len(pts))[::-1]
@@ -452,11 +601,11 @@ def nearest_loop(vertices, faces, at):
 
 
 def oriented_normals(vertices, faces):
-    """Vertex normals of a mesh whose triangles are wound consistently (trimesh)."""
+    """(the triangles wound alike, the normals of the vertices) of a sheet."""
     import trimesh
-    mesh = trimesh.Trimesh(vertices, faces, process=False)
-    trimesh.repair.fix_winding(mesh)
-    return np.asarray(mesh.faces, np.int64), np.asarray(mesh.vertex_normals, float)
+    from .facet_winding import turned_alike
+    faces, _, _ = turned_alike(faces)
+    return faces, np.asarray(trimesh.Trimesh(vertices, faces, process=False).vertex_normals, float)
 
 
 def side_sign(vertices, normals, point):
@@ -495,14 +644,11 @@ def closed_solid(vertices, faces):
     """A manifold3d solid of a watertight mesh (wound outward), or None."""
     import trimesh
     from manifold3d import Manifold, Mesh
-    mesh = trimesh.Trimesh(vertices, faces, process=False)
-    if not mesh.is_watertight:
+    from .facet_winding import outward
+    if not trimesh.Trimesh(vertices, faces, process=False).is_watertight:
         return None
-    trimesh.repair.fix_normals(mesh)
-    if mesh.volume < 0:
-        mesh.invert()
-    solid = Manifold(Mesh(vert_properties=np.asarray(mesh.vertices, np.float32),
-                          tri_verts=np.asarray(mesh.faces, np.uint32)))
+    solid = Manifold(Mesh(vert_properties=np.asarray(vertices, np.float32),
+                          tri_verts=np.asarray(outward(vertices, faces), np.uint32)))
     return None if solid.is_empty() else solid
 
 
@@ -546,6 +692,43 @@ def slab_solid(vertices, faces, direction, length):
             walls += [(p, q, q + count), (p, q + count, p + count)]
     return closed_solid(np.vstack([vertices, moved]), np.vstack([faces[:, ::-1], faces + count,
                                                                 np.asarray(walls, np.int64).reshape(-1, 3)]))
+
+
+RIM_MM = .05
+
+
+def grown(vertices, faces, by=RIM_MM):
+    """The sheet with a strip of width by along its open edges, each going on the way its triangle goes. The facets of a
+    draft stop up to some hundredths of a millimetre short of the edge of the native surface: a cut with it left a film
+    along the rim, and later cuts nearly touched that (NEAR_COINCIDENT_CUT)."""
+    faces = np.asarray(faces, np.int64)
+    edges = np.concatenate([faces[:, [0, 1]], faces[:, [1, 2]], faces[:, [2, 0]]])
+    across = np.concatenate([faces[:, 2], faces[:, 0], faces[:, 1]])
+    ordered = np.sort(edges, axis=1)
+    _, index, counts = np.unique(ordered, axis=0, return_index=True, return_counts=True)
+    rim = index[counts == 1]
+    if not len(rim):
+        return vertices, faces
+    a, b, c = vertices[edges[rim, 0]], vertices[edges[rim, 1]], vertices[across[rim]]
+    run = b - a
+    run /= np.maximum(np.linalg.norm(run, axis=1), 1e-12)[:, None]
+    out = (a - c) - np.einsum('ij,ij->i', a - c, run)[:, None] * run
+    out /= np.maximum(np.linalg.norm(out, axis=1), 1e-12)[:, None]
+    moves = {}
+    for (p, q), direction in zip(edges[rim], out):
+        for vertex in (int(p), int(q)):
+            moves.setdefault(vertex, []).append(direction)
+    count, place, added = len(vertices), {}, []
+    for vertex, directions in moves.items():
+        mean = np.mean(directions, axis=0)
+        size = float(np.linalg.norm(mean))
+        # At a corner the strip keeps its width: the further, the sharper the corner (at most three widths).
+        shift = mean / max(size, 1e-12) * by / max(size, 1 / 3.) if size > 1e-6 else directions[0] * by
+        place[vertex] = count + len(added)
+        added.append(vertices[vertex] + shift)
+    strip = [tri for p, q in edges[rim] for tri in ((int(q), int(p), place[int(p)]),
+                                                    (int(q), place[int(p)], place[int(q)]))]
+    return np.vstack([vertices, np.asarray(added)]), np.vstack([faces, np.asarray(strip, np.int64)])
 
 
 def draft_sheet(kind, name, plan, plans, items):
@@ -609,6 +792,11 @@ def draft_sheet(kind, name, plan, plans, items):
         target = items[plan['target']].get('solid')
         if source is None or target is None:
             return {'sheet': None, 'solid': None, 'estimated': True}
+        from .sheet_cuts import cut_by_sheet
+        parted = cut_by_sheet(target, *grown(source[0], source[1]), plan['keep'])
+        if parted is not None:
+            return {'sheet': None, 'solid': parted[0], 'face_ids': [parted[1]],
+                    'estimated': any(items[plan[role]].get('estimated') for role in ('sheet', 'target'))}
         fixed, normals = oriented_normals(source[0], source[1])
         sign = side_sign(source[0], normals, plan['keep'])
         direction = -sign * normals.mean(axis=0)
@@ -616,16 +804,20 @@ def draft_sheet(kind, name, plan, plans, items):
             return {'sheet': None, 'solid': None, 'estimated': True}
         box = target.bounding_box()
         reach = 2 * math.dist(box[:3], box[3:]) + 1.
-        slab = slab_solid(source[0], source[1], direction / np.linalg.norm(direction), reach)
-        return {'sheet': None, 'solid': None if slab is None else target - slab, 'estimated': True}
+        slab = slab_solid(*grown(source[0], source[1]), direction / np.linalg.norm(direction), reach)
+        if slab is None:
+            slab = slab_solid(source[0], source[1], direction / np.linalg.norm(direction), reach)
+        if slab is None:
+            return {'sheet': None, 'solid': None, 'estimated': True}
+        slab = slab.as_original()
+        return {'sheet': None, 'solid': target - slab, 'face_ids': [int(slab.original_id())], 'estimated': True}
     raise _error('UNSUPPORTED_SHAPE', kind)
 
 
-def mirror_sheet(sheet, plane):
-    axis = {'Right': 0, 'Top': 1, 'Front': 2}[plane]
-    vertices = sheet[0].copy()
-    vertices[:, axis] *= -1
-    return vertices, sheet[1][:, ::-1]
+def mirror_sheet(sheet, geometry):
+    """The image of a draft sheet in the plane of a mirror node."""
+    from .shape_motions import mirror_motion, points
+    return points(mirror_motion(geometry), sheet[0]), sheet[1][:, ::-1]
 
 
 # ---------------------------------------------------------------------------------------------
@@ -643,11 +835,55 @@ def ripple_warning(name, plan, line=None):
     return None
 
 
+def section_warnings(name, plan, line=None):
+    """SECTION_SIDE_VANISHES (a side of closed sections SolidWorks joins itself is far shorter than the others: the
+    place where it goes one corner off) and SECTION_STARTS_APART (a section starts at another corner than the
+    one before it: corner k is joined with corner k, so the surface twists)."""
+    sections = [np.asarray(corners, float) for corners in plan.get('corners') or []]
+    if len(sections) < 2:
+        return []
+    warnings, count = [], len(sections[0])
+    where = {'line': line} if line else {}
+    for number, (a, b) in enumerate(zip(sections, sections[1:]), start=2):
+        p, q = a - a.mean(axis=0), b - b.mean(axis=0)
+        costs = [float(np.sum((p - np.roll(q, -shift, axis=0)) ** 2)) for shift in range(count)]
+        best = int(np.argmin(costs))
+        if best and costs[0] > 4 * costs[best] + 1e-9:
+            warnings.append({'code': 'SECTION_STARTS_APART', 'component': name, 'section': number,
+                             'nearest_to_corner_1': best + 1, **where,
+                             'action': f'section {number} starts at another corner than section {number - 1}: its '
+                                       f'corner {best + 1} belongs with corner 1 there. Corner k is joined with corner '
+                                       'k, so the surface twists; start every section at the same corner'})
+            break
+    if plan.get('rails') or plan.get('guides') or plan.get('starts') or count < 3:
+        return warnings
+    lengths = np.asarray([np.linalg.norm(np.roll(s, -1, axis=0) - s, axis=1) for s in sections])
+    shares = lengths / lengths.sum(axis=1)[:, None]
+    for side in range(count):
+        worst = int(np.argmin(shares[:, side]))
+        others = float(np.delete(lengths[worst], side).min())
+        vanishes = lengths[worst, side] <= others / SIDE_SHARE
+        shrinks = lengths[worst, side] < others and shares[:, side].max() >= SIDE_SHRINKS * shares[worst, side]
+        if not (vanishes or shrinks):
+            continue
+        warnings.append({'code': 'SECTION_SIDE_VANISHES', 'component': name, 'side': side + 1, 'section': worst + 1,
+                         'length_mm': round(float(lengths[worst, side]), 4),
+                         'longest_mm': round(float(lengths[:, side].max()), 4),
+                         'at': [round(float(v), 4) for v in sections[worst][side]], **where,
+                         'action': 'SolidWorks chooses which corners it joins and can go one corner off where a side '
+                                   'nearly vanishes (the build checks the edges, SECTION_MATCH_SHIFTED). Outlines of '
+                                   "straight lines without match='auto' are built as strips along the corners; for "
+                                   'curved sides use loft_surface with a guide curve along every corner'})
+    return warnings
+
+
 def corners(vertices, faces, angle_deg=30.):
     """Points of the open edge loops of a mesh where the loop turns more than angle_deg."""
     found = []
     for loop in boundary_loops(vertices, faces):
         points = vertices[loop]
+        # Where a patch narrows to a point its end is a row of coincident vertices: one corner, not none.
+        points = points[np.linalg.norm(points - np.roll(points, 1, axis=0), axis=1) > 1e-9]
         for i in range(len(points)):
             a, b = points[i - 1] - points[i], points[(i + 1) % len(points)] - points[i]
             la, lb = np.linalg.norm(a), np.linalg.norm(b)

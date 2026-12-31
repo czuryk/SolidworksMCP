@@ -115,12 +115,15 @@ class ScriptOutput:
     def progress(self, done, total=None, label=None):
         """progress(done, total=None, label=None): the fraction a RUNNING answer shows.
 
-        label names the phase; keep it the same within one loop (a new label starts its own count).
+        label names the phase; keep it the same within one loop (a new label starts its own count). A script
+        cancel_operation asked to stop ends here with OPERATION_CANCELLED.
         """
         def number(value):
             return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
         if not number(done) or (total is not None and (not number(total) or total <= 0)):
             raise ValueError('progress(done, total=None, label=None): done and total are numbers, total > 0')
+        from .cancellation import check
+        check(f'step {done}' + (f' of {total}' if total is not None else ''))
         with self._lock:
             if self.counter is None:
                 # The line count stops being the counter: update_progress keeps the maximum otherwise.

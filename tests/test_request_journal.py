@@ -157,6 +157,23 @@ class RequestTests(unittest.TestCase):
         self.assertTrue(replay['data']['request_receipt']['replayed'])
         self.assertEqual(self.calls,0)
 
+    def test_a_request_refused_before_any_change_runs_again(self):
+        # 28.12.2026: the document in the way was closed as the refusal asked; the same edit must be tried again.
+        def refused(started=False, phase='preflight'):
+            return lambda: {'success': False, 'message': 'refused', 'data': {'error': {
+                'code': 'DOCUMENT_NAME_TAKEN', 'details': {'native_mutation_started': started, 'phase': phase}}}}
+        self.assertFalse(self.run_request(callback=refused())['success'])
+        self.assertFalse(self.run_request(callback=refused())['data']['request_receipt']['replayed'])
+        done = self.run_request()
+        self.assertTrue(done['success'])
+        self.assertEqual((self.calls, done['data']['request_receipt']['attempt']), (1, 3))
+        # The native work had begun: the failure is answered from its receipt.
+        args = {**self.args, 'idempotency_key': 'begun'}
+        self.state = ('rev1', {'file': 'baseline'})
+        self.run_request(args, refused(True, 'native_edit'))
+        self.assertTrue(self.run_request(args)['data']['request_receipt']['replayed'])
+        self.assertEqual(self.calls, 1)
+
     def failing_create(self, target):
         """A create that fails before saving: no document exists to read a post-state from."""
         args = {'mode':'create','code':"model.dome('Dome',10,5)",'output_path':str(target)}

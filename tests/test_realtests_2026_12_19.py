@@ -340,44 +340,58 @@ class TouchingBodyCreaseTests(unittest.TestCase):
 
 class MovedMeshTests(unittest.TestCase):
     """The module of a printer accessory (a mesh left out of every check) moved over the bracket beam, and its plug hit
-    the beam on the printer; the edit said nothing."""
+    the beam on the printer; the edit said nothing. The programs are compiled ones (a hand-written dictionary of joints
+    hid that a program holds them as a list, and every edit that moved a mesh of an assembly with a motion check stopped
+    after its parts were rebuilt)."""
 
-    IDENTITY = [1., 0., 0., 0., 1., 0., 0., 0., 1., 0., 0., 0.]
+    CODE = """
+asm = assembly('Flip')
+base = asm.part('Base', 'Base.SLDPRT', at=(0, 0, 0), fixed=True)
+module = asm.part('Module', 'Module.SLDPRT', at=(0, %s, 0), fixed=False)
+arm = asm.part('Arm', 'Arm.SLDPRT', at=(%s, 40, 0), fixed=False)
+"""
 
-    def programs(self, checks, moved='Module', joints=None):
-        def component(name, shift=0.):
-            matrix = list(self.IDENTITY)
-            matrix[9] = shift
-            return {'name': name, 'path': f'C:/{name}.SLDPRT', 'matrix': matrix, 'fixed': True}
-        old = {'components': [component('Module'), component('Arm')], 'checks': []}
-        new = {'components': [component(name, .1 if name == moved else 0.) for name in ('Module', 'Arm')],
-               'checks': checks, **({'joints': joints} if joints else {})}
-        return old, new
+    def setUp(self):
+        import tempfile
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.folder = folder.name
+        for name in ('Base', 'Module', 'Arm'):
+            with open(f'{self.folder}/{name}.SLDPRT', 'wb') as handle:
+                handle.write(name.encode())
 
-    def warnings(self, checks, moved='Module', joints=None):
+    def program(self, tail, module=10, arm=0):
+        from solidworks_mcp.automation.assembly_program import resolve, run_assembly_program
+        program = run_assembly_program(self.CODE % (module, arm) + tail, folder=self.folder)
+        resolve(program, self.folder)
+        return program
+
+    def warnings(self, tail, moved='Module'):
         from solidworks_mcp.automation import assembly_program
-        old, new = self.programs(checks, moved, joints)
+        old = self.program(tail)
+        new = self.program(tail, **({'module': 110} if moved == 'Module' else {'arm': 5}))
         drafts = {'Module': {'mesh': 'C:/Module.mesh.stl', 'box': [[0, 0, 0], [1, 1, 1]]},
-                  'Arm': {'box': [[0, 0, 0], [1, 1, 1]]}}
+                  'Arm': {'box': [[0, 0, 0], [1, 1, 1]]}, 'Base': {'box': [[0, 0, 0], [1, 1, 1]]}}
         with patch.object(assembly_program, 'draft_of', side_effect=lambda program, item: drafts[item['name']]):
             return assembly_program.moved_mesh_warnings(old, new, assembly_program.plan_edit(old, new))
 
     def test_a_moved_mesh_left_out_of_every_check_is_named(self):
-        found = self.warnings([{'kind': 'no_interference', 'exclude': ['Module'], 'ignore': []}])
+        found = self.warnings("asm.check.no_interference(exclude=['Module'])\n")
         self.assertEqual([(item['code'], item['component'], item['moved_mm']) for item in found],
                          [('MESH_COMPONENT_UNCHECKED', 'Module', 100.0)])
 
     def test_a_mesh_some_check_measures_is_not_named(self):
-        self.assertEqual(self.warnings([{'kind': 'no_interference', 'ignore': []}]), [])
-        self.assertEqual(self.warnings([{'kind': 'clearance', 'a': 'Module', 'b': 'Arm'}]), [])
-        self.assertEqual(self.warnings([{'kind': 'motion', 'joint': 'flip'}],
-                                       joints={'flip': {'moving': ['Module']}}), [])
+        self.assertEqual(self.warnings('asm.check.no_interference()\n'), [])
+        self.assertEqual(self.warnings('asm.check.clearance(module, base, min=1)\n'), [])
+        self.assertEqual(self.warnings("flip = asm.joint('flip', module, axis=((0, 0, 0), (1, 0, 0)))\n"
+                                       'asm.check.motion(flip, angles=[0, 10, 20])\n'), [])
 
     def test_a_moved_part_with_a_program_is_not_named(self):
-        self.assertEqual(self.warnings([], moved='Arm'), [])
+        self.assertEqual(self.warnings('', moved='Arm'), [])
 
     def test_a_motion_of_another_part_does_not_measure_the_mesh(self):
-        found = self.warnings([{'kind': 'motion', 'joint': 'flip'}], joints={'flip': {'moving': ['Arm']}})
+        found = self.warnings("flip = asm.joint('flip', arm, axis=((0, 0, 0), (1, 0, 0)))\n"
+                              'asm.check.motion(flip, angles=[0, 10, 20])\n')
         self.assertEqual([item['component'] for item in found], ['Module'])
 
     def test_a_server_holding_an_older_assembly_program_gives_no_warning(self):
@@ -388,6 +402,55 @@ class MovedMeshTests(unittest.TestCase):
             self.assertEqual(assembly_build.moved_mesh_warnings({'components': []}, {'components': []}, {}), [])
         finally:
             assembly_program.moved_mesh_warnings = saved
+
+
+class EditOrderTests(unittest.TestCase):
+    """What can fail without SolidWorks fails before the history entry and before a part is rebuilt; a failure
+    after them names the entry and the parts, and mode=revert as the next call."""
+
+    def edit(self, warnings=None, change=None, history=None):
+        from types import SimpleNamespace
+        from solidworks_mcp.automation import assembly_build as build
+        from solidworks_mcp.automation import assembly_parts, assembly_reading
+        doc = SimpleNamespace(GetSaveFlag=lambda: False, GetComponentByName=lambda name: object())
+        program = {'components': [], 'parts': [{'component': 'Lid', 'path': 'C:/w/Lid.SLDPRT'}]}
+        record = {'program': {'components': []}, 'names': {'Base': 'Base-1'}}
+        actions = [{'component': 'Lid', 'file': 'Lid.SLDPRT', 'path': 'C:/w/Lid.SLDPRT', 'action': 'rebuild'}]
+        with patch.object(build, '_active_assembly', return_value=doc), \
+                patch.object(assembly_reading, 'assembly_revision', return_value='r1'), \
+                patch.object(build, 'part_actions', return_value=actions), \
+                patch.object(assembly_parts, 'refuse_conflicts'), \
+                patch.object(build, 'plan_edit', return_value={'parts_rebuild': ['Lid']}), \
+                patch.object(build, 'moved_mesh_warnings', side_effect=warnings or (lambda *a: [])), \
+                patch.object(build, 'keep_history', side_effect=history or (lambda path: 'C:/h/0001.SLDASM')) as kept, \
+                patch.object(assembly_parts, 'update_parts', return_value=(doc, [
+                    {'component': 'Lid', 'file': 'Lid.SLDPRT', 'action': 'rebuilt'}])) as updated, \
+                patch.object(build, '_change_assembly', side_effect=change or (lambda *a: {'status': 'done'})):
+            try:
+                answer = build._edit(None, 'code', program, record, 'C:/w/A.SLDASM', 'r1', 0.)
+            except Exception as exc:
+                answer = exc
+        return answer, kept.call_count, updated.call_count
+
+    def test_a_failing_warning_leaves_no_history_entry_and_no_new_part(self):
+        answer, kept, updated = self.edit(warnings=AttributeError("'list' object has no attribute 'get'"))
+        self.assertIsInstance(answer, AttributeError)
+        self.assertEqual((kept, updated), (0, 0))
+
+    def test_a_failure_after_the_parts_names_them_and_the_entry(self):
+        from solidworks_mcp.error_actions import recovery_actions
+        answer, kept, updated = self.edit(change=RuntimeError('boom'))
+        self.assertEqual((kept, updated), (1, 1))
+        self.assertEqual(answer.details['history'], 'C:/h/0001.SLDASM')
+        self.assertEqual(answer.details['parts_changed'],
+                         [{'component': 'Lid', 'file': 'Lid.SLDPRT', 'action': 'rebuilt'}])
+        first = recovery_actions('SHAPE_PROGRAM_FAILED', 'execute_model_code',
+                                 {'mode': 'edit', 'document_path': 'C:/w/A.SLDASM'}, answer.details)[0]
+        self.assertEqual(first['arguments'], {'mode': 'revert', 'document_path': 'C:/w/A.SLDASM'})
+        self.assertIn('Lid.SLDPRT', first['why'])
+
+    def test_an_edit_that_works_answers_what_the_assembly_did(self):
+        self.assertEqual(self.edit()[0], {'status': 'done'})
 
 
 if __name__ == '__main__':

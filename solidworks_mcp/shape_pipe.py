@@ -75,7 +75,7 @@ def pipe_segments(points, bend_radius):
             u = _scale(inward, -1.)
             segments.append(('arc', center, u, before, bend_radius, turn))
             start = arc_end
-        elif i == count - 1:
+        elif i == count - 1 and math.dist(start, points[i]) > 1e-9:       # a last bend may end the path
             segments.append(('line', start, points[i]))
     return segments
 
@@ -171,6 +171,25 @@ def helix_section_frame(geometry, point, direction):
     binormal = _unit([d[1] * radial[2] - d[2] * radial[1], d[2] * radial[0] - d[0] * radial[2],
                       d[0] * radial[1] - d[1] * radial[0]])
     return radial, binormal
+
+
+def turns_apart(geometry, section, room_mm=.001):
+    """Whether the neighbouring turns of a section [(radial, along)] swept along a helix stay apart: at every radius of
+    its corners it is narrower than the way from one turn to the next, measured across the turn there."""
+    count = len(section)
+    for level in {a for a, _ in section}:
+        radius = geometry['radius'] + level
+        if radius <= 0:
+            return False
+        across = []
+        for k in range(count):
+            (a, b), (c, d) = section[k], section[(k + 1) % count]
+            if min(a, c) <= level <= max(a, c):
+                across += [b, d] if a == c else [b + (d - b) * (level - a) / (c - a)]
+        way = geometry['pitch'] / math.hypot(1., geometry['pitch'] / (2 * math.pi * radius))
+        if max(across) - min(across) >= way - room_mm:
+            return False
+    return True
 
 
 def helix_tangent(geometry, t):

@@ -32,13 +32,14 @@ for i in range({count}):
 
 class ShapeLimitTests(unittest.TestCase):
     def test_boundaries_and_numerical_draft(self):
-        for count in (127,128,129,255,256,257,511,512):
+        # The limit of the first releases, the one until 6.46.0rc67 (512) and the one now, each with its neighbours.
+        for count in (127,128,129,255,257,511,512,513,1023,1024):
             with self.subTest(count=count):
                 program = run_program(rods(count))
                 self.assertEqual(len(program['nodes']), count)
                 self.assertEqual(len(draft_components(program)), count)
         with self.assertRaises(ProgramError) as caught:
-            run_program(rods(513))
+            run_program(rods(1025))
         self.assertEqual(caught.exception.code, 'PROGRAM_LIMIT')
         details = dict(caught.exception.details)
         # The error also names the program line of the rejected component.
@@ -46,9 +47,9 @@ class ShapeLimitTests(unittest.TestCase):
         for key in ('line', 'call_line', 'source_line'):
             details.pop(key, None)
         self.assertEqual(details, {
-            'limit_kind': 'shape_components', 'existing_components': 512,
-            'attempted_components': 513, 'max_components': 512,
-            'component': 'Rod512', 'component_kind': 'tube'})
+            'limit_kind': 'shape_components', 'existing_components': 1024,
+            'attempted_components': 1025, 'max_components': 1024,
+            'component': 'Rod1024', 'component_kind': 'tube'})
 
     def test_hash_unchanged_when_limit_changes(self):
         with patch.object(ShapeProgram, 'MAX_COMPONENTS', 128):
@@ -79,7 +80,7 @@ model.combine("All",[a,b])
         program = run_program(code)
         budget = component_budget(program)
         self.assertEqual(budget['component_count'], 3)
-        self.assertEqual(budget['remaining_components'], 509)
+        self.assertEqual(budget['remaining_components'], 1021)
         self.assertEqual(budget['expanded_complexity']['largest_component_body_instances'], 99)
 
     def test_create_rejects_before_any_cad_or_checkpoint(self):
@@ -88,20 +89,20 @@ model.combine("All",[a,b])
              patch.object(sw, 'create_new_part', side_effect=AssertionError('CAD before limit check')), \
              patch('solidworks_mcp.automation.shape_service.shutil.copyfile',
                    side_effect=AssertionError('Checkpoint before limit check')):
-            result = sw.execute_model_code(rods(513), mode='create', output_path='C:/limit.SLDPRT')
+            result = sw.execute_model_code(rods(1025), mode='create', output_path='C:/limit.SLDPRT')
         self.assertFalse(result['success'])
         self.assertEqual(result['data']['error']['code'], 'PROGRAM_LIMIT')
         self.assertFalse(result['data']['error']['details']['native_mutation_started'])
 
     def test_edit_code_patch_and_parameter_overrides(self):
-        self.assertEqual(len(run_program(apply_patch(rods(511), [{'old':'range(511)', 'new':'range(512)'}]))['nodes']),512)
-        self.assertEqual(len(run_program(rods(512), {'H':6})['nodes']),512)
+        self.assertEqual(len(run_program(apply_patch(rods(1023), [{'old':'range(1023)', 'new':'range(1024)'}]))['nodes']),1024)
+        self.assertEqual(len(run_program(rods(1024), {'H':6})['nodes']),1024)
         module = 'solidworks_mcp.automation.shape_service.'
-        for payload in ({'code':rods(513)}, {'patch':[{'old':'range(512)', 'new':'range(513)'}]}):
+        for payload in ({'code':rods(1025)}, {'patch':[{'old':'range(1024)', 'new':'range(1025)'}]}):
             with tempfile.TemporaryDirectory() as directory, ExitStack() as stack:
                 sw=SolidWorksAutomation()
                 path=Path(directory)/'part.SLDPRT'; path.write_bytes(b'original')
-                record={'source':rods(512), 'program':run_program(rods(512)), 'native':{}}
+                record={'source':rods(1024), 'program':run_program(rods(1024)), 'native':{}}
                 stack.enter_context(patch.object(sw,'get_active_doc',return_value=(SimpleNamespace(GetSaveFlag=False),None)))
                 stack.enter_context(patch.object(sw,'_get_doc_path',return_value=str(path)))
                 stack.enter_context(patch(module+'read_record',return_value=record))

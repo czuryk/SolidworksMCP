@@ -37,6 +37,8 @@ UNITS_MM = {'mm': 1., 'cm': 10., 'm': 1000., 'inch': 25.4}
 MODEL_TYPE = 'swImportStlVrmlModelType'
 IMPORT_UNITS = 'swImportStlVrmlUnits'                           # swLengthUnit_e: 0 = millimetres
 MAX_FACETS = 2000000
+FAULTY_SOLID = ('the surface of the mesh crosses itself or folds there, and a Boolean with this body fails: repair the mesh '
+                "and import it again, or import it with body='graphics' (an assembly measures it by its mesh)")
 MAX_SOLID_FACETS = 40000      # a solid body makes a face of every facet: minutes and a heavy part above this
 GRAPHICS_BODY = 7
 
@@ -88,8 +90,9 @@ def load_triangles(source, units='mm'):
 
 def clean_triangles(triangles):
     """(clean triangles, report): vertices welded (1e-6 of the size), degenerate and duplicate facets dropped,
-    winding made consistent and pointing out (trimesh.repair.fix_normals). Holes are never filled."""
+    winding made consistent and pointing out (facet_winding). Holes are never filled."""
     import trimesh
+    from ..facet_winding import outward
     span = float(np.ptp(triangles.reshape(-1, 3), axis=0).max()) or 1.
     mesh = trimesh.Trimesh(vertices=triangles.reshape(-1, 3), faces=np.arange(len(triangles) * 3).reshape(-1, 3),
                            process=False)
@@ -105,7 +108,7 @@ def clean_triangles(triangles):
     mesh.remove_unreferenced_vertices()
     consistent = bool(mesh.is_winding_consistent)
     before = mesh.faces.copy()
-    trimesh.repair.fix_normals(mesh, multibody=True)
+    mesh.faces = outward(mesh.vertices, mesh.faces)
     flipped = int(np.count_nonzero(np.any(before != mesh.faces, axis=1))) if before.shape == mesh.faces.shape else None
     watertight = bool(mesh.is_watertight)
     report = {'facets_in': int(len(triangles)), 'facets_out': int(len(mesh.faces)),
@@ -207,6 +210,16 @@ def _describe(automation, doc, source, kind, body, units, report, cleaned_sec, s
         answer['dialogs_closed'] = watch.closed
     if not kinds:
         answer['warning'] = 'SolidWorks made no body of the mesh'
+    if kinds.get('solid'):
+        # A closed mesh may still cross itself. SolidWorks makes a solid body of it all the same, one the kernel rejects
+        # (29.12.2026: six faults, and the answer named none).
+        from .model_inspection import kernel_fault_brief
+        unreadable = []
+        faults = kernel_fault_brief(automation, doc, unreadable=unreadable)
+        if faults:
+            answer.update(kernel_faults=faults, repair=FAULTY_SOLID)
+        if unreadable:
+            answer['kernel_unchecked'] = unreadable[:32]
     if save_as is not None:
         saved = automation.save_document(save_as)
         answer['saved'] = {'path': save_as, 'success': bool(saved.get('success')),

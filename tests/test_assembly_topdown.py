@@ -150,7 +150,9 @@ class ResolveAndDraftTests(unittest.TestCase):
 
     def test_a_draft_that_cannot_be_made_leaves_the_part_to_create(self):
         programs._DRAFTS.clear()
-        with patch('solidworks_mcp.shape_draft.draft_components', side_effect=RuntimeError('no draft')):
+        # On a busy computer the draft of another test took longer than part_drafts.WORTH_SEC and lay on disk.
+        with patch.dict('os.environ', {'SOLIDWORKS_MCP_PART_DRAFTS_MB': '0'}), \
+                patch('solidworks_mcp.shape_draft.draft_components', side_effect=RuntimeError('no draft')):
             drafted = programs.draft(compiled(folder=self.folder))
             actions = programs.part_actions(compiled(folder=self.folder))
         self.assertEqual([(item['code'], item['component']) for item in drafted['warnings']],

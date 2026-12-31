@@ -32,10 +32,10 @@ class DocumentActivationTests(unittest.TestCase):
             self.assertEqual(app.ActivateDoc3.call_count,0 if mode=='current' else 1)
 
 class FakeApp:
-    """Open documents by file name (saved) or title (unsaved); ActivateDoc3 switches the active one."""
+    """Open documents by path (saved) or title (unsaved); ActivateDoc3 switches the active one."""
 
     def __init__(self, docs, active):
-        self.docs = {(Path(d.path).name if d.path else d.title): d for d in docs}
+        self.docs = {(d.path or d.title): d for d in docs}
         self.ActiveDoc = active
         self.RevisionNumber = '34.2.1'
         self.OpenDoc6 = Mock(side_effect=lambda path, *args: next(d for d in docs if d.path == path))

@@ -52,11 +52,12 @@ def tessellation_vertices(body):
     One GetTessTriangles call per face. Tessellation vertices lie on the faces, so they never
     reach beyond the true extent; a chord can stay short of it by the display deviation.
     """
-    faces = list(com_get(body, 'GetFaces') or [])
+    from .com_lists import body_faces
+    faces = body_faces(body, ('GetTessTriangles',), typed)
     chunks, owners = [], []
     for index, face in enumerate(faces):
         try:
-            data = typed(face, 'IFace2').GetTessTriangles(True)
+            data = face.GetTessTriangles(True)
         except Exception as exc:
             if is_rpc_disconnect(exc):
                 raise
@@ -331,7 +332,8 @@ def body_extents(automation, doc, bodies):
         cached = _cached_mesh(automation, key, name)
         if cached is not None:
             try:
-                faces = list(com_get(body, 'GetFaces') or [])
+                from .com_lists import raw_array
+                faces = list(raw_array(body, 'GetFaces') or [])
                 if _mesh_matches(cached, faces, body):
                     triangles = np.asarray(cached['triangles'], dtype=float)
                     mesh = (triangles.reshape(-1, 3), np.repeat(np.asarray(cached['faces']), 3), faces)
@@ -646,14 +648,17 @@ def kernel_fault_brief(automation, doc, names=None, codes_limit=8, unreadable=No
     BODY from the early passes and broke every Boolean with it while feature_health answered healthy. unreadable (a
     list) collects the bodies whose Check3 could not be read: they are neither faulty nor checked (the review of
     6.46.0rc21 found them counted as checked and sound)."""
+    from .com_lists import every_solid_body, raw_array
     found = []
-    for body in automation._get_solid_bodies(doc) or []:
+    for body in every_solid_body(automation, doc):
         name = str(com_get(body, 'Name'))
         if names is not None and name not in names:
             continue
         try:
-            faults = typed(com_get(typed(body, 'IBody2'), 'Check3'), 'IFaultEntity')
-            count = int(com_get(faults, 'Count'))
+            # The answer is wrapped only for a body with faults: 5 of the 10 ms a sound body cost.
+            faults = raw_array(typed(body, 'IBody2'), 'Check3')
+            count = int(raw_array(faults, 'Count'))
+            faults = typed(faults, 'IFaultEntity') if count > 0 else None
         except Exception as exc:
             if is_rpc_disconnect(exc):
                 raise
@@ -714,11 +719,12 @@ def kernel_faults(automation, doc, ownership=None, names=None):
 
 def nearest_face(body, point_mm, owners=None):
     """The face of a body nearest to a point (mm): index, distance, point on it, feature and component."""
+    from .com_lists import body_faces
     owners = owners or {}
     best = None
-    for index, face in enumerate(com_get(body, 'GetFaces') or []):
+    for index, face in enumerate(body_faces(body, ('GetClosestPointOn',), typed)):
         try:
-            on_face = _closest_on_face(typed(face, 'IFace2'), point_mm)
+            on_face = _closest_on_face(face, point_mm)
         except Exception as exc:
             if is_rpc_disconnect(exc):
                 raise
@@ -787,7 +793,7 @@ def fault_action(item):
 
 
 PRINTABILITY_KEYS = {'min_wall_mm', 'up', 'up_direction', 'up_by_body', 'contact_tolerance_mm', 'accept', 'scale',
-                     'overhang_deg', 'bridge_max_mm'}
+                     'overhang_deg', 'bridge_max_mm', 'min_slot_mm'}
 
 
 def _scale(value, what):
@@ -924,7 +930,7 @@ def printability_options(value):
     if not isinstance(options, dict) or set(options) - PRINTABILITY_KEYS:
         raise ProgramError('INVALID_ARGUMENT',
                            'printability is true or {min_wall_mm, up, up_direction, up_by_body, contact_tolerance_mm, '
-                           'accept, scale, overhang_deg, bridge_max_mm}')
+                           'accept, scale, overhang_deg, bridge_max_mm, min_slot_mm}')
     from ..mesh_checks import DEFAULT_MIN_WALL_MM, OVERHANG_DEG, validate_accept
     scale = _scale(options.get('scale'), 'printability')
     overhang = options.get('overhang_deg', OVERHANG_DEG)
@@ -952,10 +958,14 @@ def printability_options(value):
     bridge = options.get('bridge_max_mm', BRIDGE_MAX_MM)
     if isinstance(bridge, bool) or not isinstance(bridge, (int, float)) or not 0 <= bridge <= 100:
         raise ProgramError('INVALID_ARGUMENT', 'bridge_max_mm is 0 (no bridges) to 100')
+    slot = options.get('min_slot_mm', 0.)
+    if isinstance(slot, bool) or not isinstance(slot, (int, float)) or not 0 <= slot <= 10:
+        raise ProgramError('INVALID_ARGUMENT', 'min_slot_mm is 0 (slots are not looked for) to 10')
     return {'min_wall_mm': options.get('min_wall_mm', DEFAULT_MIN_WALL_MM), 'up': up,
             'contact_tolerance_mm': options.get('contact_tolerance_mm', 0.),
             'accept': validate_accept(options.get('accept')), 'overhang_deg': float(overhang),
             'bridge_max_mm': float(bridge), **({'scale': scale} if scale != 1. else {}),
+            **({'min_slot_mm': float(slot)} if 'min_slot_mm' in options else {}),
             **({'up_others': others} if isinstance(up, dict) else {})}
 
 
@@ -966,6 +976,8 @@ def model_print_options(options):
     if scale != 1.:
         result['min_wall_mm'] = options['min_wall_mm'] / scale
         result['contact_tolerance_mm'] = options['contact_tolerance_mm'] / scale
+        from ..print_measures import MIN_SLOT_MM
+        result['min_slot_mm'] = options.get('min_slot_mm', MIN_SLOT_MM) / scale
         result['accept'] = [{**rule, 'min_mm': rule['min_mm'] / scale} for rule in options.get('accept') or []]
     return result
 
@@ -981,6 +993,9 @@ def with_print_scale(facts, scale):
         for spot in wall.get('thin_spots') or []:
             if isinstance(spot.get('thickness_mm'), (int, float)):
                 spot['thickness_print_mm'] = round(spot['thickness_mm'] * scale, 4)
+    for item in facts.get('narrow_slots') or []:
+        for spot in item['spots']:
+            spot['width_print_mm'] = round(spot['width_mm'] * scale, 4)
     support = facts.get('support') or {}
     for key in ('margin_mm',):
         if isinstance(support.get(key), (int, float)):
@@ -1048,7 +1063,7 @@ def component_boxes(record, names):
     return result
 
 
-def tessellation_report(automation, doc, facts, by_name, deviation_mm=.02):
+def tessellation_report(automation, doc, facts, by_name, deviation_mm=.02, record=None):
     """The STL mesh of every body as export_model writes it, checked like the export does.
 
     A failing body lists defect places (edge samples with their vertices) and whether one of the
@@ -1063,16 +1078,17 @@ def tessellation_report(automation, doc, facts, by_name, deviation_mm=.02):
     known = {fact['name']: {'bbox': fact['bbox'], 'volume': fact.get('volume')} for fact in facts
              if fact['name'] in bodies}
     with automation._stl_export_scope(doc, settings, bodies=bodies, facts=known) as session:
-        report = _tessellation_report(automation, doc, facts, by_name, deviation_mm, settings)
+        report = _tessellation_report(automation, doc, facts, by_name, deviation_mm, settings, record)
         batch = getattr(session, 'batch_report', None)
         if batch:
             report['stl_batch'] = batch
         return report
 
 
-def _tessellation_report(automation, doc, facts, by_name, deviation_mm, settings):
+def _tessellation_report(automation, doc, facts, by_name, deviation_mm, settings, record=None):
     from ..mesh_acceptance import inspect_mesh
     from ..mesh_cleanup import mesh_diagnostics
+    from .mesh_health import named_places
 
     def mesh_of(body, chosen):
         return automation._body_stl_triangles(doc, body, chosen)
@@ -1098,9 +1114,10 @@ def _tessellation_report(automation, doc, facts, by_name, deviation_mm, settings
                                                        'relative_volume_error', 'bbox_max_delta_mm')})
             try:
                 diagnostics = mesh_diagnostics(triangles, limit=5)
-                item['defect_places'] = [{'vertices_mm': [[round(v, 3) for v in point] for point in sample['vertices_mm']],
-                                          'incident_count': sample['incident_count']}
-                                         for sample in diagnostics['edge_samples']]
+                # Places with the components beside them, not loose edges.
+                item['defect_places'], places = named_places(triangles, record, fact['name'])
+                if places > len(item['defect_places']):
+                    item['defect_place_count'] = places
                 if diagnostics['degenerate_facets']:
                     item['degenerate_at_mm'] = [[round(float(v), 3) for v in triangles[i].mean(axis=0)]
                                                 for i in diagnostics['degenerate_facets'][:5]]
@@ -1133,7 +1150,7 @@ def _tessellation_report(automation, doc, facts, by_name, deviation_mm, settings
 
 def inspect_model(automation, document_path, expected_revision, components=None,
                   sections=None, precision='summary', body_pairs=None, printability=None, interference=None,
-                  insertion=None, motion=None, smoothness=None, full_facts=None):
+                  insertion=None, motion=None, smoothness=None, full_facts=None, checks=None):
     if precision not in {'summary', 'delivery', 'tessellation'}:
         raise ProgramError('INVALID_ARGUMENT', 'precision must be summary, delivery or tessellation')
     from .assembly_inspection import motion_options
@@ -1158,7 +1175,10 @@ def inspect_model(automation, document_path, expected_revision, components=None,
         # Interference and body_pairs of components; AS5: motion.
         from .assembly_inspection import inspect_assembly
         return inspect_assembly(automation, doc, document_path, revision, components, sections, precision,
-                                body_pairs, printability, interference, insertion, motion)
+                                body_pairs, printability, interference, insertion, motion, checks)
+    if checks is not None:
+        raise ProgramError('ASSEMBLY_REQUIRED', 'checks runs asm.check statements on an assembly: document_path names a '
+                           'part (insertion, motion and body_pairs measure its bodies)', document=str(document_path))
     if motion is not None and 'joints' not in motion:
         raise ProgramError('ASSEMBLY_REQUIRED', 'motion {moving, axis} turns or slides components of an assembly: '
                            'document_path names a part, whose bodies move by motion {joints: [{name, bodies, axis, '
@@ -1283,7 +1303,7 @@ def _inspect_bound(automation, doc, record, revision, document_path, components,
     if precision == 'tessellation':
         if any(fact.get('volume') is None for fact in facts):
             raise ProgramError('INVALID_ARGUMENT', 'precision=tessellation needs the body volumes')
-        tessellation = tessellation_report(automation, doc, facts, by_name)
+        tessellation = tessellation_report(automation, doc, facts, by_name, record=record)
     bbox = {'min': [min(f['bbox']['min'][i] for f in facts) for i in range(3)],
             'max': [max(f['bbox']['max'][i] for f in facts) for i in range(3)]}
     methods = {fact.get('bbox_method') for fact in facts}
@@ -1297,7 +1317,9 @@ def _inspect_bound(automation, doc, record, revision, document_path, components,
                                          if 'component' in item])
         meshes = document_meshes(automation, doc, {fact['name'] for fact in facts}, detail=True,
                                  cache_key=mesh_cache_key(doc, revision))
-        print_facts = with_print_scale(check_printability(meshes, components=boxes,
+        places = component_boxes(record, list((record.get('native') or {}).get('components') or {})) if record and \
+            printability.get('min_slot_mm', True) else None
+        print_facts = with_print_scale(check_printability(meshes, components=boxes, places=places,
                                                           **model_print_options(printability)),
                                        printability.get('scale', 1.))
     smooth_facts = None

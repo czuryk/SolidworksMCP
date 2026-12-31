@@ -695,7 +695,8 @@ def fit_primitive(points, normals, kind):
     from scipy.optimize import least_squares
     centroid = points.mean(axis=0)
     if kind == 'plane':
-        _, _, vt = np.linalg.svd(points - centroid)
+        # Without full_matrices=False numpy also makes a square matrix of all points: 4 GB for 23 000, 29 GB for 60 000.
+        _, _, vt = np.linalg.svd(points - centroid, full_matrices=False)
         normal = vt[2]
         if normal @ normals.mean(axis=0) < 0:
             normal = -normal
@@ -867,7 +868,8 @@ def probe_symmetry(reference, zone, axes):
         for _ in range(8):
             mirrored = points.copy()
             mirrored[:, index] = 2 * offset - mirrored[:, index]
-            distance, nearest = surface.signed_distance(mirrored)
+            # On the way the median decides; the exact distances of every round took minutes on 510 962 facets.
+            distance, nearest = surface.signed_distance(mirrored, exact=False)
             history.append(float(np.median(np.abs(distance))))
             # Move the plane by half the mean signed offset along the axis of the matched points.
             closest_axis = mirrored[:, index] - distance * surface.normals[nearest][:, index]
@@ -877,16 +879,19 @@ def probe_symmetry(reference, zone, axes):
                 break
         mirrored = points.copy()
         mirrored[:, index] = 2 * offset - mirrored[:, index]
-        distance, _ = surface.signed_distance(mirrored)
+        # Exact where the plane is about a symmetry; elsewhere the distances are millimetres and an upper bound will do.
+        distance, _ = surface.signed_distance(mirrored, exact=history[-1] <= .2)
         absolute = np.abs(distance)
         results.append({'plane': f'{axis} = {offset:.4f}', 'axis': axis, 'offset_mm': round(offset, 4),
                         'mean_mm': round(float(absolute.mean()), 4), 'median_mm': round(float(np.median(absolute)), 4),
                         'p95_mm': round(float(np.percentile(absolute, 95)), 4),
                         'share_within_0_2mm': round(float((absolute <= .2).mean()), 4)})
-    results.sort(key=lambda r: r['median_mm'])
+    # By the mean: the median is 0 for every plane that half of the surface is symmetric about (a plate with a boss at
+    # one side), and the first of them was named the best.
+    results.sort(key=lambda r: (r['mean_mm'], r['median_mm']))
     return {'candidates': results, 'best': results[0]['plane'] if results else None,
             'method': 'mirror the sampled surface in each axis plane, refine the offset, measure the mirrored samples '
-                      'against the surface (median and p95 distance)'}
+                      'against the surface (mean, median and p95 distance); the least mean is the best'}
 
 
 # ---------------------------------------------------------------------------------------------
@@ -971,11 +976,21 @@ def fit_scale(triangles, size_mm):
     return float(size_mm) / extent
 
 
+def _corners(segment):
+    """The points of a segment without its last, which the next segment starts with."""
+    kind, *rest = segment
+    if kind == 'circle':
+        (u, v), radius = rest
+        return [(u + radius * math.cos(k * math.pi / 8.), v + radius * math.sin(k * math.pi / 8.)) for k in range(16)]
+    return rest[0][:-1] if kind == 'spline' else rest[:-1]
+
+
 def probe_planes(reference, zone, limit=12, min_area_mm2=1.):
     """Flat regions: facets of one normal (within about 1 degree) and one offset (0.05 mm), largest first, each with
-    its normal, offset, area, box and the convex outline of its points (model mm) - the flat faces of a low-poly
-    model ready for a plane of the program."""
-    from .print_project.geometry import hull2d
+    its normal, offset, area, box and true border: notches and holes stay - the flat
+    faces of a low-poly model ready for a plane of the program."""
+    from .mesh_faces import Welded, border_loops, segments_of
+    from .mesh_numbers import _area, _counted, _segments, _written, plane_of
     triangles = reference if zone is None else reference[_in_zone(reference, zone)]
     cross = np.cross(triangles[:, 1] - triangles[:, 0], triangles[:, 2] - triangles[:, 0])
     area = np.linalg.norm(cross, axis=1) / 2.
@@ -995,20 +1010,30 @@ def probe_planes(reference, zone, limit=12, min_area_mm2=1.):
         n = normal[members].mean(axis=0)
         n /= np.linalg.norm(n)
         points = triangles[members].reshape(-1, 3)
-        u = np.cross(n, [1., 0., 0.] if abs(n[0]) < .9 else [0., 1., 0.])
-        u /= np.linalg.norm(u)
-        v = np.cross(n, u)
         centre = points.mean(axis=0)
-        flat = np.column_stack([(points - centre) @ u, (points - centre) @ v])
-        hull = hull2d(flat)
-        outline = [[round(float(x), 3) for x in centre + a * u + b * v] for a, b in hull[:48]]
+        plane = plane_of({'origin': (n * float(centre @ n)).tolist(), 'normal': n.tolist()})
+        piece, loops = Welded(triangles[members]), []
+        for corners, closed in border_loops(piece, np.arange(len(piece.faces))):
+            local = piece.points[corners] - plane['origin']
+            flat = np.column_stack([local @ plane['x'], local @ plane['y']])
+            if closed and abs(_area(flat)) > 1e-6:
+                loops.append((_area(flat), _segments(segments_of(flat, True, .05))))
+        # The face lies on the left of its border: a loop that runs the other way round is a hole in it.
+        loops.sort(key=lambda item: -item[0])
+        segments = [segment for _, loop in loops for segment in loop]
+
+        flat = np.array([at for segment in (loops[0][1] if loops else ()) for at in _corners(segment)][:96]).reshape(-1, 2)
+        outline = np.round(plane['origin'] + flat @ np.array([plane['x'], plane['y']]), 3).tolist()
         found.append({'normal': [round(float(x), 5) for x in n], 'offset_mm': round(float(np.dot(centre, n)), 4),
                       'area_mm2': round(total, 3), 'facets': len(members),
                       'bbox_mm': [[round(float(x), 3) for x in points.min(axis=0)],
                                   [round(float(x), 3) for x in points.max(axis=0)]],
-                      'outline_mm': outline})
-    return {'planes': found, 'method': 'facets grouped by normal (0.02) and offset (0.05 mm); outline: convex hull '
-                                       'of the facets of the plane'}
+                      'outline_mm': outline, 'plane': _written(plane),
+                      'border': ' + '.join(('hole: ' if size < 0 else '') + _counted(loop) for size, loop in loops[:12]),
+                      **({'segments': segments} if len(segments) <= 24 else {})})
+    return {'planes': found, 'method': 'facets grouped by normal (0.02) and offset (0.05 mm); outline_mm: corners of the '
+                                       'largest border; segments: all borders for model.outline on plane (left out above '
+                                       '24: expert_tools mesh_geometry(mode="cad_faces") gives them)'}
 
 
 def probe_centerline(reference, zone, inlier_mm=None):
@@ -1036,7 +1061,6 @@ def probe_outline(reference, zone, frame, section=False, simplify_mm=.05):
     coordinates of the program (Front: X, Y; Top: X, -Z; Right: -Z, Y; or {origin, normal, x_dir}): outer loops and
     holes ready for model.outline(..., coords='plane') (R-12: built in shapely outside the server)."""
     from shapely.geometry import Polygon
-    from shapely.ops import unary_union
     if isinstance(frame, dict) and frame.get('plane') in NAMED_FRAMES and len(frame) == 1:
         frame = frame['plane']
     if isinstance(frame, str) and frame in NAMED_FRAMES:
@@ -1053,25 +1077,25 @@ def probe_outline(reference, zone, frame, section=False, simplify_mm=.05):
                            '{origin, normal, x_dir}')
     triangles = reference if zone is None else reference[_in_zone(reference, zone)]
     if section:
-        import trimesh
-        mesh = trimesh.Trimesh(*_indexed(triangles), process=True)
-        cut = mesh.section(plane_origin=origin, plane_normal=n)
-        if cut is None:
+        # An open mesh (a missing face, a zone cut out of a hull) gave no polygons.
+        from .mesh_faces import Welded, strips
+        from .mesh_numbers import _joined, section_chains
+        mesh = Welded(triangles)
+        plane = {'origin': origin, 'x': x, 'y': y, 'normal': n}
+        chains, joins = _joined(section_chains(mesh, strips(mesh)[1], plane), math.inf)
+        if not chains:
             return {'polygons': [], 'note': 'the plane does not cut the zone'}
-        shapes = []
-        for path in cut.discrete:
-            points = np.asarray(path, float)
-            flat = np.column_stack([(points - origin) @ x, (points - origin) @ y])
-            if len(flat) >= 3:
-                shapes.append(Polygon(flat).buffer(0))
-        region = unary_union(shapes) if shapes else None
+        region = None
+        # Loops one inside the other: every second one is a hole.
+        for shape in sorted((Polygon(np.column_stack([(points - origin) @ x, (points - origin) @ y])).buffer(0)
+                             for points, _ in chains), key=lambda item: -item.area):
+            region = shape if region is None else region.symmetric_difference(shape)
+        parts = list(region.geoms) if hasattr(region, 'geoms') else [region]
     else:
-        flat = np.stack([(triangles - origin) @ x, (triangles - origin) @ y], axis=-1)
-        cross = (flat[:, 1, 0] - flat[:, 0, 0]) * (flat[:, 2, 1] - flat[:, 0, 1]) - \
-            (flat[:, 1, 1] - flat[:, 0, 1]) * (flat[:, 2, 0] - flat[:, 0, 0])
-        region = unary_union([Polygon(tri) for tri in flat[np.abs(cross) > 1e-9]])
+        from .projected_outline import covered
+        parts = covered(np.stack([(triangles - origin) @ x, (triangles - origin) @ y], axis=-1))
     polygons = []
-    for part in ([] if region is None else (list(region.geoms) if hasattr(region, 'geoms') else [region])):
+    for part in parts:
         if part.geom_type != 'Polygon' or part.area < 1e-6:
             continue
         part = part.simplify(simplify_mm)
@@ -1080,7 +1104,9 @@ def probe_outline(reference, zone, frame, section=False, simplify_mm=.05):
                                    for ring in part.interiors],
                          'area_mm2': round(float(part.area), 3)})
     polygons.sort(key=lambda item: -item['area_mm2'])
+    gaps = [{'gap_mm': round(gap, 4), 'from': _round(a), 'to': _round(b)} for a, b, gap in joins] if section else []
     return {'frame': frame, 'section': bool(section), 'polygons': polygons[:32],
+            **({'open_mesh': True, 'closed_by_lines': gaps[:20]} if gaps else {}),
             'note': "model.outline(name, plane, [('line', a, b) ...], coords='plane') takes each outer loop and its "
                     'holes'}
 

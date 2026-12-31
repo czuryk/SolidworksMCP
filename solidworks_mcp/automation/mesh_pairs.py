@@ -4,10 +4,10 @@ A bought part is often a mesh imported as graphics (an AMS module, a hinge, a ho
 so the body copies the checks measure (build_assembly._placed_copies) leave it out, and since H-03 it fails the checks
 as UNMEASURED. Here such a component is measured by a triangle mesh in part coordinates, placed by its Transform2:
 the mesh kept beside the part when import_file made it (<part>.mesh.stl), or the file asm.part(..., mesh=...) names.
-The other side of a pair is the display tessellation of its body copies (native_mesh.body_mesh). Two closed meshes
-are compared exactly by manifold3d (overlap volume and box, the least gap); an open mesh gives the least distance of
-its vertices to the other mesh (trimesh), and a distance near zero is an UNKNOWN overlap, never a pass. Every pair
-measured this way says method: mesh.
+The other side of a pair is the display tessellation of its body copies (native_mesh.body_mesh). The overlap of two
+closed meshes is their Boolean (manifold3d: volume and box), the distance of any two is the least one of their triangles
+(mesh_gap). An open mesh has no volume: where it crosses the other, touches it or lies wholly inside a closed one the
+overlap is UNKNOWN, never a pass. Every pair measured this way says method: mesh.
 """
 
 from __future__ import annotations
@@ -16,6 +16,8 @@ from pathlib import Path
 
 import numpy as np
 
+from ..cache_budget import WeighedCache
+from ..mesh_gap import Surface, least_gap, piece_points, winding
 from .motion_rules import affine
 
 CONTACT_MM = 1e-3            # a gap below this between two meshes is contact (tessellation noise)
@@ -54,6 +56,8 @@ def solid_of(triangles):
 class MeshItem:
     """A component (or a group of body copies) as triangles in assembly mm, with its closed solid when it closes."""
 
+    _surface = _moved_from = None
+
     def __init__(self, name, triangles, solid=None, source=None):
         """solid: the closed solid if known, False to skip building it (it is set after), None to build it."""
         self.name = name
@@ -68,6 +72,14 @@ class MeshItem:
     def closed(self):
         return self.solid is not None
 
+    @property
+    def surface(self):
+        """Its triangles in their tree of boxes, sorted once: a moved item takes the order over."""
+        if self._surface is None:
+            source = self._moved_from
+            self._surface = Surface(self.triangles) if source is None else source[0].surface.moved(source[1])
+        return self._surface
+
     def moved(self, array):
         """The item moved by an ArrayData placement (a joint position relative to the start pose)."""
         m = np.asarray(affine(array), dtype=float)
@@ -75,6 +87,7 @@ class MeshItem:
         item.name, item.source = self.name, self.source
         item.triangles = self.triangles @ m[:, :3].T + m[:, 3]
         item.solid = self.solid.transform(m.tolist()) if self.solid is not None else None
+        item._moved_from = self, m
         points = item.triangles.reshape(-1, 3)
         item.box = [*points.min(axis=0).tolist(), *points.max(axis=0).tolist()]
         return item
@@ -86,105 +99,75 @@ def box_gap(a, b):
     return float(np.sqrt(sum(g * g for g in gaps)))
 
 
-def _vertex_distance(a, b):
-    """The least distance of the vertices of each mesh to the surface of the other (trimesh), with the points."""
-    import trimesh
-    best = None
-    for one, other in ((a, b), (b, a)):
-        target = trimesh.Trimesh(vertices=other.triangles.reshape(-1, 3),
-                                 faces=np.arange(len(other.triangles) * 3).reshape(-1, 3), process=False)
-        points = np.unique(np.round(one.triangles.reshape(-1, 3), 6), axis=0)
-        if len(points) > 20000:
-            points = points[np.linspace(0, len(points) - 1, 20000).astype(int)]
-        closest, distance, _ = trimesh.proximity.closest_point(target, points)
-        index = int(np.argmin(distance))
-        if best is None or distance[index] < best[0]:
-            best = (float(distance[index]), points[index].tolist(), closest[index].tolist())
-    return best
-
-
-def _trimesh_of(item):
-    import trimesh
-    return trimesh.Trimesh(vertices=item.triangles.reshape(-1, 3), faces=np.arange(len(item.triangles) * 3).reshape(-1, 3),
-                           process=False)
-
-
-def surfaces_cross(a, b):
-    """Whether the surfaces of two meshes cross: an edge of one passes through a facet of the other (rays along the
-    edges of each, trimesh). Two open meshes can cross where neither has a vertex near the other."""
-    for one, other in ((a, b), (b, a)):
-        target = _trimesh_of(other)
-        tri = one.triangles
-        starts = np.concatenate([tri[:, 0], tri[:, 1], tri[:, 2]])
-        ends = np.concatenate([tri[:, 1], tri[:, 2], tri[:, 0]])
-        vectors = ends - starts
-        lengths = np.linalg.norm(vectors, axis=1)
-        keep = lengths > 1e-9
-        if not keep.any():
+def _lies_inside(a, b):
+    """Whether one of two meshes that do not cross, an open one, lies inside the other, a closed one."""
+    from .pair_order import BOX_SLACK_MM
+    for mesh, body in ((a, b), (b, a)):
+        if mesh.closed or not body.closed or not all(mesh.box[i] >= body.box[i] - BOX_SLACK_MM and
+                                                     mesh.box[i + 3] <= body.box[i + 3] + BOX_SLACK_MM
+                                                     for i in range(3)):
             continue
-        starts, vectors, lengths = starts[keep], vectors[keep], lengths[keep]
-        locations, rays, _ = target.ray.intersects_location(starts, vectors / lengths[:, None], multiple_hits=False)
-        if len(rays):
-            reach = np.linalg.norm(locations - starts[rays], axis=1)
-            if np.any(reach <= lengths[rays] + 1e-9):
-                return True
+        if np.any(np.abs(winding(piece_points(mesh.triangles), body.triangles)) > .5):
+            return True
     return False
 
 
-def pair_evidence(a, b, min_clearance_mm=0.):
+def pair_evidence(a, b, min_clearance_mm=0., within=None):
     """measure_pair of two mesh items: {relation, intersection_volume_mm3, clearance_mm, closest_points_mm,
     intersection_box_mm, errors, method: 'mesh', closed}. OVERLAP, CONTACT_OR_NEAR, SEPARATED, or UNKNOWN when an
-    open mesh touches the other (its overlap cannot be measured)."""
+    open mesh crosses or touches the other or lies inside it (its overlap cannot be measured). within: a pair farther
+    apart than this is SEPARATED without a clearance (None): the search for the nearest pair knows a nearer one."""
     evidence = {'relation': 'UNKNOWN', 'intersection_volume_mm3': None, 'clearance_mm': None, 'errors': [],
                 'method': 'mesh', 'closed': [a.closed, b.closed]}
-    if a.closed and b.closed:
-        common = a.solid ^ b.solid
-        volume = 0. if common.is_empty() else float(common.volume())
+    exact = a.closed and b.closed
+    if exact:
+        common = a.solid ^ b.solid if box_gap(a.box, b.box) <= 0. else None
+        volume = 0. if common is None or common.is_empty() else float(common.volume())
         evidence['intersection_volume_mm3'] = volume
         if volume > VOLUME_EPS_MM3:
             evidence.update(relation='OVERLAP', clearance_mm=0., interference=True,
                             intersection_box_mm=[round(float(v), 4) for v in common.bounding_box()])
             return evidence
-        search = box_gap(a.box, b.box) + max(float(min_clearance_mm), 1.) * 2 + 10.
-        gap = float(a.solid.min_gap(b.solid, search))
-        evidence.update(clearance_mm=gap, interference=False,
-                        relation='SEPARATED' if gap > CONTACT_MM else 'CONTACT_OR_NEAR')
-        return evidence
     try:
-        if box_gap(a.box, b.box) <= CONTACT_MM and surfaces_cross(a, b):
-            evidence['errors'].append({'code': 'OPEN_MESH_OVERLAP_UNKNOWN',
-                                       'message': 'the surfaces cross and an open mesh has no inside: the overlap '
-                                                  'cannot be measured'})
-            evidence['clearance_mm'] = 0.
-            return evidence
-        distance, p, q = _vertex_distance(a, b)
+        distance, p, q = least_gap(a.surface, b.surface, np.inf if within is None else float(within),
+                                   (a.solid, b.solid) if exact else None)
+        unknown = None if exact else 'the open mesh crosses or touches the other' if distance <= CONTACT_MM else \
+            'the open mesh lies inside the other' if _lies_inside(a, b) else None
     except Exception as exc:
         evidence['errors'].append({'code': 'MESH_DISTANCE_FAILED', 'message': str(exc)[:200]})
         return evidence
-    # Vertices against surfaces both ways: the least distance of two surfaces that do not cross, to the tessellation.
-    evidence.update(clearance_mm=distance, closest_points_mm=[p, q], approximate=True)
-    if distance > CONTACT_MM:
-        evidence['relation'] = 'SEPARATED' if distance > min_clearance_mm or min_clearance_mm <= 0 else \
-            'CONTACT_OR_NEAR'
-        evidence['interference'] = False
-    else:
+    if unknown:
+        evidence['clearance_mm'] = distance if distance <= CONTACT_MM else 0.
         evidence['errors'].append({'code': 'OPEN_MESH_OVERLAP_UNKNOWN',
-                                   'message': 'an open mesh touches the other: whether they overlap cannot be measured'})
+                                   'message': f'{unknown}: an open mesh has no volume, how far they overlap cannot be '
+                                              'measured'})
+        return evidence
+    evidence.update(interference=False, relation='SEPARATED')
+    if p is not None:
+        near = CONTACT_MM if exact else max(CONTACT_MM, min_clearance_mm)
+        evidence.update(clearance_mm=distance, closest_points_mm=[p, q],
+                        relation='SEPARATED' if distance > near else 'CONTACT_OR_NEAR')
     return evidence
 
 
 def mesh_source(component_path, bound=None):
     """The mesh file of a graphics component: the one the program binds (asm.part(..., mesh=)), else the mesh kept
-    beside its part by import_file (<part>.mesh.stl); None without one."""
+    beside its part by import_file or bind_mesh (<part>.mesh.stl), else the one read from SolidWorks before
+    (graphics_mesh); None without one."""
     if bound:
         path = Path(bound)
         return path if path.is_file() else None
+    if not component_path:
+        return None
     from .mesh_import import mesh_sidecar
-    path = mesh_sidecar(component_path) if component_path else None
-    return path if path is not None and path.is_file() else None
+    path = mesh_sidecar(component_path)
+    if path.is_file():
+        return path
+    from .assembly_program import cached_part_mesh
+    return cached_part_mesh(component_path)
 
 
-_PART_MESHES = {}
+_PART_MESHES = WeighedCache('meshes of parts', .05, 16)
 
 
 def part_triangles(path):
@@ -192,11 +175,13 @@ def part_triangles(path):
     from .mesh_import import read_stl
     stat = Path(path).stat()
     key = (str(Path(path).resolve()).lower(), stat.st_size, stat.st_mtime_ns)
-    if key not in _PART_MESHES:
-        if len(_PART_MESHES) > 16:
-            _PART_MESHES.clear()
-        _PART_MESHES[key] = read_stl(path)
-    return _PART_MESHES[key]
+    found = _PART_MESHES.get(key)
+    if found is None:
+        found = read_stl(path)
+        _PART_MESHES.put(key, found)
+    else:
+        _PART_MESHES.touch(key)
+    return found
 
 
 def component_item(item, name, bound=None):

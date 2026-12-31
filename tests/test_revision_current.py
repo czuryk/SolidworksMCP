@@ -57,7 +57,8 @@ class RevisionDetailTests(unittest.TestCase):
     def test_detail_revision_takes_no_other_argument(self):
         automation = Mock()
         automation._error.side_effect = lambda code, message, **kw: {'success': False, 'error_name': code}
-        answer = dispatch_new_tool(automation, 'get_model_context', {'detail': 'revision', 'include_source': True})
+        answer = dispatch_new_tool(automation, 'get_model_context', {'detail': 'revision',
+                                                                     'check_edit_compatibility': True})
         self.assertEqual(answer['error_name'], 'INVALID_ARGUMENT')
 
     def test_defaults_the_desktop_bridge_fills_in_are_no_request(self):

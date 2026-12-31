@@ -158,7 +158,7 @@ class FakeApp:
         return next((doc for doc in self.documents if doc.GetPathName.lower() == str(name).lower()), None)
 
     def ActivateDoc3(self, name, *args):
-        doc = next((d for d in self.documents if d.GetTitle == name), None)
+        doc = next((d for d in self.documents if name in (d.GetPathName or d.GetTitle,)), None)
         if doc is not None:
             self.ActiveDoc = doc
         return doc, 0
@@ -363,7 +363,8 @@ class DirtyAssemblyTests(unittest.TestCase):
         self.assertEqual(facts['feature_count'], {'record': 12, 'now': 13})
 
     def test_an_unsaved_part_is_named(self):
-        self.assertEqual(self.reason(self.state(unsaved=True)), ('unsaved_parts', {'unsaved_components': ['Arms-1']}))
+        self.assertEqual(self.reason(self.state(unsaved=True)),
+                         ('unsaved_parts', {'unsaved_components': ['Arms-1'], 'unsaved_documents': ['x.SLDPRT']}))
 
     def test_no_record(self):
         self.assertEqual(self.reason(self.state(), record={}), ('no_program_record', {}))
@@ -840,6 +841,7 @@ class EditOverheadTests(unittest.TestCase):
         hint = overhead_hint(timings)
         self.assertEqual((hint['stage'], hint['native_ms']), ('appearance', 5000))
         self.assertIsNone(overhead_hint({'native_update': 90000, 'checks': 5000}))
+        self.assertIsNone(overhead_hint({'delete': 30000, 'native_update': 20000, 'checks': 15000}))
         self.assertIsNone(overhead_hint({'preflight': 3000, 'native_update': 1000}))     # short edits say nothing
 
     def test_only_the_changed_bodies_are_repainted(self):
@@ -872,12 +874,12 @@ class SmallAnswersTests(unittest.TestCase):
     def test_limits_of_constructors_name_the_count_and_the_way_around(self):
         from solidworks_mcp.error_actions import recovery_actions
         from solidworks_mcp.shape_program import ProgramError, run_program
-        points = ', '.join(f'({i}, 0, 0)' for i in range(30))
+        points = ', '.join(f'({i}, 0, 0)' for i in range(70))
         with self.assertRaises(ProgramError) as caught:
             run_program(f"model.tube('Pipe', [{points}], 2)\n")
         details = caught.exception.details
-        self.assertEqual((details['component'], details['points']), ('Pipe', 30))
-        self.assertIn('2-24', recovery_actions('INVALID_PATH', 'execute_model_code', {}, details)[0]['why'])
+        self.assertEqual((details['component'], details['points']), ('Pipe', 70))
+        self.assertIn('2-64', recovery_actions('INVALID_PATH', 'execute_model_code', {}, details)[0]['why'])
         outline = ', '.join(f'({i}, {i % 2})' for i in range(70))
         with self.assertRaises(ProgramError) as caught:
             run_program(f"model.prism('Comb', [{outline}], 2, axis='Z')\n")
@@ -1098,7 +1100,8 @@ class ReplaceCreateTests(unittest.TestCase):
                                                          document_path=str(self.part), replace=True)
         self.assertFalse(answer['success'])
         self.assertEqual(answer.get('error_name'), 'INVALID_ARGUMENT')
-        assembly = server.sw_automation.execute_model_code(code="asm = assembly('A')", mode='create', replace=True,
+        # An assembly program takes it too (tests/test_history_2026_12_27.py).
+        assembly = server.sw_automation.execute_model_code(code="asm = assembly('A')", mode='analyze', replace=True,
                                                            output_path=str(self.part.with_suffix('.SLDASM')))
         self.assertEqual(assembly.get('error_name'), 'INVALID_ARGUMENT')
         from solidworks_mcp.error_actions import recovery_actions

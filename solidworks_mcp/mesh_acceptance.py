@@ -52,22 +52,60 @@ def classify_bbox_failure(worst, tolerance, on_body_mm=None):
                            'dropped, or a native extreme on a tiny face; look at the native point'}
 
 
+def unique_rows(rows):
+    """(the different rows in order, the row each one is, how often it occurs) of an array of whole numbers: what
+    np.unique(rows, axis=0) answers, sorted column by column instead of row against row."""
+    order = np.lexsort(rows.T[::-1])
+    ordered = rows[order]
+    first = np.ones(len(rows), bool)
+    first[1:] = (ordered[1:] != ordered[:-1]).any(axis=1)
+    inverse = np.empty(len(rows), np.int64)
+    inverse[order] = np.cumsum(first) - 1
+    return ordered[first], inverse, np.diff(np.append(np.flatnonzero(first), len(rows)))
+
+
+def loose_vertices(faces, count):
+    """One bool per vertex (count of them): its facets are not one closed fan around it.
+
+    Every facet at a vertex joins its two other corners; these links must be one ring: a bow tie gives several, the rim of
+    an open mesh a line, an edge of more than two facets a fork."""
+    from scipy.sparse import coo_matrix
+    from scipy.sparse.csgraph import connected_components
+    faces = np.asarray(faces, np.int64)
+    at = np.tile(faces.ravel(), 2)
+    ends = np.concatenate((np.roll(faces, -1, axis=1).ravel(), np.roll(faces, -2, axis=1).ravel()))
+    nodes, index = np.unique(at * count + ends, return_inverse=True)        # a corner as a vertex sees it
+    vertex, half = nodes // count, len(index) // 2
+    low, high = np.minimum(index[:half], index[half:]), np.maximum(index[:half], index[half:])
+    links = np.unique(low * len(nodes) + high)
+    low, high = links // len(nodes), links % len(nodes)
+    met = np.bincount(low, minlength=len(nodes)) + np.bincount(high[low != high], minlength=len(nodes))
+    rings, label = connected_components(coo_matrix((np.ones(len(low), np.int8), (low, high)), shape=(len(nodes),) * 2),
+                                        directed=False)
+    owner = np.zeros(rings, np.int64)
+    owner[label] = vertex
+    loose = np.bincount(owner, minlength=count) > 1
+    loose[vertex[met != 2]] = True
+    return loose
+
+
 def inspect_mesh(triangles, expected_volume, native_bbox, deviation_mm, native_points=None, allow_split_edges=False):
     triangles = np.asarray(triangles, dtype=np.float64)
     if triangles.ndim != 3 or triangles.shape[1:] != (3,3) or not len(triangles) or not np.isfinite(triangles).all():
         raise ValueError('Invalid exported triangles')
     # Float32 STL coordinates have finite precision. Quantization is only an
     # adjacency test; coordinates/files are never welded or rewritten.
-    extent = float(np.max(np.ptp(triangles.reshape(-1,3), axis=0)))
     tolerance = max(1e-6, float(np.max(np.abs(triangles)))*2e-7)
-    vertices, inverse = np.unique(np.rint(triangles.reshape(-1,3)/tolerance).astype(np.int64), axis=0, return_inverse=True)
+    vertices, inverse, _ = unique_rows(np.rint(triangles.reshape(-1,3)/tolerance).astype(np.int64))
     faces = inverse.reshape(-1,3)
     cross = np.cross(triangles[:,1]-triangles[:,0], triangles[:,2]-triangles[:,0])
     area2 = np.linalg.norm(cross, axis=1)
     degenerate = int(np.count_nonzero((faces[:,0]==faces[:,1]) | (faces[:,1]==faces[:,2]) |
                                     (faces[:,2]==faces[:,0]) | (area2<=1e-14)))
     ordered = np.concatenate((faces[:,[0,1]], faces[:,[1,2]], faces[:,[2,0]]))
-    edges, edge_map, counts = np.unique(np.sort(ordered, axis=1), axis=0, return_inverse=True, return_counts=True)
+    # One number per edge (and per facet below) sorts ten times quicker than rows.
+    low, high = np.sort(ordered, axis=1).T
+    edges, edge_map, counts = np.unique(low*len(vertices)+high, return_inverse=True, return_counts=True)
     balance = np.bincount(edge_map, weights=np.where(ordered[:,0]<ordered[:,1],1,-1))
     boundary = int(np.count_nonzero(counts==1)); nonmanifold = int(np.count_nonzero(counts>2))
     # Two shells touching along an edge give an edge of four facets, two
@@ -75,30 +113,17 @@ def inspect_mesh(triangles, expected_volume, native_bbox, deviation_mm, native_p
     # take it. allow_split_edges accepts such edges and their vertices.
     split = (counts==4)&(balance==0)
     split_count = int(np.count_nonzero(split))
-    split_vertices = set(np.unique(edges[split]).tolist()) if split_count else set()
     if allow_split_edges:
         nonmanifold -= split_count
     winding = int(np.count_nonzero((counts==2)&(balance!=0)))
-    duplicate = len(faces)-len(np.unique(np.sort(faces,axis=1),axis=0))
+    corners = np.sort(faces, axis=1)
+    duplicate = len(faces)-len(unique_rows(np.column_stack((corners[:,0]*len(vertices)+corners[:,1], corners[:,2])))[0])
     # A closed edge graph can still contain a bow-tie vertex. Its link must be
     # one cycle; multiple cycles indicate disconnected local surface fans.
-    links = [[] for _ in vertices]
-    for a,b,c in faces:
-        links[a].append((int(b),int(c))); links[b].append((int(c),int(a))); links[c].append((int(a),int(b)))
-    bad_vertices = 0
-    for index, link in enumerate(links):
-        if allow_split_edges and index in split_vertices:
-            continue
-        adjacency = {}
-        for a,b in link:
-            adjacency.setdefault(a,set()).add(b); adjacency.setdefault(b,set()).add(a)
-        if not adjacency: continue
-        seen=set(); pending=[next(iter(adjacency))]
-        while pending:
-            v=pending.pop()
-            if v in seen:continue
-            seen.add(v);pending.extend(adjacency[v]-seen)
-        if len(seen)!=len(adjacency) or any(len(n)!=2 for n in adjacency.values()):bad_vertices+=1
+    loose = loose_vertices(faces, len(vertices))
+    if allow_split_edges and split_count:
+        loose[np.concatenate((edges[split]//len(vertices), edges[split]%len(vertices)))] = False
+    bad_vertices = int(np.count_nonzero(loose))
     origin = triangles.reshape(-1,3).mean(axis=0)
     shifted = triangles-origin
     volume = float(np.einsum('ij,ij->i', shifted[:,0],np.cross(shifted[:,1],shifted[:,2])).sum()/6)

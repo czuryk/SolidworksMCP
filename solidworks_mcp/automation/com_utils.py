@@ -129,17 +129,24 @@ def release_command_in_progress(app, limit=256):
     return writes
 
 @contextmanager
-def read_scope(automation):
-    """command_scope for a batch of reads when the automation has a real SolidWorks application.
+def app_scope(app):
+    """command_scope for a batch of reads of a SolidWorks application; it never connects to one.
 
     On a large part every COM read outside the scope costs 0.1-0.4 s, inside it about a
-    millisecond. Without a typed application (an offline double) the reads run unscoped.
+    millisecond. The paths of 25 open documents took 2.2 s, twice in every call of the server
+    (30.12.2026). Without a typed application (an offline double) the reads run unscoped.
     """
-    app = getattr(automation, 'app', None) if automation is not None else None
     if app is None or typed(app, "ISldWorks") is None:
         yield
         return
     with command_scope(app):
+        yield
+
+
+@contextmanager
+def read_scope(automation):
+    """app_scope for the application of an automation."""
+    with app_scope(getattr(automation, 'app', None) if automation is not None else None):
         yield
 
 
@@ -521,12 +528,18 @@ def resolve_solidworks_constant(name):
     return int(value)
 
 
+# Interfaces a document and the application keep: they are asked for again with every feature looked up and every scope
+# entered, and pywin32 asks the object itself each time (QueryInterface, 3 ms, ten times a read; 29.12.2026).
+KEPT_INTERFACES = frozenset({'ISldWorks', 'IModelDoc2', 'IPartDoc', 'IAssemblyDoc', 'IDrawingDoc'})
+
+
 def typed(obj, interface_name):
     """
     Wrap a COM object into a typed makepy interface, e.g.
     typed(doc.FeatureManager, "IFeatureManager").
     A raw PyIDispatch (what IDispatch.Invoke answers, as in the feature walk of
-    feature_index.tree_entries) is wrapped as it is.
+    feature_index.tree_entries) is wrapped as it is. The interfaces of a document stay with
+    the object they were asked of; many objects of one answer: com_lists.typed_list.
     Returns None if the typed module is unavailable.
     """
     if obj is None:
@@ -536,12 +549,33 @@ def typed(obj, interface_name):
         return None
     try:
         cls = getattr(mod, interface_name)
+        if type(obj) is cls:
+            return obj
         if type(obj).__name__ == 'PyIDispatch':
             return cls(obj)
-        return cls(obj._oleobj_)
+        if interface_name not in KEPT_INTERFACES:
+            return cls(obj._oleobj_)
+        kept = vars(obj).setdefault('_mcp_typed', {})
+        found = kept.get(interface_name)
+        if found is None:
+            found = kept[interface_name] = cls(obj._oleobj_)
+        return found
     except Exception as e:
         logger.debug(f"typed({interface_name}) failed: {e}")
         return None
+
+
+def document_extension(doc):
+    """The typed IModelDocExtension of a document, read once for the object that stands for it."""
+    if type(getattr(doc, '_oleobj_', None)).__name__ != 'PyIDispatch':
+        return typed(doc.Extension, 'IModelDocExtension')
+    kept = vars(doc).setdefault('_mcp_typed', {})
+    found = kept.get('IModelDocExtension')
+    if found is None:
+        found = typed(doc.Extension, 'IModelDocExtension')
+        if found is not None:
+            kept['IModelDocExtension'] = found
+    return found
 
 
 def get_modeler(sw_app):

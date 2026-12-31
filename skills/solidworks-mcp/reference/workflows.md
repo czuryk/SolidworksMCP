@@ -19,7 +19,8 @@ and relationships, then write the whole program and **draft it before building**
 
 The draft evaluates every Boolean, mirror, pattern and placement on meshes, so
 bodies with cuts have the extents of the built part; only bodies that depend on
-native faces (surface patches, anchored extrusions) are listed in `estimated`.
+native faces (surface patches, anchored extrusions) are listed in `estimated`;
+fillets and chamfers are not drawn.
 Fits and clearances are checked natively with `inspect_model`.
 The compiler handles native construction and returns views. Correct the largest
 silhouette mismatch first, then add characteristic details and required fits.

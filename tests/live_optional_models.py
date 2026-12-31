@@ -7,8 +7,9 @@ import os
 from pathlib import Path
 import sys
 
-from mcp import ClientSession, StdioServerParameters
+from mcp import StdioServerParameters
 from mcp.client.stdio import stdio_client
+from stdio_session import ClientSession
 
 ROOT = Path(__file__).resolve().parents[1]
 PROGRAM = 'Height = model.parameter("Height", 30)\nmodel.revolve("Pedestal", [(0, 10), (Height / 4, 10), (Height, 4)])'
@@ -30,7 +31,7 @@ async def acceptance(output):
             async with ClientSession(read, write) as client:
                 report['server_version'] = (await client.initialize()).serverInfo.version
                 report['tool_count'] = len((await client.list_tools()).tools)
-                assert report['tool_count'] == 13
+                assert report['tool_count'] == 17
                 async def call(name, arguments, expected=True):
                     raw = await client.call_tool(name, arguments)
                     result = raw.structuredContent

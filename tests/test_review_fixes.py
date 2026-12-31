@@ -328,6 +328,102 @@ class DraftPredictions(unittest.TestCase):
         self.assertFalse([w for w in edge_feature_room(loop, draft_components(loop))
                           if w['code'] == 'FILLET_EXCEEDS_GEOMETRY'])
 
+    def test_a_full_round_is_not_called_impossible(self):
+        # Two round parts of a real model (28.12.2026): half the thickness on every edge, and both are built.
+        from solidworks_mcp.shape_checks import edge_feature_room
+        from solidworks_mcp.shape_draft import draft_components
+        for body, size in (("model.tube('P', [(3.1, 0, 0), (11.9, 0, 0)], 18.4)", '4.4'),
+                           ("model.rounded_prism('P', 90, 60, 4.2, 8, axis='X')", '4.2 / 2')):
+            for bigger, codes in (('', []), (' + .01', ['FILLET_EXCEEDS_GEOMETRY'])):
+                program = run_program(f"p = {body}\nmodel.fillet('R', p, {size}{bigger})\n")
+                self.assertEqual([w['code'] for w in edge_feature_room(program, draft_components(program))], codes)
+
+
+    def rooms(self, code):
+        from solidworks_mcp.shape_checks import edge_feature_room
+        from solidworks_mcp.shape_draft import draft_components
+        program = run_program(code)
+        return [w for w in edge_feature_room(program, draft_components(program)) if w['certainty'] == 'certain']
+
+    def test_a_loop_is_limited_by_its_flat_face_and_not_by_the_thickness(self):
+        # What SolidWorks built and refused in the probes of 28.12.2026, sizes in mm.
+        plate, long = ("b = model.rounded_prism('B', 30, 20, 8, 0)\n", "b = model.rounded_prism('B', 60, 10, 8, 0)\n")
+        disc = "b = model.tube('B', [(0, 0, -4), (0, 0, 4)], 10)\n"
+        ring = (disc.replace("'B'", "'O'").replace('b =', 'o =') + "i = model.tube('I', [(0, 0, -9), (0, 0, 9)], 7)\n"
+                "b = model.combine('B', [o, i], operation='difference')\n")
+        for body, call, fine, refused in ((plate, 'fillet', 10, 10.5), (plate, 'chamfer', 10, 10.1), (long, 'fillet', 5, 5.5),
+                                          (disc, 'fillet', 10, 10.5), (disc, 'chamfer', 10, 10.1), (ring, 'fillet', 4, 11)):
+            for size, codes in ((fine, []), (refused, ['FILLET_EXCEEDS_GEOMETRY'])):
+                found = self.rooms(body + f"model.{call}('R', b, {size}, edges={{'planar_loop': {{'axis': 'Z', 'side': 'max'}}}})\n")
+                self.assertEqual([w['code'] for w in found], codes, (body, call, size))
+        self.assertAlmostEqual(found[0]['face_width_mm'], 20, delta=.02)
+        self.assertAlmostEqual(found[0]['largest_suggested_mm'], 9.5, delta=.02)
+
+    def test_a_loop_on_sloping_walls(self):
+        # The walls turn down by 45 degrees: a fillet takes 0.41 of its radius of the face, a chamfer of one size nothing.
+        stump = "b = model.revolve('B', [(0, 12), (8, 4)], axis='Z')\n"
+        top = "edges={'planar_loop': {'axis': 'Z', 'side': 'max'}})\n"
+        self.assertEqual(self.rooms(stump + "model.fillet('R', b, 5, " + top), [])
+        self.assertEqual([w['code'] for w in self.rooms(stump + "model.fillet('R', b, 11, " + top)], ['FILLET_EXCEEDS_GEOMETRY'])
+        flat, = self.rooms(stump + "model.chamfer('R', b, 1, " + top)
+        self.assertEqual(flat['code'], 'CHAMFER_EDGE_TOO_FLAT')
+        self.assertIn('(1, 1)', flat['action'])
+        self.assertEqual(self.rooms(stump + "model.chamfer('R', b, (1, 2), " + top), [])
+        steeper = "b = model.revolve('B', [(0, 12), (6, 6.965)], axis='Z')\n"
+        self.assertEqual(self.rooms(steeper + "model.chamfer('R', b, 1, " + top), [])
+
+    def test_one_flat_edge_among_others_stops_a_chamfer_of_one_size(self):
+        # Built or refused by SolidWorks on 29.12.2026: a roof of 30 degrees beside upright walls, bevels of 20 degrees.
+        roof = "b = model.prism('B', [(0, 0), (40, 0), (40, 20), (20, 20), (0, 8.453)], 12)\n"
+        steep = "b = model.prism('B', [(0, 0), (40, 0), (40, 20), (20, 20), (12, 6.144), (0, 6.144)], 12)\n"
+        soft = "b = model.prism('B', [(0, 0), (40, 0), (40, 6), (30, 9.64), (10, 9.64), (0, 6)], 12)\n"
+        top = ", edges={'planar_loop': {'axis': 'Y', 'side': 'max'}}"
+        for body, edges, turns in ((roof, '', 30), (roof, top, 30), (soft, '', 20), (soft, top, 20), (steep, '', None),
+                                   (steep, top, None)):
+            found = self.rooms(body + f"model.chamfer('R', b, 1{edges})\n")
+            self.assertEqual([w['code'] for w in found], ['CHAMFER_EDGE_TOO_FLAT'] if turns else [], (body, edges))
+            if turns:
+                self.assertAlmostEqual(found[0]['edge_turns_deg'], turns, delta=.05)
+                self.assertIn('(1, 1)', found[0]['action'])
+            # The way out that is named: both builds are free of warnings, a fillet too.
+            for call in ('chamfer', 'fillet'):
+                size = '(1, 1)' if call == 'chamfer' else '1'
+                self.assertEqual(self.rooms(body + f"model.{call}('R', b, {size}{edges})\n"), [], (body, edges, call))
+        found, = self.rooms(roof + "model.chamfer('R', b, 1)\n")
+        self.assertEqual((found['component'], found['near_mm']), ('R', [20, 20, 0]))
+
+    def test_round_faces_and_countersinks_are_no_flat_edges(self):
+        rounded = "b = model.rounded_prism('B', 40, 30, 10, 6)\n"
+        ball = "b = model.dome('B', 12, 12)\n"
+        sunk = ("p = model.rounded_prism('P', 40, 30, 10, 0)\n"
+                "h = model.revolve('H', [(-6, 3), (2, 3), (6, 7)], axis='Z')\nb = model.combine('B', [p, h], operation='difference')\n")
+        loop = ", edges={'planar_loop': {'axis': 'Z', 'side': 'max'}}"
+        for body, edges in ((rounded, ''), (rounded, loop), (ball, ''), (sunk, loop)):
+            self.assertEqual(self.rooms(body + f"model.chamfer('R', b, 1{edges})\n"), [], (body, edges))
+        # The rim of the countersink itself turns by 45 degrees.
+        self.assertEqual([w['code'] for w in self.rooms(sunk + "model.chamfer('R', b, .5)\n")], ['CHAMFER_EDGE_TOO_FLAT'])
+
+    def test_a_flat_edge_between_two_components(self):
+        from solidworks_mcp.build_refusals import edge_selection
+        from solidworks_mcp.shape_draft import draft_components
+        for rise, codes in ((11.547, ['CHAMFER_EDGE_TOO_FLAT']), (30, [])):
+            for size in ('1', '(1, 1)'):
+                program = run_program(
+                    "p = model.prism('P', [(0, 0), (40, 0), (40, 10), (0, 10)], 12)\n"
+                    f"w = model.prism('W', [(20, 9), (40, 9), (40, {10 + rise}), (20, 10)], 12)\n"
+                    f"b = model.combine('B', [p, w])\nmodel.chamfer('R', b, {size}, edges={{'between': [p, w]}})\n")
+                found = edge_selection(program, draft_components(program))
+                self.assertEqual([w['code'] for w in found], codes if size == '1' else [], (rise, size))
+
+    def test_inner_edges_have_no_certain_limit(self):
+        # An inner corner of a plate 5 mm thick took 30 mm, the neck of two balls of 10 mm took 14 mm.
+        corner = ("p = model.prism('P', [(0, 0), (40, 0), (40, 12), (0, 12)], 5)\n"
+                  "q = model.prism('Q', [(0, 0), (12, 0), (12, 40), (0, 40)], 5)\nb = model.combine('B', [p, q])\n")
+        self.assertEqual(self.rooms(corner + "model.fillet('R', b, 30, edges={'between': ['P', 'Q']})\n"), [])
+        balls = ("p = model.ellipsoid('P', (10, 10, 10))\nq = model.ellipsoid('Q', (10, 10, 10), center=(15, 0, 0))\n"
+                 "b = model.combine('B', [p, q])\n")
+        self.assertEqual(self.rooms(balls + "model.fillet('R', b, 14)\n"), [])
+
 
 class SlotEdits(unittest.TestCase):
     """A native slot is rebuilt when its sizes change, not resized in place (M6)."""
@@ -497,6 +593,7 @@ class ServerSurface(unittest.TestCase):
             self.assertGreaterEqual(server._default_wait(), 300)
         with patch.object(server, '_client_name', return_value='local-agent-mode-solidworks'):
             self.assertFalse(server._long_waits())
+            self.assertLess(server._wait_limit(), 180)
             self.assertIn('Claude Code', server._client_transport()['note'])
 
     def test_expert_catalog_finds_colour_tools(self):

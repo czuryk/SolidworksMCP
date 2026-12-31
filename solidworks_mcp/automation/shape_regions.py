@@ -53,12 +53,13 @@ def face_sample(face):
 
 def zone_faces(doc, plan, direction, bodies):
     """[(body position, face index, face)] of the faces of the bodies the outline sees along direction."""
+    from .com_lists import body_faces
     entries = []
     for position, body in enumerate(bodies):
-        for index, face in enumerate(com_get(body, 'GetFaces') or []):
+        for index, face in enumerate(body_faces(body, ('GetTessTriangles', 'GetClosestPointOn'), typed)):
             point = face_sample(face)
             if point is not None:
-                entries.append((position, index, typed(face, 'IFace2'), point))
+                entries.append((position, index, face, point))
     if not entries:
         return []
     samples = [entry[3] for entry in entries]

@@ -1,10 +1,14 @@
 """Public MCP acceptance of the integrated guided ellipsoid recipe."""
 import asyncio, json, sys, time, base64, hashlib
+import os
 from pathlib import Path
-from mcp import ClientSession, StdioServerParameters
+from mcp import StdioServerParameters
 from mcp.client.stdio import stdio_client
+from stdio_session import ClientSession
 
 ROOT=Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+from solidworks_mcp import __version__ as VERSION
 OUT=Path(sys.argv[1]).resolve()
 OUT.mkdir(parents=True,exist_ok=True)
 TARGET=OUT/'Guided_A.SLDPRT'
@@ -26,12 +30,16 @@ model.surface_patch('Skin',oval,mask,1,offset=Gap)
 async def main():
     report={'status':'IN_PROGRESS','calls':[]}
     def save(): (OUT/'integrated_verification.json').write_text(json.dumps(report,indent=2))
-    params=StdioServerParameters(command=sys.executable,args=['-X','utf8',str(ROOT/'solidworks_mcp_server.py')],cwd=str(ROOT))
+    # The MCP client hands only PATH and the like on: SOLIDWORKS_MCP_AUTO_RESTART_ABOVE_GB=off never reached the server.
+    params=StdioServerParameters(command=sys.executable,args=['-X','utf8',str(ROOT/'solidworks_mcp_server.py')],cwd=str(ROOT),env=dict(os.environ))
     async with stdio_client(params) as (r,w):
       async with ClientSession(r,w) as client:
         report['version']=(await client.initialize()).serverInfo.version
-        assert report['version']=='6.19.0'
+        assert report['version']==VERSION
         async def call(name,args,success=True):
+            # The whole answer: the brief one leaves out what a client rarely reads.
+            if name in ('execute_model_code','observe_model','inspect_model','export_model','get_model_context'):args={'verbose':True,**args}
+            if name=='observe_model':args={'return_images':'inline',**args}
             start=time.monotonic()
             raw=await client.call_tool(name,args)
             data=raw.structuredContent

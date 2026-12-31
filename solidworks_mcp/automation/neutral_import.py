@@ -339,6 +339,14 @@ def _describe_import(automation, doc, source, kind, seconds, errors, interconnec
     return answer
 
 
+def fault_words(data):
+    """What the kernel says of the imported solid bodies, for the message of the answer."""
+    faulty = len(data.get('kernel_faults') or [])
+    if faulty:
+        return f", kernel faults in {faulty} bod{'y' if faulty == 1 else 'ies'}"
+    return ', the kernel check could not be read' if data.get('kernel_unchecked') else ', no kernel faults'
+
+
 class NeutralImportOperations:
     """import_file (expert tool)."""
 
@@ -364,7 +372,8 @@ class NeutralImportOperations:
                            + ', '.join(f'{count} {label} bod{"y" if count == 1 else "ies"}'
                                        for label, count in data['bodies'].items())
                            + f"; {cleaning['facets_out']} facets"
-                           + ('' if cleaning['watertight'] else ', open mesh'))
+                           + ('' if cleaning['watertight'] else ', open mesh')
+                           + (fault_words(data) if data['bodies'].get('solid') else ''))
                 return self._result(True, message, data=data)
             data = import_neutral(self, path, interconnect, save_as)
         except ProgramError as exc:
@@ -388,7 +397,5 @@ class NeutralImportOperations:
                                       (f"; saved as {saved['path']}" if saved.get('success') else ''), data=data)
         bodies = len(data['bodies'])
         message = (f"Imported {data['format']} as {data['document']['title']}: {bodies} solid bod"
-                   f"{'y' if bodies == 1 else 'ies'}, {len(data['sheets'])} sheet(s)" +
-                   (f", kernel faults in {len(data['kernel_faults'])} bod{'y' if len(data['kernel_faults']) == 1 else 'ies'}"
-                    if data.get('kernel_faults') else ', no kernel faults'))
+                   f"{'y' if bodies == 1 else 'ies'}, {len(data['sheets'])} sheet(s)" + fault_words(data))
         return self._result(True, message, data=data)

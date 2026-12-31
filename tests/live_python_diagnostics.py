@@ -1,33 +1,42 @@
 """Opt-in MCP error delivery acceptance against an unchanged saved native fixture."""
 import argparse
 import asyncio
+import os
 import base64
 import hashlib
 import json
 import sys
 from pathlib import Path
 
-from mcp import ClientSession, StdioServerParameters
+from mcp import StdioServerParameters
 from mcp.client.stdio import stdio_client
+from stdio_session import ClientSession
 
 
 async def main(document, output):
     root = Path(__file__).resolve().parents[1]
+    sys.path.insert(0, str(root))
+    from solidworks_mcp import __version__ as VERSION
     report = {'status': 'IN_PROGRESS', 'calls': []}
     original = hashlib.sha256(document.read_bytes()).hexdigest()
 
     def save():
         output.write_text(json.dumps(report, indent=2), encoding='utf-8')
 
+    # The MCP client hands only PATH and the like on: SOLIDWORKS_MCP_AUTO_RESTART_ABOVE_GB=off never reached the server.
     params = StdioServerParameters(command=sys.executable,
-        args=['-X', 'utf8', str(root / 'solidworks_mcp_server.py')], cwd=str(root))
+        args=['-X', 'utf8', str(root / 'solidworks_mcp_server.py')], cwd=str(root), env=dict(os.environ))
     async with stdio_client(params) as (r, w):
         async with ClientSession(r, w) as client:
             version = (await client.initialize()).serverInfo.version
-            assert version == '6.18.0', version
+            assert version == VERSION, version
             report['version'] = version
 
             async def call(name, arguments, success=True):
+                if name in ('get_model_context', 'inspect_model', 'observe_model'):
+                    arguments = {**arguments, 'verbose': True}
+                if name == 'observe_model':
+                    arguments['return_images'] = 'inline'
                 raw = await client.call_tool(name, arguments)
                 result = raw.structuredContent
                 report['calls'].append({'name': name, 'result': result})

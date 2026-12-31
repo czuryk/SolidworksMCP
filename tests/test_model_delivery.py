@@ -135,6 +135,15 @@ class DeliveryTests(unittest.TestCase):
         self.assertFalse((self.root/'delivery').exists())
         self.assertFalse(list(self.root.glob('.solidworks-mcp-delivery-*')))
 
+    def test_a_part_changed_besides_its_program_is_delivered_with_a_warning(self):
+        told=[{'code':'PART_CHANGED_BY_HAND','message':'Fillet1','added':['Fillet1']}]
+        with patch('solidworks_mcp.automation.hand_edits.before_delivery',return_value=list(told)) as asked:
+            result=self.export()
+        self.assertEqual(result['warnings'],told)
+        manifest=json.loads(Path(result['manifest']).read_text(encoding='utf-8'))
+        self.assertEqual(manifest['warnings'],told)
+        self.assertEqual(asked.call_args.args[2:4],(self.source,manifest['source']['sha256']))
+
     def test_saved_bytes_files_mapping_and_manifest(self):
         result=self.export();folder=Path(result['directory'])
         self.assertEqual(self.source.read_bytes(),(folder/'model.SLDPRT').read_bytes())

@@ -98,14 +98,19 @@ def preview_program(automation, code, parameters, document_path, patch, componen
         timings['components'] = dict(compiler.component_timings)
         checks_started = time.perf_counter()
         from .model_inspection import body_extents, kernel_faults, fault_action, extent_report
+        from .preview_facts import face_counts, preview_pictures
         with read_scope(automation):
             bodies = {str(com_get(body, 'Name')): body for body in automation._get_solid_bodies(doc)}
             faults = kernel_faults(automation, doc, compiler.ownership)
             extents = body_extents(automation, doc, bodies)
-        result['bodies'] = [{'name': name, 'bbox': {k: [round(v, 4) for v in extents[name][0][k]]
-                                                    for k in ('min', 'max')},
-                             **extent_report(extents[name][1])} if name in extents else {'name': name}
+            faces = face_counts(bodies)
+            # The pictures and the faces a preview is made for (a rim or a mesh with 1494 faces instead of 600).
+            result['images'] = preview_pictures(bodies)
+        result['bodies'] = [{'name': name, **({'faces': faces[name]} if name in faces else {}),
+                             **({'bbox': {k: [round(v, 4) for v in extents[name][0][k]] for k in ('min', 'max')},
+                                 **extent_report(extents[name][1])} if name in extents else {})}
                             for name in sorted(bodies)]
+        result['face_count'] = sum(faces.values())
         result['kernel'] = {'checked_bodies': len(bodies), 'invalid_bodies': len(faults)}
         if faults:
             result['status'] = 'PREVIEW_INVALID_BODY' if result['status'] == 'PREVIEW_BUILT' else result['status']
