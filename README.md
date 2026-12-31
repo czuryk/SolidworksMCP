@@ -47,8 +47,9 @@ from the first draft to the final delivery.
   back or move a sketch to another plane, each with a checkpoint, a body comparison
   and an undo call; `delete_features` refuses a cascade.
 - **Assemblies.** Assembly programs declare parts, ports and mates (each checked and
-  rolled back when it fails), subassemblies, patterns, mirrors and motion checks;
-  parts follow shared parameters or a skeleton part top down. Scripts place, move,
+  rolled back when it fails), subassemblies, patterns, mirrors and checks of clearance,
+  motion, insertion and tool access; parts follow shared parameters, shared geometry or a
+  skeleton part top down. Scripts place, move,
   fix and mate the components of any open assembly. Overlaps name their pairs of
   bodies, signed hinge ranges become angle limit mates, and bought parts imported as
   meshes are measured by their mesh; an edit that moves one that no check measures says
@@ -72,23 +73,37 @@ from the first draft to the final delivery.
   colour, multi-colour groups on AMS plates and options on plates of their own; an
   assembly prints body by body, and shades of one colour share a filament.
 - **Session reliability.** Documents open silently, without the external references
-  dialog. Long calls report progress, and their results survive an MCP reconnect. A
-  session lease keeps restarts away from a long job; `restart_solidworks` saves the
+  dialog. Long calls report progress, and their results survive an MCP reconnect. Several
+  sessions share one SOLIDWORKS in a queue, and a session lease keeps the others away from
+  a long job; `restart_solidworks` saves the
   unsaved documents first or ends a hung SOLIDWORKS outside the queue, and the call
   it leaves behind touches nothing. Before a build, SOLIDWORKS is restarted when it
   holds more than half the physical memory (4–24 GB) and at most one document is
   open.
 
-### New in 6.46.0rc66–rc67
+### New in 6.46.0rc68
 
-- **Folders from the program.** `model.folder('Body')` puts the components that follow
-  into a folder of the feature tree, `'Wheels/Front'` into a subfolder, and
-  `model.folder('Lamps', [lamp_l, lamp_r])` places listed components. `analyze` lists
-  the folders and warns when one area of the program is split (`FOLDER_SPLIT`).
-- **Edits that keep the tree.** A rebuilt or new component is built at its place,
-  inside its folder, not at the end of the tree: after any edit the tree and the bodies
-  are those of a fresh build of the same program. A component that moves to another
-  folder rebuilds nothing, and a folder made by hand no longer stops an edit.
+- **Large models, several times faster.** Checking every pair of parts in an assembly of
+  40 components takes 2 minutes instead of 35, and 6 seconds when repeated; an edit of a
+  hull of 929 features takes half the time. A program may have 1024 components, twice as
+  many as before.
+- **Mechanisms.** The checks answer whether a part can be put in, a screwdriver reaches
+  its screw or a wire goes through, and which positions of two joints are free. Changed
+  parts are tried in their assembly before they are built.
+- **Shared geometry and new shapes.** Several parts take common geometry from one file, so
+  both sides of a joint follow the same drawing. Channels, sweeps, tori, holes square to a
+  curved face, and lofts and revolves of free outlines are one line each.
+- **Failed builds are not lost.** What was built stays, and the build goes on from there
+  after the program is corrected; states worth keeping are pinned in the history.
+- **Pictures.** An assembly is shown exploded, cut, labelled or beside another version
+  without changing it, and photographs and scanned drawings are laid on the model.
+- **Print sets.** One folder of print files follows the parts and only what changed is
+  written again; a slicer project tells which versions of the parts it holds.
+- **Several sessions, one SOLIDWORKS.** Calls wait for each other in a queue instead of
+  being refused, and one call may take up to 170 s in the Claude desktop app.
+
+After the update restart every session of the server together: a part saved by this
+version cannot be read by an older one.
 
 [Full release notes](CHANGELOG.md)
 
